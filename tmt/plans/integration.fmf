@@ -493,6 +493,21 @@ execute:
     test:
       - /tmt/tests/tests/test-64-switch-target-imgref
 
+/plan-64-system-reinstall-composefs:
+  summary: Test system-reinstall with composefs backend and bootloader compatibility
+  discover:
+    how: fmf
+    test:
+      - /tmt/tests/tests/test-64-system-reinstall-composefs
+  adjust:
+  - when: distro != fedora
+    enabled: false
+    because: we don't have new enough bootupd in centos
+  - when: running_env == packit
+    enabled: false
+    because: This test requires composefs, which is unavailable in Packit's OSTree environment
+  extra-skip_if_ostree: true
+
 /plan-66-encrypted-swap-ordering:
   summary: Verify a random-key encrypted swap boots without an ordering cycle
   discover:
