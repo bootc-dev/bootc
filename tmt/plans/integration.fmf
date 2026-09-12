@@ -525,5 +525,11 @@ execute:
   - when: running_env != image_mode
     enabled: false
     because: these tests require features only available in image mode
+/plan-68-logically-bound-apply-live:
+  summary: Execute logically bound images tests for bootc apply-live bound-images
+  discover:
+    how: fmf
+    test:
+      - /tmt/tests/tests/test-68-logically-bound-apply-live
   extra-fixme_skip_if_composefs: true
 # END GENERATED PLANS

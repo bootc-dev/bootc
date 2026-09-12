@@ -315,3 +315,7 @@ check:
     enabled: false
     because: these tests require features only available in image mode
   test: nu booted/test-selinux-install-t-error.nu
+/test-68-logically-bound-apply-live:
+  summary: Execute logically bound images tests for bootc apply-live bound-images
+  duration: 30m
+  test: nu booted/test-logically-bound-apply-live.nu
