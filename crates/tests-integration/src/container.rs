@@ -616,6 +616,143 @@ pub(crate) fn test_container_ukify_erofs_versions() -> Result<()> {
     Ok(())
 }
 
+/// Run `bootc internals initialize-var-mounts` on the root `root` below
+/// `dir`, in a private user and mount namespace where each of `volumes`
+/// (`DIR:MOUNTPOINT`, relative to `dir` and to the root's /var) is bind
+/// mounted, in order, with `args` before the root. A bind mount stands in
+/// for a filesystem: after the namespace is gone, what was copied onto each
+/// one is in its directory.
+fn initialize_var_mounts(
+    dir: &Path,
+    root: &str,
+    volumes: &[&str],
+    args: &[&str],
+) -> Result<String> {
+    const SCRIPT: &str = indoc! {r#"
+        set -eu
+        root=$1; shift
+        mount --bind "$root" "$root"
+        while [ "$1" != -- ]; do
+            mkdir -p "$root/var/${1#*:}"
+            mount --bind "${1%%:*}" "$root/var/${1#*:}"
+            shift
+        done
+        shift
+        exec bootc internals initialize-var-mounts "$@" "$root"
+    "#};
+    let out = Command::new("unshare")
+        .args(["-Urm", "sh", "-c", SCRIPT, "sh", root])
+        .args(volumes)
+        .arg("--")
+        .args(args)
+        .current_dir(dir)
+        .output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    anyhow::ensure!(
+        out.status.success(),
+        "initialize-var-mounts failed: {}\n{stdout}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(stdout)
+}
+
+/// `bootc install to-filesystem --initialize-var-mounts` fills each empty
+/// filesystem mounted at the target's /var or below with its part of the
+/// image's /var, and leaves those holding data alone.
+fn test_initialize_var_mounts() -> Result<()> {
+    use cap_std_ext::cap_std::fs::{MetadataExt, Permissions, PermissionsExt};
+    let td = tempfile::tempdir()?;
+    let d = Dir::open_ambient_dir(td.path(), ambient_authority())?;
+    let mode = |p: &str| -> Result<u32> { Ok(d.symlink_metadata(p)?.mode() & 0o7777) };
+    let ino = |p: &str| -> Result<u64> { Ok(d.symlink_metadata(p)?.ino()) };
+    let entries = |p: &str| -> Result<Vec<String>> {
+        let mut names = d
+            .read_dir(p)?
+            .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    };
+    // The image's /var: a file in /var/opt/app hardlinked within it and
+    // from /var, a symlink, and content for a nested /var/opt/app/data
+    d.create_dir_all("image/var/opt/app/data")?;
+    d.write("image/var/opt/app/seed", "seed")?;
+    d.set_permissions("image/var/opt/app/seed", Permissions::from_mode(0o640))?;
+    d.set_permissions("image/var/opt/app", Permissions::from_mode(0o750))?;
+    d.hard_link("image/var/opt/app/seed", &d, "image/var/parent-link")?;
+    d.hard_link(
+        "image/var/opt/app/seed",
+        &d,
+        "image/var/opt/app/same-volume-link",
+    )?;
+    d.symlink("seed", "image/var/opt/app/symlink")?;
+    d.write("image/var/opt/app/data/db", "image db")?;
+    d.write("image/var/opt/top", "top")?;
+    let image_var = td.path().join("image/var");
+    let image_var = image_var.to_str().unwrap();
+    // Volumes for /var, /var/opt/app and /var/opt/app/data, the last one
+    // with data
+    for v in ["var", "app", "data", "root"] {
+        d.create_dir(v)?;
+    }
+    d.write("data/existing", "existing state")?;
+    d.set_permissions("data", Permissions::from_mode(0o700))?;
+    let volumes = ["var:", "app:opt/app", "data:opt/app/data"];
+    let args = ["--image-var", image_var, "--hardlinks"];
+
+    // Nothing mounted, nothing to do
+    let out = initialize_var_mounts(td.path(), "root", &[], &args)?;
+    assert!(!out.contains("Initializing"), "{out}");
+    assert!(entries("root")?.is_empty());
+
+    let out = initialize_var_mounts(td.path(), "root", &volumes, &args)?;
+    for line in [
+        "Initializing /var from the image",
+        "Initializing /var/opt/app from the image",
+        "Not initializing /var/opt/app/data (",
+    ] {
+        assert!(out.contains(line), "{line:?} is missing from:\n{out}");
+    }
+    // Each file is on the filesystem that holds it at boot: the copy for
+    // /var left out what is below /var/opt/app, and didn't touch the
+    // mountpoint of /var/opt/app/data. Hardlinks are kept within one
+    // filesystem, and become separate files across them.
+    assert_eq!(entries("var")?, ["opt", "parent-link"]);
+    assert_eq!(entries("var/opt")?, ["app", "top"]);
+    assert!(entries("var/opt/app")?.is_empty());
+    assert_eq!(
+        entries("app")?,
+        ["data", "same-volume-link", "seed", "symlink"]
+    );
+    assert!(entries("app/data")?.is_empty());
+    for file in ["var/parent-link", "app/seed", "app/same-volume-link"] {
+        assert_eq!(d.read_to_string(file)?, "seed", "{file}");
+        assert_eq!(mode(file)?, 0o640, "{file}");
+    }
+    assert_eq!(ino("app/seed")?, ino("app/same-volume-link")?);
+    assert_ne!(ino("app/seed")?, ino("var/parent-link")?);
+    assert_eq!(d.read_link_contents("app/symlink")?, Path::new("seed"));
+    assert_eq!(mode("app")?, 0o750);
+    // The filesystem with data is left alone
+    assert_eq!(entries("data")?, ["existing"]);
+    assert_eq!(mode("data")?, 0o700);
+
+    // Once it is empty, only it is filled
+    d.remove_file("data/existing")?;
+    d.write("app/seed", "existing state")?;
+    let out = initialize_var_mounts(td.path(), "root", &volumes, &args)?;
+    assert!(
+        out.contains("Initializing /var/opt/app/data from the image")
+            && !out.contains("Initializing /var from")
+            && !out.contains("Initializing /var/opt/app from"),
+        "{out}"
+    );
+    assert_eq!(d.read_to_string("data/db")?, "image db");
+    assert_eq!(d.read_to_string("app/seed")?, "existing state");
+    Ok(())
+}
+
 /// Tests that should be run in a default container image.
 #[context("Container tests")]
 pub(crate) fn run(testargs: libtest_mimic::Arguments) -> Result<()> {
@@ -633,6 +770,7 @@ pub(crate) fn run(testargs: libtest_mimic::Arguments) -> Result<()> {
             "container-ukify-erofs-versions",
             test_container_ukify_erofs_versions,
         ),
+        new_test("initialize-var-mounts", test_initialize_var_mounts),
     ];
 
     libtest_mimic::run(&testargs, tests.into()).exit()

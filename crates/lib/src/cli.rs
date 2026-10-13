@@ -931,6 +931,20 @@ pub(crate) enum InternalsOpts {
         #[clap(long)]
         file_path: Utf8PathBuf,
     },
+    /// Initialize the empty filesystems mounted below ROOT/var from
+    /// IMAGE_VAR, as `install to-filesystem --initialize-var-mounts` does,
+    /// without SELinux labeling (internal use only, for the container
+    /// integration tests)
+    InitializeVarMounts {
+        /// The /var to copy from, in place of the image's
+        #[clap(long)]
+        image_var: Utf8PathBuf,
+        /// Keep hardlinks, as for a composefs image
+        #[clap(long)]
+        hardlinks: bool,
+        /// The installation root, a mountpoint
+        root: Utf8PathBuf,
+    },
     /// Invoked from ostree-ext to complete an installation.
     BootcInstallCompletion {
         /// Path to the sysroot
@@ -3005,6 +3019,11 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                 println!("{}", json);
                 Ok(())
             }
+            InternalsOpts::InitializeVarMounts {
+                image_var,
+                hardlinks,
+                root,
+            } => crate::install::var_mounts::initialize_for_tests(&root, &image_var, hardlinks),
             InternalsOpts::DirDiff {
                 pristine_etc,
                 current_etc,
