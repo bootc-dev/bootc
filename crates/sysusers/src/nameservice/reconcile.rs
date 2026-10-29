@@ -658,4 +658,321 @@ mod tests {
         assert!(validate_unique_ids(image_lines.iter(), FileKind::Passwd).is_err());
     }
 
+    #[test]
+    fn malformed_and_duplicate_records_table() {
+        let cases = [
+            ("malformed passwd", files("bad:x:nope:1::/:/bin/sh\n", "")),
+            ("malformed group", files("", "bad:x:nope:\n")),
+            ("malformed shadow", {
+                let mut value = files("", "");
+                value.shadow = Some("user:x:not-a-number::::::\n".to_owned());
+                value
+            }),
+            ("malformed gshadow", {
+                let mut value = files("", "");
+                value.gshadow = Some("group:x:\n".to_owned());
+                value
+            }),
+            (
+                "duplicate passwd name",
+                files(
+                    "user:x:1000:1000::/:/bin/sh\nuser:x:1001:1001::/:/bin/sh\n",
+                    "",
+                ),
+            ),
+            (
+                "duplicate group name",
+                files("", "group:x:1000:\ngroup:x:1001:\n"),
+            ),
+            ("duplicate shadow name", {
+                let mut value = files("", "");
+                value.shadow = Some("user:x:1:2:3:4:5:6:7\nuser:x:1:2:3:4:5:6:7\n".to_owned());
+                value
+            }),
+            ("duplicate gshadow name", {
+                let mut value = files("", "");
+                value.gshadow = Some("group:x::\ngroup:x::\n".to_owned());
+                value
+            }),
+        ];
+
+        for (name, input) in cases {
+            let error = reconcile_account_files(&input, &AccountFiles::default())
+                .expect_err(name)
+                .to_string();
+            assert!(
+                !error.contains("user:x:"),
+                "error exposed record contents: {error}"
+            );
+            assert!(
+                !error.contains("group:x:"),
+                "error exposed record contents: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_sided_host_shadow_and_gshadow_are_fully_parsed() {
+        let cases = [
+            (
+                "malformed shadow",
+                Some("user:x:not-a-number::::::\nuser:x:not-a-number::::::\n"),
+                None,
+            ),
+            (
+                "duplicate shadow",
+                Some("user:x:1:2:3:4:5:6:7\nuser:x:1:2:3:4:5:6:7\n"),
+                None,
+            ),
+            ("malformed gshadow", None, Some("group:x:\n")),
+            ("duplicate gshadow", None, Some("group:x::\ngroup:x::\n")),
+        ];
+
+        for (name, shadow, gshadow) in cases {
+            let image = files("user:x:1000:1000::/:/bin/sh\n", "group:x:1000:\n");
+            let host = AccountFiles {
+                shadow: shadow.map(str::to_owned),
+                gshadow: gshadow.map(str::to_owned),
+                ..AccountFiles::default()
+            };
+            assert!(
+                reconcile_account_files(&image, &host).is_err(),
+                "{name} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn optional_file_table() {
+        let cases = [
+            (None, None, None, None, None, None),
+            (
+                Some("user:x:::::::\n"),
+                None,
+                None,
+                None,
+                Some("user:x:::::::\n"),
+                None,
+            ),
+            (
+                None,
+                Some("user:x:::::::\n"),
+                None,
+                None,
+                Some("user:x:::::::\n"),
+                None,
+            ),
+            (
+                None,
+                None,
+                Some("group:!::\n"),
+                None,
+                None,
+                Some("group:!::\n"),
+            ),
+            (
+                None,
+                None,
+                None,
+                Some("group:!::\n"),
+                None,
+                Some("group:!::\n"),
+            ),
+        ];
+        for (
+            image_shadow,
+            host_shadow,
+            image_gshadow,
+            host_gshadow,
+            expected_shadow,
+            expected_gshadow,
+        ) in cases
+        {
+            let mut image = files("user:x:1000:1000::/:/bin/sh\n", "group:x:1000:\n");
+            image.shadow = image_shadow.map(str::to_owned);
+            image.gshadow = image_gshadow.map(str::to_owned);
+            let mut host = files("user:x:1000:1000::/:/bin/sh\n", "group:x:1000:\n");
+            host.shadow = host_shadow.map(str::to_owned);
+            host.gshadow = host_gshadow.map(str::to_owned);
+            let merged = reconcile_account_files(&image, &host).unwrap();
+            assert_eq!(merged.shadow.as_deref(), expected_shadow);
+            assert_eq!(merged.gshadow.as_deref(), expected_gshadow);
+        }
+    }
+
+    #[test]
+    fn raw_line_preservation_table() {
+        let cases = [
+            (
+                "passwd",
+                "# image comment\n\n+image\nuser:image:1000:1000::/:/bin/sh\n",
+                "# host comment\n-host\nuser:host:1000:1000::/:/bin/bash\n+\n",
+                "# image comment\n\n+image\n# host comment\n-host\nuser:host:1000:1000::/:/bin/bash\n+\n",
+            ),
+            (
+                "group",
+                "# image group\n\n+image\nimage:x:1000:\n",
+                "# host group\n-host\nhost:x:1001:\n",
+                "# image group\n\n+image\nimage:x:1000:\n# host group\n-host\nhost:x:1001:\n",
+            ),
+        ];
+        for (kind, image_content, host_content, expected) in cases {
+            let (image, host) = if kind == "passwd" {
+                (files(image_content, ""), files(host_content, ""))
+            } else {
+                (files("", image_content), files("", host_content))
+            };
+            let merged = reconcile_account_files(&image, &host).unwrap();
+            let actual = if kind == "passwd" {
+                merged.passwd
+            } else {
+                merged.group
+            };
+            assert_eq!(actual, expected, "{kind}");
+        }
+    }
+
+    #[test]
+    fn reject_inconsistent_shadow_references() {
+        let mut input = files("user:x:1000:1000::/:/bin/sh\n", "group:x:1000:\n");
+        input.shadow = Some("missing:x:::::::\n".to_owned());
+        assert!(reconcile_account_files(&input, &AccountFiles::default()).is_err());
+
+        input.shadow = None;
+        input.gshadow = Some("missing:!::\n".to_owned());
+        assert!(reconcile_account_files(&input, &AccountFiles::default()).is_err());
+    }
+
+    #[test]
+    fn host_override_does_not_hide_image_shadow_orphans() {
+        let image = AccountFiles {
+            shadow: Some("user:image:::::::\n".to_owned()),
+            ..files("", "")
+        };
+        let host = files("user:host:1000:1000::/:/bin/sh\n", "");
+        assert!(reconcile_account_files(&image, &host).is_err());
+
+        let image = AccountFiles {
+            gshadow: Some("group:image::\n".to_owned()),
+            ..files("", "")
+        };
+        let host = files("", "group:x:1000:\n");
+        assert!(reconcile_account_files(&image, &host).is_err());
+    }
+
+    #[test]
+    fn altfiles_rejects_name_and_identifier_collisions() {
+        let cases = [
+            (
+                "passwd name",
+                files("user:x:1000:1000::/:/bin/sh\n", ""),
+                "user:x:2000:2000::/:/bin/sh\n",
+                "",
+            ),
+            (
+                "passwd uid",
+                files("user:x:1000:1000::/:/bin/sh\n", ""),
+                "other:x:1000:2000::/:/bin/sh\n",
+                "",
+            ),
+            (
+                "group name",
+                files("", "staff:x:1000:\n"),
+                "",
+                "staff:x:2000:\n",
+            ),
+            (
+                "group gid",
+                files("", "staff:x:1000:\n"),
+                "",
+                "other:x:1000:\n",
+            ),
+        ];
+
+        for (name, etc, alt_passwd, alt_group) in cases {
+            assert!(
+                reconcile_account_files_with_altfiles(
+                    &etc,
+                    &AccountFiles::default(),
+                    alt_passwd,
+                    alt_group
+                )
+                .is_err(),
+                "{name} collision must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn altfiles_rejects_malformed_duplicate_and_nis_compatibility_records() {
+        for (kind, passwd, group) in [
+            ("malformed passwd", "bad:x:not-a-uid:1::/:/bin/sh\n", ""),
+            (
+                "duplicate passwd name",
+                "user:x:1000:1000::/:/bin/sh\nuser:x:1001:1001::/:/bin/sh\n",
+                "",
+            ),
+            (
+                "duplicate passwd uid",
+                "user:x:1000:1000::/:/bin/sh\nother:x:1000:1001::/:/bin/sh\n",
+                "",
+            ),
+            ("malformed group", "", "bad:x:not-a-gid:\n"),
+            ("duplicate group name", "", "staff:x:1000:\nstaff:x:1001:\n"),
+            ("duplicate group gid", "", "staff:x:1000:\nother:x:1000:\n"),
+            ("compatibility line", "+::::::\n", ""),
+        ] {
+            let error = reconcile_account_files_with_altfiles(
+                &AccountFiles::default(),
+                &AccountFiles::default(),
+                passwd,
+                group,
+            )
+            .expect_err(kind)
+            .to_string();
+            assert!(
+                !error.contains("user:x:") && !error.contains("staff:x:"),
+                "altfiles error exposed account contents: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn altfiles_noncolliding_records_are_not_added_to_etc_output() {
+        let image = files("image:x:1000:1000::/:/bin/sh\n", "image:x:1000:\n");
+        let host = files("host:x:1001:1001::/:/bin/sh\n", "host:x:1001:\n");
+        let merged = reconcile_account_files_with_altfiles(
+            &image,
+            &host,
+            "alt-user:x:2000:2000::/:/bin/sh\n",
+            "alt-group:x:2000:\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            merged.passwd,
+            "image:x:1000:1000::/:/bin/sh\nhost:x:1001:1001::/:/bin/sh\n"
+        );
+        assert_eq!(merged.group, "image:x:1000:\nhost:x:1001:\n");
+        assert!(!merged.passwd.contains("alt-user"));
+        assert!(!merged.group.contains("alt-group"));
+    }
+
+    #[test]
+    fn shadow_and_gshadow_may_reference_altfiles_only_records() {
+        let mut host = AccountFiles::default();
+        host.shadow = Some("alt-user:!:1::::::\n".to_owned());
+        host.gshadow = Some("alt-group:!::\n".to_owned());
+        let merged = reconcile_account_files_with_altfiles(
+            &AccountFiles::default(),
+            &host,
+            "alt-user:x:2000:2000::/:/bin/sh\n",
+            "alt-group:x:2000:\n",
+        )
+        .unwrap();
+        assert_eq!(merged.shadow, host.shadow);
+        assert_eq!(merged.gshadow, host.gshadow);
+        assert!(merged.passwd.is_empty());
+        assert!(merged.group.is_empty());
+    }
 }
