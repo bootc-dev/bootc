@@ -58,14 +58,32 @@
 //! error remain.
 //!
 //! Rollback preservation is intentionally independent from `/var` migration.
+//! This step is triggered by `--merge-etc` to `bootc install to-existing-root`.
+//! It runs before the first reboot, while the package-mode environment is still
+//! the running OS.
+//!
+//! ## `/etc` reconciliation (`--merge-etc`)
+//!
+//! Image-only paths remain, host-only entries are added, and the complete host
+//! leaf wins for ordinary differing same-path entries. The displaced image leaf
+//! is kept in an adjacent digest-named backup. Account files are reconciled by
+//! record, with host records winning matching names only when IDs agree. Shared
+//! directory metadata remains image-owned. The full tree is preflighted before
+//! boot changes, and conflicts prevent changes to the new deployment's `/etc`.
+//!
+
+#![allow(dead_code, unused_imports)] // Remove as the migration layers are wired.
 
 mod mountinfo;
 
+use std::os::unix::fs::MetadataExt as UnixMetadataExt;
+use std::os::unix::fs::PermissionsExt as StdPermissionsExt;
 use std::path::{Component, Path};
 use std::{
     collections::{BTreeSet, HashMap},
-    ffi::OsStr,
-    os::fd::{AsFd, AsRawFd},
+    ffi::{OsStr, OsString},
+    os::fd::{AsFd, AsRawFd, OwnedFd},
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
@@ -76,12 +94,31 @@ use std::{
 
 use crate::store::reflink::supports_reflink;
 use anyhow::{Context, Result};
+use bootc_sysusers::nameservice::reconcile::{
+    AccountFileError, AccountFiles, AltfilesAccountError, reconcile_account_files,
+    reconcile_account_files_with_altfiles,
+};
 use cap_std_ext::cap_std::ambient_authority;
-use cap_std_ext::cap_std::fs::{Dir as CapStdDir, Metadata, MetadataExt};
+#[cfg(test)]
+use cap_std_ext::cap_std::fs::OpenOptions;
+use cap_std_ext::cap_std::fs::{
+    Dir as CapStdDir, Metadata, MetadataExt, Permissions, PermissionsExt,
+};
 use cap_std_ext::cap_std::io_lifetimes::AsFilelike;
 use cap_std_ext::cmdext::{CapStdExtCommandExt, CmdFds};
+use cap_std_ext::dirext::CapStdExtDirExt;
+use etc_merge::ReplacementBackup;
 #[cfg(test)]
 use fn_error_context::context;
+#[cfg(test)]
+use rustix::fs::mkfifoat;
+use rustix::fs::{
+    AtFlags, Gid, Mode, OFlags, RenameFlags, Uid, XattrFlags, chownat, fsync, lgetxattr,
+    llistxattr, lremovexattr, lsetxattr, mkdirat, openat, renameat_with, symlinkat, unlinkat,
+};
+use serde::Serialize;
+use std::io::{Read, Write};
+use uuid::Uuid;
 
 /// Paths below `/var` which `--preserve-var` never copies.
 const ALWAYS_EXCLUDED: &[&str] = &["tmp", "cache", "log/journal", "lib/containers"];
@@ -1635,8 +1672,396 @@ pub(crate) fn validate_exclusions(exclusions: &[String]) -> Result<Vec<String>> 
         .collect()
 }
 
+const AUDIT_SCHEMA_VERSION: u32 = 3;
+const AUDIT_DEFAULT_RELATIVE_PATH: &str = "var/lib/bootc/install-merge-etc";
+const XATTR_INITIAL_BUFFER_SIZE: usize = 256;
+const XATTR_MAX_BUFFER_SIZE: usize = 64 * 1024;
+// Bound retries under concurrent xattr churn while allowing geometric growth
+// up to Linux's 64 KiB xattr name-list/value buffer limit.
+const XATTR_MAX_READ_RETRIES: usize = 16;
+const XATTR_MAX_COLLECTION_ATTEMPTS: usize = 4;
+// Account and NSS inputs are intentionally string-parsed. Keep that bounded;
+// ordinary host-priority files are streamed and have no such in-memory limit.
+const MAX_ACCOUNT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const STAGING_IO_BUFFER_SIZE: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct MergeEtcAuditEntry {
+    path: String,
+    action: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct MergeEtcAuditConflict {
+    path: String,
+    code: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HostPriorityApplyFailureCode {
+    SelinuxLabelConflict,
+    PlannedEntryConflict,
+}
+
+impl HostPriorityApplyFailureCode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SelinuxLabelConflict => "selinux_label_conflict",
+            Self::PlannedEntryConflict => "planned_entry_conflict",
+        }
+    }
+}
+
+/// Safe, typed audit context for an attributable apply-time conflict. This is
+/// attached as anyhow context so the original operation error remains in chain.
+#[derive(Debug, thiserror::Error)]
+#[error("Host-priority /etc apply conflict")]
+struct HostPriorityApplyFailure {
+    path: PathBuf,
+    code: HostPriorityApplyFailureCode,
+    #[source]
+    source: anyhow::Error,
+}
+
+impl HostPriorityApplyFailure {
+    fn new(
+        path: &Path,
+        code: HostPriorityApplyFailureCode,
+        source: anyhow::Error,
+    ) -> std::result::Result<Self, anyhow::Error> {
+        let mut components = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::Normal(part) => components.push(part.to_os_string()),
+                _ => return Err(source),
+            }
+        }
+        if components.is_empty() || components.iter().any(|part| part.to_str().is_none()) {
+            return Err(source);
+        }
+        Ok(Self {
+            path: components.iter().collect(),
+            code,
+            source,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct HostPriorityCleanupFailure {
+    path: PathBuf,
+    code: &'static str,
+    diagnostic: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Host-priority /etc reconciliation failed; {diagnostic}")]
+struct HostPriorityApplyTransactionFailure {
+    cleanup_failures: Vec<HostPriorityCleanupFailure>,
+    diagnostic: String,
+    #[source]
+    source: anyhow::Error,
+}
+
+fn classify_host_priority_apply_failure(
+    error: anyhow::Error,
+    path: &Path,
+    code: HostPriorityApplyFailureCode,
+) -> anyhow::Error {
+    match HostPriorityApplyFailure::new(path, code, error) {
+        Ok(failure) => anyhow::Error::new(failure),
+        Err(error) => error,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackupSidecarOrigin {
+    RootImage,
+    UsrImage,
+    Host,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("A pre-existing backup sidecar {sidecar:?} conflicts in {origin:?} /etc")]
+struct BackupSidecarCollision {
+    sidecar: PathBuf,
+    origin: BackupSidecarOrigin,
+}
+
+#[derive(Debug, Clone)]
+struct PreflightConflictDetail {
+    paths: Vec<PathBuf>,
+    root: &'static str,
+    code: &'static str,
+}
+
+/// Typed, safe audit context attached where a preflight conflict is detected.
+/// The source remains in the error chain and is still shown on stderr.
+#[derive(Debug, thiserror::Error)]
+#[error("{source}")]
+struct PreflightConflictFailure {
+    conflicts: Vec<PreflightConflictDetail>,
+    #[source]
+    source: anyhow::Error,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{source}")]
+struct NsswitchParseFailure {
+    #[source]
+    source: anyhow::Error,
+}
+
+/// Invalid text or deliberately bounded oversize in an image altfiles account
+/// database. Filesystem, nofollow/type, and race failures remain untyped.
+#[derive(Debug, thiserror::Error)]
+#[error("Image altfiles data at /usr/lib/{account_path} {reason}")]
+struct AltfilesAccountDataFailure {
+    account_path: &'static str,
+    reason: &'static str,
+}
+
+fn classify_altfiles_account_error(error: anyhow::Error) -> anyhow::Error {
+    let account_path = error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<AltfilesAccountDataFailure>()
+            .map(|failure| failure.account_path)
+            .or_else(|| {
+                cause
+                    .downcast_ref::<AltfilesAccountError>()
+                    .map(|failure| failure.file.name())
+            })
+    });
+    match account_path {
+        Some(path) => preflight_conflict_error_at(
+            error,
+            [PathBuf::from(path)],
+            "/usr/lib",
+            "altfiles_account_conflict",
+        ),
+        None => error,
+    }
+}
+
+fn preflight_conflict_error(
+    source: anyhow::Error,
+    paths: impl IntoIterator<Item = PathBuf>,
+    code: &'static str,
+) -> anyhow::Error {
+    let conflicts = vec![PreflightConflictDetail {
+        paths: paths.into_iter().collect(),
+        root: "/etc",
+        code,
+    }];
+    anyhow::Error::new(PreflightConflictFailure { conflicts, source })
+}
+
+fn preflight_conflict_error_at(
+    source: anyhow::Error,
+    paths: impl IntoIterator<Item = PathBuf>,
+    root: &'static str,
+    code: &'static str,
+) -> anyhow::Error {
+    let conflicts = vec![PreflightConflictDetail {
+        paths: paths.into_iter().collect(),
+        root,
+        code,
+    }];
+    anyhow::Error::new(PreflightConflictFailure { conflicts, source })
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MergeEtcAuditCounts {
+    added_host_only_paths: usize,
+    host_wins_replacements: usize,
+    account_file_merges: usize,
+    backups: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MergeEtcAuditActions {
+    counts: MergeEtcAuditCounts,
+    added_host_only_paths: Vec<MergeEtcAuditEntry>,
+    host_wins_replacements: Vec<MergeEtcAuditEntry>,
+    account_file_merges: Vec<MergeEtcAuditEntry>,
+    backups: Vec<MergeEtcAuditEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct MergeEtcAuditReport {
+    schema_version: u32,
+    outcome: &'static str,
+    code: &'static str,
+    phase: &'static str,
+    timestamp: String,
+    source_digest: String,
+    report_path: String,
+    scope: &'static str,
+    reconciliation_state: &'static str,
+    plan: MergeEtcAuditActions,
+    completed: MergeEtcAuditActions,
+    conflicts: Vec<MergeEtcAuditConflict>,
+    reconciliation_failures: Vec<MergeEtcAuditConflict>,
+}
+
+impl MergeEtcAuditActions {
+    fn empty() -> Self {
+        Self {
+            counts: MergeEtcAuditCounts {
+                added_host_only_paths: 0,
+                host_wins_replacements: 0,
+                account_file_merges: 0,
+                backups: 0,
+            },
+            added_host_only_paths: Vec::new(),
+            host_wins_replacements: Vec::new(),
+            account_file_merges: Vec::new(),
+            backups: Vec::new(),
+        }
+    }
+
+    fn refresh_counts(&mut self) {
+        self.counts = MergeEtcAuditCounts {
+            added_host_only_paths: self.added_host_only_paths.len(),
+            host_wins_replacements: self.host_wins_replacements.len(),
+            account_file_merges: self.account_file_merges.len(),
+            backups: self.backups.len(),
+        };
+    }
+}
+fn default_audit_path(source_digest: &str) -> Result<PathBuf> {
+    validate_source_digest(source_digest)?;
+    let timestamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.fZ");
+    validate_audit_path(&Path::new(AUDIT_DEFAULT_RELATIVE_PATH).join(format!(
+        "{timestamp}-{source_digest}-{}.json",
+        uuid::Uuid::new_v4()
+    )))
+}
+
+fn validate_source_digest(source_digest: &str) -> Result<()> {
+    let (algorithm, encoded) = source_digest
+        .split_once(':')
+        .context("Source image digest must use algorithm:encoded form")?;
+    anyhow::ensure!(
+        algorithm == "sha256",
+        "Unsupported source image digest algorithm"
+    );
+    anyhow::ensure!(
+        encoded.len() == 64 && encoded.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "Invalid sha256 source image digest"
+    );
+    Ok(())
+}
+
+fn validate_audit_path(path: &Path) -> Result<PathBuf> {
+    path.to_str().context("Audit report path must be UTF-8")?;
+    anyhow::ensure!(
+        !path.as_os_str().as_bytes().ends_with(b"/")
+            && !path.as_os_str().as_bytes().ends_with(b"/."),
+        "Audit report path must name a file"
+    );
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => {
+                anyhow::ensure!(
+                    !path_component_contains_control(part.as_bytes()),
+                    "Audit report path cannot contain control characters"
+                );
+                components.push(part.to_os_string());
+            }
+            _ => anyhow::bail!(
+                "Audit report path must be relative to /var and cannot contain traversal"
+            ),
+        }
+    }
+    anyhow::ensure!(
+        components.len() >= 2 && components[0] == OsStr::new("var"),
+        "Audit report path must name a file beneath var/"
+    );
+    Ok(components.iter().collect())
+}
+
+fn audit_entry(path: &Path, action: &'static str) -> Result<MergeEtcAuditEntry> {
+    let path = path
+        .to_str()
+        .context("Audit report cannot represent a non-UTF-8 /etc path")?;
+    anyhow::ensure!(
+        !path.chars().any(char::is_control),
+        "Audit report cannot represent control characters in an /etc path"
+    );
+    Ok(MergeEtcAuditEntry {
+        path: format!("/etc/{path}"),
+        action,
+    })
+}
+
+fn path_component_contains_control(component: &[u8]) -> bool {
+    if component.iter().any(|byte| byte.is_ascii_control()) {
+        return true;
+    }
+    std::str::from_utf8(component).is_ok_and(|valid| valid.chars().any(char::is_control))
+}
+
+fn safe_audit_conflict_path(path: &str) -> Option<()> {
+    if matches!(path, "/usr/lib/passwd" | "/usr/lib/group") {
+        return Some(());
+    }
+    let relative = if let Some(relative) = path.strip_prefix("/etc/") {
+        relative
+    } else {
+        return None;
+    };
+    for component in relative.split('/') {
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.chars().any(char::is_control)
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn sort_audit_entries(entries: &mut [MergeEtcAuditEntry]) {
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+}
+
+/// Return safe, path-specific conflict details from typed preflight causes.
+/// General failures deliberately return no raw error text.
+pub(crate) fn audit_preflight_conflicts(error: &anyhow::Error) -> Vec<MergeEtcAuditConflict> {
+    let mut conflicts = BTreeSet::new();
+    for cause in error.chain() {
+        if let Some(failure) = cause.downcast_ref::<PreflightConflictFailure>() {
+            for conflict in &failure.conflicts {
+                for path in &conflict.paths {
+                    let Some(path) = path.to_str() else {
+                        continue;
+                    };
+                    let path = format!("{}/{path}", conflict.root);
+                    if safe_audit_conflict_path(&path).is_some() {
+                        conflicts.insert((path, conflict.code));
+                    }
+                }
+            }
+        }
+    }
+
+    conflicts
+        .into_iter()
+        .map(|(path, code)| MergeEtcAuditConflict { path, code })
+        .collect()
+}
+
+fn is_account_path(path: &Path) -> bool {
+    ["passwd", "group", "shadow", "gshadow"]
+        .iter()
+        .any(|name| path == Path::new(name))
+}
+
 #[cfg(test)]
-mod tests {
+mod preserve_var_tests {
     use super::*;
     use cap_std_ext::dirext::CapStdExtDirExt;
     use std::{
@@ -2879,5 +3304,57 @@ mod tests {
         assert_eq!(fs::read(dst_path.join("state/existing"))?, b"destination");
         assert_eq!(fs::read(dst_path.join("state/new"))?, b"new");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_paths_require_a_safe_var_relative_file() {
+        for path in [
+            "../report.json",
+            "var/../../outside",
+            "/var/reports/audit.json",
+            "etc/report.json",
+            "var",
+            "var/reports/",
+            "var/reports/audit\n.json",
+        ] {
+            assert!(validate_audit_path(Path::new(path)).is_err(), "{path:?}");
+        }
+        assert_eq!(
+            validate_audit_path(Path::new("var/reports/audit.json")).unwrap(),
+            Path::new("var/reports/audit.json")
+        );
+        assert!(validate_source_digest("sha256:../../outside").is_err());
+    }
+
+    #[test]
+    fn audit_conflict_paths_are_safe_and_root_aware() {
+        assert!(safe_audit_conflict_path("/etc/ssh/sshd_config").is_some());
+        assert!(safe_audit_conflict_path("/usr/lib/passwd").is_some());
+        for path in [
+            "/etc/../outside",
+            "/etc//empty",
+            "/usr/lib/private",
+            "/etc/bad\nname",
+        ] {
+            assert!(safe_audit_conflict_path(path).is_none(), "{path:?}");
+        }
+
+        let error = preflight_conflict_error(
+            anyhow::anyhow!("structural conflict"),
+            [
+                PathBuf::from("ssh/sshd_config"),
+                PathBuf::from("../private"),
+            ],
+            "structural_conflict",
+        );
+        let conflicts = audit_preflight_conflicts(&error);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].path, "/etc/ssh/sshd_config");
+        assert_eq!(conflicts[0].code, "structural_conflict");
     }
 }
