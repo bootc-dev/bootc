@@ -8286,4 +8286,304 @@ mod tests {
         );
         Ok(())
     }
+    fn toggle_owner_write(path: &Path) -> Result<()> {
+        let mode = fs::metadata(path)?.permissions().mode();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode ^ 0o200))?;
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_preserves_owner_and_non_selinux_xattrs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        fs::write(image_path.join("settings"), b"image")?;
+        fs::write(host_path.join("settings"), b"host")?;
+        fs::write(deploy_path.join("settings"), b"image")?;
+        if !require_user_xattrs(
+            rustix::fs::lsetxattr(
+                image_path.join("settings"),
+                "user.bootc-test",
+                b"image-xattr",
+                XattrFlags::empty(),
+            ),
+            "owner and xattr preservation test",
+        )? {
+            return Ok(());
+        }
+        rustix::fs::lsetxattr(
+            deploy_path.join("settings"),
+            "user.bootc-test",
+            b"image-xattr",
+            XattrFlags::empty(),
+        )?;
+        rustix::fs::lsetxattr(
+            host_path.join("settings"),
+            "user.bootc-test",
+            b"host-xattr",
+            XattrFlags::empty(),
+        )?;
+
+        let image_metadata = fs::metadata(image_path.join("settings"))?;
+        let host_metadata = fs::metadata(host_path.join("settings"))?;
+        let image = cap_dir(&image_path);
+        let host = cap_dir(&host_path);
+        let preflight = preflight_etc_host_priority(&image, &host, false)?;
+        let deployment = cap_dir(&deploy_path);
+        merge_etc_host_priority(&preflight, &deployment, &deployment, false)?;
+
+        let hash = hex::encode(openssl::sha::sha256(b"image"));
+        for (path, expected_uid, expected_gid, expected_xattr) in [
+            (
+                deploy_path.join("settings"),
+                host_metadata.uid(),
+                host_metadata.gid(),
+                b"host-xattr".as_slice(),
+            ),
+            (
+                deploy_path.join(format!("settings.bootc_{hash}")),
+                image_metadata.uid(),
+                image_metadata.gid(),
+                b"image-xattr".as_slice(),
+            ),
+        ] {
+            let metadata = fs::metadata(&path)?;
+            assert_eq!(metadata.uid(), expected_uid);
+            assert_eq!(metadata.gid(), expected_gid);
+            let mut value = [0; 64];
+            let size = rustix::fs::lgetxattr(&path, "user.bootc-test", &mut value)?;
+            assert_eq!(&value[..size], expected_xattr);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_merges_account_files_and_backs_up_changed_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        let image_passwd =
+            b"alice:image:1000:1000:Alice:/home/alice:/bin/sh\nimage-only:x:1001:1001::/:/bin/sh\n";
+        let host_passwd =
+            b"alice:host:1000:1000:Host:/home/alice:/bin/bash\nhost-only:x:1002:1002::/:/bin/sh\n";
+        fs::write(image_path.join("passwd"), image_passwd)?;
+        fs::write(host_path.join("passwd"), host_passwd)?;
+        fs::write(deploy_path.join("passwd"), image_passwd)?;
+        let passwd_backup = format!(
+            "passwd.bootc_{}",
+            hex::encode(openssl::sha::sha256(image_passwd))
+        );
+        fs::write(host_path.join(&passwd_backup), image_passwd)?;
+        fs::set_permissions(
+            host_path.join(&passwd_backup),
+            fs::Permissions::from_mode(0o600),
+        )?;
+        fs::write(image_path.join("group"), b"staff:x:1000:\n")?;
+        fs::write(
+            host_path.join("group"),
+            b"staff:!:1000:alice\noperators:x:1002:\n",
+        )?;
+        fs::write(deploy_path.join("group"), b"staff:x:1000:\n")?;
+
+        let image = cap_dir(&image_path);
+        let host = cap_dir(&host_path);
+        let preflight = preflight_etc_host_priority(&image, &host, false)?;
+        assert!(
+            !preflight
+                .operations
+                .iter()
+                .any(|operation| operation.output.path == Path::new(&passwd_backup))
+        );
+        let deployment = cap_dir(&deploy_path);
+        merge_etc_host_priority(&preflight, &deployment, &deployment, false)?;
+
+        let passwd = fs::read_to_string(deploy_path.join("passwd"))?;
+        assert!(passwd.contains("alice:host:1000:1000:Host:/home/alice:/bin/bash"));
+        assert!(passwd.contains("image-only:x:1001:1001"));
+        assert!(passwd.contains("host-only:x:1002:1002"));
+        assert_eq!(fs::read(deploy_path.join(passwd_backup))?, image_passwd);
+        let group = fs::read_to_string(deploy_path.join("group"))?;
+        assert!(group.contains("staff:!:1000:alice"));
+        assert!(group.contains("operators:x:1002:"));
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_stages_shadow_files_privately_and_keeps_backups_private() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        for (root, password) in [(&image_path, "image"), (&host_path, "host")] {
+            fs::write(root.join("passwd"), b"alice:x:1000:1000::/:/bin/sh\n")?;
+            fs::write(root.join("group"), b"staff:x:1000:\n")?;
+            fs::write(
+                root.join("shadow"),
+                format!("alice:{password}:19000:0:99999:7:::\n"),
+            )?;
+            fs::write(root.join("gshadow"), format!("staff:{password}::\n"))?;
+            for name in ["shadow", "gshadow"] {
+                fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o644))?;
+            }
+        }
+        fs::write(
+            deploy_path.join("passwd"),
+            b"alice:x:1000:1000::/:/bin/sh\n",
+        )?;
+        fs::write(deploy_path.join("group"), b"staff:x:1000:\n")?;
+        fs::write(
+            deploy_path.join("shadow"),
+            b"alice:image:19000:0:99999:7:::\n",
+        )?;
+        fs::write(deploy_path.join("gshadow"), b"staff:image::\n")?;
+        for name in ["shadow", "gshadow"] {
+            fs::set_permissions(deploy_path.join(name), fs::Permissions::from_mode(0o644))?;
+        }
+
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
+        for operation in &preflight.operations {
+            if ![Path::new("shadow"), Path::new("gshadow")]
+                .contains(&operation.output.path.as_path())
+            {
+                continue;
+            }
+            let entries = [Some(&operation.output), operation.displaced.as_ref()]
+                .into_iter()
+                .flatten();
+            for entry in entries {
+                let HostPriorityEntryKind::Regular { staged_path, .. } = &entry.kind else {
+                    anyhow::bail!("account secret should be staged as a regular file")
+                };
+                assert_eq!(
+                    preflight.staged_etc.symlink_metadata(staged_path)?.mode() & 0o777,
+                    0o600,
+                    "staged /etc/{:?} must be private at creation",
+                    entry.path
+                );
+            }
+            let backup = operation
+                .backup
+                .as_ref()
+                .expect("changed secret has backup");
+            assert_eq!(backup.mode & 0o777, 0o600);
+        }
+
+        let deployment = cap_dir(&deploy_path);
+        merge_etc_host_priority(&preflight, &deployment, &deployment, false)?;
+        for operation in &preflight.operations {
+            if let Some(backup) = &operation.backup
+                && [Path::new("shadow"), Path::new("gshadow")]
+                    .contains(&operation.output.path.as_path())
+            {
+                assert_eq!(
+                    fs::metadata(deploy_path.join(&backup.path))?
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600,
+                    "published backup for {:?} must be private",
+                    operation.output.path
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_rejects_backup_collisions_in_source_trees() -> Result<()> {
+        for collision_in_image in [true, false] {
+            let temp = tempfile::tempdir()?;
+            let image_path = temp.path().join("image");
+            let host_path = temp.path().join("host");
+            fs::create_dir(&image_path)?;
+            fs::create_dir(&host_path)?;
+            fs::write(image_path.join("settings"), b"image")?;
+            fs::write(host_path.join("settings"), b"host")?;
+            let digest = hex::encode(openssl::sha::sha256(b"image"));
+            let colliding_root = if collision_in_image {
+                &image_path
+            } else {
+                &host_path
+            };
+            fs::write(
+                colliding_root.join(format!("settings.bootc_{digest}")),
+                if collision_in_image {
+                    &b"collision"[..]
+                } else {
+                    &b"image"[..]
+                },
+            )?;
+            let image = cap_dir(&image_path);
+            let host = cap_dir(&host_path);
+            let error = preflight_etc_host_priority(&image, &host, false)
+                .err()
+                .unwrap();
+            let sidecar_error = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<BackupSidecarCollision>())
+                .expect("backup collision should retain its typed cause");
+            assert_eq!(
+                sidecar_error.sidecar.as_path(),
+                Path::new(&format!("settings.bootc_{digest}"))
+            );
+            assert_eq!(
+                sidecar_error.origin,
+                if collision_in_image {
+                    BackupSidecarOrigin::RootImage
+                } else {
+                    BackupSidecarOrigin::Host
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_accepts_verified_host_backup_and_is_retry_safe() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        fs::write(image_path.join("settings"), b"image")?;
+        fs::write(host_path.join("settings"), b"host")?;
+        let digest = hex::encode(openssl::sha::sha256(b"image"));
+        let backup_name = format!("settings.bootc_{digest}");
+        fs::write(host_path.join(&backup_name), b"image")?;
+        fs::set_permissions(
+            host_path.join(&backup_name),
+            fs::Permissions::from_mode(0o600),
+        )?;
+        fs::write(deploy_path.join("settings"), b"image")?;
+
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
+        assert!(
+            !preflight
+                .operations
+                .iter()
+                .any(|operation| operation.output.path == Path::new(&backup_name))
+        );
+        let deployment = cap_dir(&deploy_path);
+        merge_etc_host_priority(&preflight, &deployment, &deployment, false)?;
+        merge_etc_host_priority(&preflight, &deployment, &deployment, false)?;
+
+        assert_eq!(fs::read(deploy_path.join("settings"))?, b"host");
+        assert_eq!(fs::read(deploy_path.join(&backup_name))?, b"image");
+        Ok(())
+    }
 }
