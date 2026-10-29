@@ -3142,18 +3142,6 @@ fn image_layer_dir<'a>(
     }
 }
 
-fn open_child_dir_nofollow(parent: &CapStdDir, name: &OsStr) -> std::io::Result<CapStdDir> {
-    use rustix::fs::{Mode, OFlags};
-
-    let fd = rustix::fs::openat(
-        parent.as_filelike_view::<std::fs::File>().as_fd(),
-        name,
-        OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY,
-        Mode::empty(),
-    )?;
-    Ok(CapStdDir::from_std_file(std::fs::File::from(fd)))
-}
-
 fn open_parent_nofollow(root: &CapStdDir, path: &Path) -> Result<(CapStdDir, OsString)> {
     let name = path
         .file_name()
@@ -3197,7 +3185,7 @@ fn read_fd_xattrs_with(
     mut get: impl FnMut(&OsStr, &mut [u8]) -> rustix::io::Result<usize>,
 ) -> Result<std::collections::BTreeMap<OsString, Vec<u8>>> {
     for _ in 0..XATTR_MAX_COLLECTION_ATTEMPTS {
-        let names = match list_fd_xattrs(&mut list) {
+        let names = match read_xattr_name_list(&mut list) {
             Ok(names) => names,
             Err(error) if is_xattr_missing(&error) => continue,
             Err(error) => return Err(xattr_collection_error(error)),
@@ -3227,7 +3215,7 @@ fn read_fd_xattrs_with(
     anyhow::bail!("Xattrs changed repeatedly during collection")
 }
 
-fn list_fd_xattrs(
+fn read_xattr_name_list(
     list: &mut impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
 ) -> Result<Vec<u8>> {
     read_xattr_buffer(list, "Xattr name list")

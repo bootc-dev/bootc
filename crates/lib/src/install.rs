@@ -770,7 +770,8 @@ pub(crate) struct State {
     pub(crate) root_ssh_authorized_keys: Option<String>,
     #[allow(dead_code)]
     pub(crate) host_is_container: bool,
-    /// The root filesystem of the running container
+    /// The running installer container's root filesystem, which may include
+    /// writable-layer changes and is not the immutable image `/etc` baseline.
     pub(crate) container_root: Dir,
     pub(crate) tempdir: TempDir,
 
@@ -1515,6 +1516,25 @@ fn require_boot_uuid(spec: &MountSpec) -> Result<&str> {
         .ok_or_else(|| anyhow!("/boot is not specified via UUID= (this is currently required)"))
 }
 
+/// Resolve the physical sysroot when `root_path` points at an OSTree deployment root.
+fn physical_sysroot_path(root_path: &std::path::Path) -> std::path::PathBuf {
+    let possible_sysroot = root_path.join("sysroot");
+    if possible_sysroot.join("ostree").exists() {
+        possible_sysroot
+    } else {
+        root_path.to_owned()
+    }
+}
+
+fn write_destructive_cleanup_marker(root_path: &std::path::Path) -> Result<()> {
+    let physical_root = physical_sysroot_path(root_path);
+    let sysroot = Dir::open_ambient_dir(&physical_root, cap_std::ambient_authority())
+        .with_context(|| format!("Opening physical sysroot {physical_root:?}"))?;
+    tracing::debug!("Writing {DESTRUCTIVE_CLEANUP}");
+    sysroot.atomic_write(DESTRUCTIVE_CLEANUP, b"")?;
+    Ok(())
+}
+
 impl RootSetup {
     /// Get the UUID= mount specifier for the /boot filesystem; if there isn't one, the root UUID will
     /// be returned.
@@ -2201,7 +2221,7 @@ pub enum BoundImages {
 }
 
 impl BoundImages {
-    async fn from_state(state: &State) -> Result<Self> {
+    pub(crate) async fn from_state(state: &State) -> Result<Self> {
         Self::from_config(state.config_opts.bound_images, &state.container_root).await
     }
 
@@ -2294,6 +2314,7 @@ async fn install_to_filesystem_impl(
     rootfs: &mut RootSetup,
     cleanup: Cleanup,
     pre_resolved_bound_images: Option<BoundImages>,
+    skip_relabel: Option<(u64, u64)>,
 ) -> Result<Option<camino::Utf8PathBuf>> {
     if matches!(state.selinux_state, SELinuxFinalState::ForceTargetDisabled) {
         rootfs.kargs.extend(&Cmdline::from("selinux=0"));
@@ -2559,7 +2580,7 @@ pub(crate) async fn install_to_disk(mut opts: InstallToDiskOpts) -> Result<()> {
         (rootfs, loopback_dev)
     };
 
-    install_to_filesystem_impl(&state, &mut rootfs, Cleanup::Skip, None).await?;
+    install_to_filesystem_impl(&state, &mut rootfs, Cleanup::Skip, None, None).await?;
 
     // Drop all data about the root except the bits we need to ensure any file descriptors etc. are closed.
     let (root_path, luksdev) = rootfs.into_storage();
@@ -3116,8 +3137,14 @@ pub(crate) async fn install_to_filesystem(
         skip_finalize,
     };
 
-    let deployment_path =
-        install_to_filesystem_impl(&state, &mut rootfs, cleanup, pre_resolved_bound_images).await?;
+    let deployment_path = install_to_filesystem_impl(
+        &state,
+        &mut rootfs,
+        cleanup,
+        pre_resolved_bound_images,
+        None,
+    )
+    .await?;
 
     // Drop all data about the root except the path to ensure any file descriptors etc. are closed.
     drop(rootfs);
@@ -3179,25 +3206,6 @@ fn validate_preserve_var_replace(preserve_var: bool, replace: Option<ReplaceMode
 fn wipe_install_target(rootfs: &Dir, preserve_var: bool) -> Result<()> {
     validate_preserve_var_replace(preserve_var, Some(ReplaceMode::Wipe))?;
     remove_all_in_dir_no_xdev(rootfs, true)?;
-    Ok(())
-}
-
-/// Resolve the physical sysroot when `root_path` points at an OSTree deployment.
-fn physical_sysroot_path(root_path: &std::path::Path) -> std::path::PathBuf {
-    let possible_sysroot = root_path.join("sysroot");
-    if possible_sysroot.join("ostree").exists() {
-        possible_sysroot
-    } else {
-        root_path.to_owned()
-    }
-}
-
-fn write_destructive_cleanup_marker(root_path: &std::path::Path) -> Result<()> {
-    let physical_root = physical_sysroot_path(root_path);
-    let sysroot = Dir::open_ambient_dir(&physical_root, cap_std::ambient_authority())
-        .with_context(|| format!("Opening physical sysroot {physical_root:?}"))?;
-    tracing::debug!("Writing {DESTRUCTIVE_CLEANUP}");
-    sysroot.atomic_write(DESTRUCTIVE_CLEANUP, b"")?;
     Ok(())
 }
 
