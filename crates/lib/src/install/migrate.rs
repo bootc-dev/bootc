@@ -2217,6 +2217,59 @@ impl MergeEtcAuditState {
     }
 }
 
+/// Record only typed, safe apply-time conflict context. Existing conflicts are
+/// left intact so a later boundary cannot replace an earlier, more specific
+/// audit result.
+pub(crate) fn record_apply_failure(audit: &mut MergeEtcAuditState, error: &anyhow::Error) {
+    if let Some(transaction) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<HostPriorityApplyTransactionFailure>())
+    {
+        audit.report.reconciliation_state = if transaction.cleanup_failures.is_empty() {
+            "rolled_back"
+        } else {
+            "rollback_incomplete"
+        };
+        audit.report.reconciliation_failures = transaction
+            .cleanup_failures
+            .iter()
+            .filter_map(|failure| {
+                Some(MergeEtcAuditConflict {
+                    path: format!("/etc/{}", failure.path.to_str()?),
+                    code: failure.code,
+                })
+            })
+            .collect();
+        audit
+            .report
+            .reconciliation_failures
+            .sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.code.cmp(b.code)));
+        audit
+            .report
+            .reconciliation_failures
+            .dedup_by(|a, b| a.path == b.path && a.code == b.code);
+    }
+    if audit.has_conflicts() {
+        return;
+    }
+    let Some(failure) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<HostPriorityApplyFailure>())
+    else {
+        return;
+    };
+    let Some(path) = failure.path.to_str() else {
+        return;
+    };
+    audit.fail(
+        "apply",
+        vec![MergeEtcAuditConflict {
+            path: format!("/etc/{path}"),
+            code: failure.code.as_str(),
+        }],
+    );
+}
+
 fn default_audit_path(source_digest: &str) -> Result<PathBuf> {
     validate_source_digest(source_digest)?;
     let timestamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.fZ");
@@ -4921,6 +4974,491 @@ fn publish_new_entry(
                 .with_context(|| format!("Publishing backup {:?} without replacement", entry.path))
         }
     }
+}
+
+fn ensure_entry_absent(root: &CapStdDir, path: &Path) -> Result<()> {
+    let (parent, name) = open_parent_nofollow(root, path)?;
+    if parent.symlink_metadata_optional(name)?.is_some() {
+        let error = anyhow::anyhow!("Destination /etc path {path:?} already exists");
+        return Err(classify_host_priority_apply_failure(
+            error,
+            path,
+            HostPriorityApplyFailureCode::PlannedEntryConflict,
+        ));
+    }
+    Ok(())
+}
+
+fn apply_host_priority_operation(
+    staged: &CapStdDir,
+    destination: &CapStdDir,
+    operation: &HostPriorityOperation,
+    applied: &mut Vec<AppliedHostPriorityPath>,
+    created_backups: &mut Vec<HostPriorityEntry>,
+) -> Result<()> {
+    let output = &operation.output;
+    let current = optional_entry_matches(destination, output, staged)?;
+    if current {
+        if let Some(backup) = &operation.backup {
+            if !optional_entry_matches(destination, backup, staged)? {
+                let error = anyhow::anyhow!(
+                    "Completed output {:?} has no identical verified backup {:?}",
+                    output.path,
+                    backup.path
+                );
+                return Err(classify_host_priority_apply_failure(
+                    error,
+                    &backup.path,
+                    HostPriorityApplyFailureCode::PlannedEntryConflict,
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    let original_matches = match &operation.displaced {
+        Some(original) => optional_entry_matches(destination, original, staged)?,
+        None => false,
+    };
+    match (&operation.displaced, original_matches) {
+        (None, _) => {}
+        (Some(_), true) => {}
+        (Some(_), false) => {
+            let error = anyhow::anyhow!(
+                "Existing /etc path {:?} is neither the planned image leaf nor the host winner",
+                output.path
+            );
+            return Err(classify_host_priority_apply_failure(
+                error,
+                &output.path,
+                HostPriorityApplyFailureCode::PlannedEntryConflict,
+            ));
+        }
+    }
+
+    if let Some(backup) = &operation.backup {
+        if !optional_entry_matches(destination, backup, staged)? {
+            ensure_entry_absent(destination, &backup.path)?;
+            publish_new_entry(staged, destination, backup, created_backups)?;
+        }
+    }
+
+    let (parent, name) = open_parent_nofollow(destination, &output.path)?;
+    let temp_name = unique_host_priority_name(&name, "stage")?;
+    create_temporary_entry(staged, &parent, &temp_name, output)?;
+
+    if let Some(original) = &operation.displaced {
+        match entry_matches_in_parent(&parent, &name, original, staged) {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = remove_entry(&parent, &temp_name, output);
+                let error =
+                    anyhow::anyhow!("Image leaf {:?} changed before replacement", output.path);
+                return Err(classify_host_priority_apply_failure(
+                    error,
+                    &output.path,
+                    HostPriorityApplyFailureCode::PlannedEntryConflict,
+                ));
+            }
+            Err(error) => {
+                let _ = remove_entry(&parent, &temp_name, output);
+                return Err(error).context("Verifying displaced image leaf before replacement");
+            }
+        }
+        let undo_name = output
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(""))
+            .join(&temp_name);
+        exchange_host_priority_entry_journaled(
+            &parent,
+            &temp_name,
+            &name,
+            output,
+            original,
+            staged,
+            |parent, temp_name, name| {
+                renameat_with(parent, temp_name, parent, name, RenameFlags::EXCHANGE)?;
+                Ok(())
+            },
+            |_, _| Ok(()),
+            |exchanged| {
+                if exchanged {
+                    applied.push(AppliedHostPriorityPath::Replaced {
+                        output: output.clone(),
+                        displaced: original.clone(),
+                        undo_name: undo_name.clone(),
+                    });
+                } else {
+                    let removed = applied.pop();
+                    debug_assert!(matches!(
+                        removed,
+                        Some(AppliedHostPriorityPath::Replaced { ref output, .. })
+                            if output.path == operation.output.path
+                    ));
+                }
+            },
+        )?;
+    } else {
+        if let Err(error) =
+            renameat_with(&parent, &temp_name, &parent, &name, RenameFlags::NOREPLACE)
+        {
+            let _ = remove_entry(&parent, &temp_name, output);
+            return Err(error).with_context(|| {
+                format!("Publishing host-priority /etc addition {:?}", output.path)
+            });
+        }
+        applied.push(AppliedHostPriorityPath::Added(output.clone()));
+        fsync_directory(&parent).context("Synchronizing published host-priority /etc addition")?;
+    }
+    Ok(())
+}
+
+fn merge_etc_host_priority_with_label_ops(
+    preflight: &EtcHostPriorityPreflight,
+    deploy_etc: &CapStdDir,
+    selinux_enabled: bool,
+    label_ops: &mut dyn HostPriorityLabelOps,
+) -> Result<()> {
+    // Transaction journal: `applied` records published winner content and the
+    // displaced leaves retained under undo names; `created_backups` records new
+    // digest sidecars. `CreatedNow` directories are owned by this attempt,
+    // `Resumable` directories match a prior interrupted attempt, and `Shared`
+    // directories remain untouched. `touched_labels` are relabeled, while
+    // `preserved_labels` hold target-owned labels that must survive rollback.
+    // Rollback restores contents and removes attempt-owned paths first, then
+    // restores preserved labels against the restored entries.
+    let mut created_directories = Vec::<HostPriorityEntry>::new();
+    let mut resumable_directories = Vec::<HostPriorityEntry>::new();
+    let mut applied = Vec::<AppliedHostPriorityPath>::new();
+    let mut created_backups = Vec::<HostPriorityEntry>::new();
+    let mut preserved_labels = Vec::<(HostPriorityEntry, Option<Vec<u8>>)>::new();
+    let mut touched_labels = BTreeSet::new();
+    let result = (|| {
+        // Publish planned directories only after their metadata is normalized,
+        // so a crash cannot leave an ambiguous temporary-permission directory.
+        for directory in &preflight.directories {
+            match ensure_host_priority_directory(deploy_etc, directory, &mut created_directories)? {
+                HostPriorityDirectoryState::CreatedNow => {
+                    touched_labels.insert(directory.path.clone());
+                }
+                HostPriorityDirectoryState::Resumable => {
+                    resumable_directories.push(directory.clone());
+                    touched_labels.insert(directory.path.clone());
+                }
+                HostPriorityDirectoryState::Shared => {}
+            }
+        }
+
+        for operation in &preflight.operations {
+            apply_host_priority_operation(
+                &preflight.staged_etc,
+                deploy_etc,
+                operation,
+                &mut applied,
+                &mut created_backups,
+            )?;
+            if let Some(backup) = &operation.backup {
+                // A reusable sidecar's SELinux label belongs to the target
+                // policy, not to the displaced image leaf. Reconcile it even
+                // when the winner was already published by an earlier attempt.
+                touched_labels.insert(backup.path.clone());
+            }
+            // Outputs are always reconciled against the target policy, including
+            // entries already published by an interrupted earlier attempt.
+            touched_labels.insert(operation.output.path.clone());
+        }
+
+        if selinux_enabled && !preflight.labels.is_empty() {
+            // Relabeling a verified pre-existing output or reusable backup can
+            // mutate its target-owned label. Save those labels so a later failure
+            // can restore them after content rollback.
+            let mut preserved_paths = BTreeSet::new();
+            for operation in &preflight.operations {
+                let output_was_created = applied.iter().any(|applied_path| match applied_path {
+                    AppliedHostPriorityPath::Added(output)
+                    | AppliedHostPriorityPath::Replaced { output, .. } => {
+                        output.path == operation.output.path
+                    }
+                });
+                let mut entries = Vec::new();
+                if !output_was_created {
+                    entries.push(&operation.output);
+                }
+                if let Some(backup) = &operation.backup {
+                    let backup_was_created = created_backups
+                        .iter()
+                        .any(|created| created.path == backup.path);
+                    if !backup_was_created {
+                        entries.push(backup);
+                    }
+                }
+                for entry in entries {
+                    if !touched_labels.contains(&entry.path)
+                        || !preserved_paths.insert(entry.path.clone())
+                    {
+                        continue;
+                    }
+                    let label = label_ops
+                        .read_label(deploy_etc, &entry.path)
+                        .map_err(|error| {
+                            classify_host_priority_apply_failure(
+                                error,
+                                &entry.path,
+                                HostPriorityApplyFailureCode::SelinuxLabelConflict,
+                            )
+                        })?;
+                    preserved_labels.push((entry.clone(), label));
+                }
+            }
+
+            // A published directory with matching planned metadata can be a
+            // previous attempt's work. Its existing SELinux label must be
+            // restored if relabeling fails.
+            for directory in &resumable_directories {
+                if !touched_labels.contains(&directory.path)
+                    || !preserved_paths.insert(directory.path.clone())
+                {
+                    continue;
+                }
+                if !optional_entry_matches(deploy_etc, directory, &preflight.staged_etc)? {
+                    let error = anyhow::anyhow!(
+                        "Resumable directory {:?} changed before SELinux relabeling",
+                        directory.path
+                    );
+                    return Err(classify_host_priority_apply_failure(
+                        error,
+                        &directory.path,
+                        HostPriorityApplyFailureCode::PlannedEntryConflict,
+                    ));
+                }
+                let label = label_ops
+                    .read_label(deploy_etc, &directory.path)
+                    .map_err(|error| {
+                        classify_host_priority_apply_failure(
+                            error,
+                            &directory.path,
+                            HostPriorityApplyFailureCode::SelinuxLabelConflict,
+                        )
+                    })?;
+                preserved_labels.push((directory.clone(), label));
+            }
+
+            label_ops.prepare()?;
+            for (path, _) in &preflight.labels {
+                let expected = label_ops.require_label(deploy_etc, path).map_err(|error| {
+                    classify_host_priority_apply_failure(
+                        error,
+                        path,
+                        HostPriorityApplyFailureCode::SelinuxLabelConflict,
+                    )
+                })?;
+                if touched_labels.contains(path) {
+                    label_ops
+                        .relabel(deploy_etc, path)
+                        .with_context(|| {
+                            format!("SELinux labeling of reconciled /etc path {path:?}")
+                        })
+                        .map_err(|error| {
+                            classify_host_priority_apply_failure(
+                                error,
+                                path,
+                                HostPriorityApplyFailureCode::SelinuxLabelConflict,
+                            )
+                        })?;
+                } else {
+                    let label = label_ops.read_label(deploy_etc, path).map_err(|error| {
+                        classify_host_priority_apply_failure(
+                            error,
+                            path,
+                            HostPriorityApplyFailureCode::SelinuxLabelConflict,
+                        )
+                    })?;
+                    if !selinux_label_matches(label.as_deref(), &expected) {
+                        let error = anyhow::anyhow!(
+                            "Existing reconciled /etc path {path:?} does not have its verified target SELinux label"
+                        );
+                        return Err(classify_host_priority_apply_failure(
+                            error,
+                            path,
+                            HostPriorityApplyFailureCode::SelinuxLabelConflict,
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        let mut cleanup_failures = rollback_host_priority_paths(
+            deploy_etc,
+            &preflight.staged_etc,
+            &applied,
+            &created_backups,
+            &created_directories,
+        );
+        cleanup_failures.extend(restore_host_priority_labels(
+            label_ops,
+            deploy_etc,
+            &preflight.staged_etc,
+            &preserved_labels,
+        ));
+        let diagnostic = if cleanup_failures.is_empty() {
+            "all changes were rolled back".to_owned()
+        } else {
+            format!(
+                "rollback/label restoration incomplete: {}",
+                cleanup_failures
+                    .iter()
+                    .map(|failure| format!("{:?}: {}", failure.path, failure.diagnostic))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
+        return Err(anyhow::Error::new(HostPriorityApplyTransactionFailure {
+            cleanup_failures,
+            diagnostic,
+            source: error,
+        }));
+    }
+
+    // The undo names are retained until every operation and label has
+    // succeeded, then removed. Once committed, a stale undo entry is safer than
+    // reporting failure after some originals have already been discarded.
+    for applied_path in &applied {
+        if let AppliedHostPriorityPath::Replaced {
+            output,
+            displaced,
+            undo_name,
+        } = applied_path
+        {
+            let cleanup = (|| -> Result<()> {
+                let (parent, _) = open_parent_nofollow(deploy_etc, &output.path)?;
+                let undo_name = undo_name
+                    .file_name()
+                    .context("Rollback path has no filename")?;
+                anyhow::ensure!(
+                    entry_matches_in_parent(&parent, undo_name, displaced, &preflight.staged_etc)?,
+                    "Undo entry for {:?} changed before commit cleanup",
+                    output.path
+                );
+                parent.remove_file(undo_name)?;
+                Ok(())
+            })();
+            if let Err(error) = cleanup {
+                tracing::warn!(
+                    "Unable to remove committed /etc undo entry for {:?}: {error:#}",
+                    output.path
+                );
+            }
+        }
+    }
+    println!("  /etc host-priority reconciliation complete.");
+    Ok(())
+}
+
+/// The policy is loaded lazily at the same point the apply transaction has
+/// published outputs and preserved labels, matching production's prior timing.
+struct LsmHostPriorityLabelOps<'a> {
+    deployment: &'a CapStdDir,
+    policy: Option<ostree_ext::ostree::SePolicy>,
+}
+
+impl<'a> LsmHostPriorityLabelOps<'a> {
+    fn new(deployment: &'a CapStdDir) -> Self {
+        Self {
+            deployment,
+            policy: None,
+        }
+    }
+
+    fn policy(&mut self) -> Result<&ostree_ext::ostree::SePolicy> {
+        if self.policy.is_none() {
+            self.policy = Some(
+                crate::lsm::new_sepolicy_at(self.deployment)?.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "SELinux is enabled, but the new deployment has no SELinux policy"
+                    )
+                })?,
+            );
+        }
+        Ok(self.policy.as_ref().expect("policy initialized"))
+    }
+}
+
+impl HostPriorityLabelOps for LsmHostPriorityLabelOps<'_> {
+    fn prepare(&mut self) -> Result<()> {
+        self.policy().map(|_| ())
+    }
+
+    fn require_label(&mut self, root: &CapStdDir, path: &Path) -> Result<Vec<u8>> {
+        let relpath = camino::Utf8Path::from_path(path)
+            .ok_or_else(|| anyhow::anyhow!("Non-UTF-8 planned /etc path: {path:?}"))?;
+        let (parent, name) = open_parent_nofollow(root, path)?;
+        let metadata = parent
+            .symlink_metadata(&name)
+            .with_context(|| format!("Reading reconciled /etc path {path:?}"))?;
+        let policy_path = camino::Utf8Path::new("/etc").join(relpath);
+        Ok(
+            crate::lsm::require_label(self.policy()?, &policy_path, metadata.mode())?
+                .as_bytes()
+                .to_vec(),
+        )
+    }
+
+    fn relabel(&mut self, root: &CapStdDir, path: &Path) -> Result<()> {
+        let relpath = camino::Utf8Path::from_path(path)
+            .ok_or_else(|| anyhow::anyhow!("Non-UTF-8 planned /etc path: {path:?}"))?;
+        let (parent, name) = open_parent_nofollow(root, path)?;
+        let metadata = parent
+            .symlink_metadata(&name)
+            .with_context(|| format!("Reading reconciled /etc path {path:?}"))?;
+        let policy_path = camino::Utf8Path::new("/etc").join(relpath);
+        let label = crate::lsm::require_label(self.policy()?, &policy_path, metadata.mode())?;
+        // SELinux labeling has no fd-based operation for symlinks. Keep the
+        // path-based lsetxattr nofollow operation anchored to the already-opened
+        // and validated parent, so replacing an ancestor cannot redirect it.
+        lsetxattr(
+            proc_fd_path(&parent, &name),
+            "security.selinux",
+            label.as_bytes(),
+            XattrFlags::empty(),
+        )?;
+        Ok(())
+    }
+
+    fn read_label(&mut self, root: &CapStdDir, path: &Path) -> Result<Option<Vec<u8>>> {
+        let (parent, name) = open_parent_nofollow(root, path)?;
+        Ok(read_nofollow_xattrs(&parent, &name)?.remove(OsStr::new("security.selinux")))
+    }
+
+    fn restore_label(&mut self, root: &CapStdDir, path: &Path, label: Option<&[u8]>) -> Result<()> {
+        let (parent, name) = open_parent_nofollow(root, path)?;
+        let path = proc_fd_path(&parent, &name);
+        match label {
+            Some(label) => lsetxattr(&path, "security.selinux", label, XattrFlags::empty())?,
+            None => match lremovexattr(&path, "security.selinux") {
+                Ok(()) | Err(rustix::io::Errno::NODATA) => {}
+                Err(error) => return Err(error.into()),
+            },
+        }
+        Ok(())
+    }
+}
+
+/// Apply a staged host-priority reconciliation. Each leaf is published by
+/// same-directory rename; if any write, metadata operation, or SELinux label
+/// fails, only paths changed by this reconciliation are rolled back.
+pub(crate) fn merge_etc_host_priority(
+    preflight: &EtcHostPriorityPreflight,
+    deployment: &CapStdDir,
+    deploy_etc: &CapStdDir,
+    selinux_enabled: bool,
+) -> Result<()> {
+    let mut label_ops = LsmHostPriorityLabelOps::new(deployment);
+    merge_etc_host_priority_with_label_ops(preflight, deploy_etc, selinux_enabled, &mut label_ops)
 }
 
 fn optional_entry_matches(
