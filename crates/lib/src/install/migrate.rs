@@ -3323,6 +3323,234 @@ fn read_nsswitch_config(
     anyhow::bail!("{description} symlink target does not resolve to a regular file")
 }
 
+fn read_account_files(
+    root: &CapStdDir,
+    expected: &std::collections::BTreeMap<PathBuf, Option<etc_merge::HostPriorityEntrySnapshot>>,
+) -> Result<AccountFiles> {
+    let read = |name: &str| -> Result<Option<String>> {
+        let path = Path::new(name);
+        let Some(metadata) = root.symlink_metadata_optional(path)? else {
+            anyhow::ensure!(
+                expected.get(path).is_none() || expected.get(path).is_some_and(Option::is_none),
+                "/etc/{name} disappeared after host-priority traversal"
+            );
+            return Ok(None);
+        };
+        anyhow::ensure!(metadata.is_file(), "/etc/{name} is not a regular file");
+        let bytes = read_regular_bytes(root, path)?;
+        let fingerprint = expected
+            .get(path)
+            .and_then(Option::as_ref)
+            .with_context(|| format!("/etc/{name} appeared after host-priority traversal"))?;
+        let sha256 = hex::encode(openssl::sha::sha256(&bytes));
+        anyhow::ensure!(
+            fingerprint.content_sha256.as_deref() == Some(sha256.as_str()),
+            "/etc/{name} data changed after host-priority traversal"
+        );
+        Ok(Some(
+            String::from_utf8(bytes).with_context(|| format!("/etc/{name} is not UTF-8"))?,
+        ))
+    };
+    let passwd = read("passwd")?.unwrap_or_default();
+    let group = read("group")?.unwrap_or_default();
+    let shadow = read("shadow")?;
+    let gshadow = read("gshadow")?;
+    Ok(AccountFiles {
+        passwd,
+        group,
+        shadow,
+        gshadow,
+    })
+}
+
+fn read_layered_account_files(
+    root_etc: &CapStdDir,
+    usr_etc: &CapStdDir,
+    image: &etc_merge::LayeredHostPriorityTree,
+    expected: &std::collections::BTreeMap<PathBuf, Option<etc_merge::HostPriorityEntrySnapshot>>,
+) -> Result<AccountFiles> {
+    let read = |name: &str| -> Result<Option<String>> {
+        let path = Path::new(name);
+        let Some(layer) = image.layer(path) else {
+            anyhow::ensure!(
+                expected.get(path).is_none() || expected.get(path).is_some_and(Option::is_none),
+                "/etc/{name} disappeared after host-priority traversal"
+            );
+            return Ok(None);
+        };
+        let root = match layer {
+            etc_merge::ImageEtcLayer::RootEtc => root_etc,
+            etc_merge::ImageEtcLayer::UsrEtc => usr_etc,
+        };
+        let metadata = root
+            .symlink_metadata_optional(path)?
+            .with_context(|| format!("Image /etc/{name} disappeared after traversal"))?;
+        anyhow::ensure!(metadata.is_file(), "/etc/{name} is not a regular file");
+        let bytes = read_regular_bytes(root, path)?;
+        let fingerprint = expected
+            .get(path)
+            .and_then(Option::as_ref)
+            .with_context(|| format!("Image /etc/{name} appeared after traversal"))?;
+        let sha256 = hex::encode(openssl::sha::sha256(&bytes));
+        anyhow::ensure!(
+            fingerprint.content_sha256.as_deref() == Some(sha256.as_str()),
+            "Image /etc/{name} data changed after host-priority traversal"
+        );
+        Ok(Some(String::from_utf8(bytes).with_context(|| {
+            format!("Image /etc/{name} is not UTF-8")
+        })?))
+    };
+    let passwd = read("passwd")?.unwrap_or_default();
+    let group = read("group")?.unwrap_or_default();
+    let shadow = read("shadow")?;
+    let gshadow = read("gshadow")?;
+    Ok(AccountFiles {
+        passwd,
+        group,
+        shadow,
+        gshadow,
+    })
+}
+
+fn read_optional_nofollow_utf8(
+    root: &CapStdDir,
+    path: &Path,
+    description: &str,
+    account_path: &'static str,
+) -> Result<Option<String>> {
+    if !path_exists_nofollow(root, path)? {
+        return Ok(None);
+    }
+    let (parent, name) = open_parent_nofollow(root, path)?;
+    let fd = openat(
+        parent.as_filelike_view::<std::fs::File>().as_fd(),
+        &name,
+        OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::RDONLY,
+        Mode::empty(),
+    )?;
+    let mut file = std::fs::File::from(fd);
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "{description} is not a regular file"
+    );
+    let metadata = file.metadata()?;
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(MAX_ACCOUNT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    let after_read = file.metadata()?;
+    anyhow::ensure!(
+        metadata.dev() == after_read.dev()
+            && metadata.ino() == after_read.ino()
+            && metadata.len() == after_read.len()
+            && metadata.mtime() == after_read.mtime()
+            && metadata.mtime_nsec() == after_read.mtime_nsec(),
+        "{description} changed while being read"
+    );
+    let current_path_metadata = parent.symlink_metadata_optional(&name)?;
+    anyhow::ensure!(
+        current_path_metadata
+            .as_ref()
+            .is_some_and(|current| current.is_file()
+                && current.dev() == metadata.dev()
+                && current.ino() == metadata.ino()),
+        "{description} changed while being read"
+    );
+    if metadata.len() > MAX_ACCOUNT_FILE_BYTES || bytes.len() as u64 > MAX_ACCOUNT_FILE_BYTES {
+        return Err(AltfilesAccountDataFailure {
+            account_path,
+            reason: "exceeds the in-memory parsing limit",
+        }
+        .into());
+    }
+    String::from_utf8(bytes).map(Some).map_err(|_| {
+        AltfilesAccountDataFailure {
+            account_path,
+            reason: "is not UTF-8",
+        }
+        .into()
+    })
+}
+
+fn stage_account_output(
+    path: &Path,
+    bytes: &[u8],
+    metadata_source: &HostPriorityEntry,
+    stage: &CapStdDir,
+    next_id: &mut usize,
+) -> Result<HostPriorityEntry> {
+    let staged_path = PathBuf::from(format!("data-{}", *next_id));
+    *next_id += 1;
+    let mut staged = create_staged_regular(stage, &staged_path)?;
+    std::io::Write::write_all(&mut staged, bytes)?;
+    std::io::Write::flush(&mut staged)?;
+    Ok(HostPriorityEntry {
+        path: path.to_path_buf(),
+        kind: HostPriorityEntryKind::Regular {
+            staged_path,
+            sha256: hex::encode(openssl::sha::sha256(bytes)),
+        },
+        mode: metadata_source.mode,
+        uid: metadata_source.uid,
+        gid: metadata_source.gid,
+        xattrs: metadata_source.xattrs.clone(),
+    })
+}
+
+fn make_host_priority_backup(original: &HostPriorityEntry) -> Result<HostPriorityEntry> {
+    let sha256 = entry_sha256(original)?;
+    let mut filename = original
+        .path
+        .file_name()
+        .context("Displaced /etc path has no filename")?
+        .to_os_string();
+    filename.push(format!(".bootc_{sha256}"));
+    let path = original
+        .path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new(""))
+        .join(filename);
+    // Regular-file sidecars retain only owner read/write permission bits
+    // (0o600); group/world permissions and setuid, setgid, and sticky bits are
+    // stripped. Regular-file digests cover content; symlink digests cover the
+    // raw link target.
+    let mode = match &original.kind {
+        HostPriorityEntryKind::Regular { .. } => {
+            (original.mode & !0o7777) | (original.mode & 0o600)
+        }
+        _ => original.mode,
+    };
+    Ok(HostPriorityEntry {
+        path,
+        kind: match &original.kind {
+            HostPriorityEntryKind::Directory => {
+                anyhow::bail!("Cannot back up a directory at {:?}", original.path)
+            }
+            HostPriorityEntryKind::Regular { staged_path, .. } => HostPriorityEntryKind::Regular {
+                staged_path: staged_path.clone(),
+                sha256,
+            },
+            HostPriorityEntryKind::Symlink { target, .. } => HostPriorityEntryKind::Symlink {
+                target: target.clone(),
+                sha256,
+            },
+        },
+        mode,
+        uid: original.uid,
+        gid: original.gid,
+        xattrs: original.xattrs.clone(),
+    })
+}
+
+fn entry_sha256(entry: &HostPriorityEntry) -> Result<String> {
+    match &entry.kind {
+        HostPriorityEntryKind::Regular { sha256, .. }
+        | HostPriorityEntryKind::Symlink { sha256, .. } => Ok(sha256.clone()),
+        HostPriorityEntryKind::Directory => anyhow::bail!("Directory has no content digest"),
+    }
+}
+
 fn parse_nsswitch_altfiles(config: &str) -> Result<(bool, bool)> {
     let mut passwd = None;
     let mut group = None;
@@ -4848,6 +5076,148 @@ mod tests {
                 "malformed relevant nsswitch line must fail: {malformed:?}"
             );
         }
+    }
+
+    #[test]
+    fn image_altfiles_reads_are_optional_regular_utf8_and_nofollow() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path().join("image-root");
+        std::fs::create_dir_all(root_path.join("usr/lib"))?;
+        let root = cap_dir(&root_path);
+        let absent = read_optional_nofollow_utf8(
+            &root,
+            Path::new("usr/lib/passwd"),
+            "image /usr/lib/passwd",
+            "passwd",
+        )?;
+        assert_eq!(absent, None);
+
+        std::fs::write(root_path.join("usr/lib/passwd"), b"valid utf8\n")?;
+        assert_eq!(
+            read_optional_nofollow_utf8(
+                &root,
+                Path::new("usr/lib/passwd"),
+                "image /usr/lib/passwd",
+                "passwd",
+            )?,
+            Some("valid utf8\n".to_owned())
+        );
+
+        std::fs::remove_file(root_path.join("usr/lib/passwd"))?;
+        std::os::unix::fs::symlink("/etc/passwd", root_path.join("usr/lib/passwd"))?;
+        let error = read_optional_nofollow_utf8(
+            &root,
+            Path::new("usr/lib/passwd"),
+            "image /usr/lib/passwd",
+            "passwd",
+        )
+        .expect_err("altfiles symlinks are rejected");
+        assert!(audit_preflight_conflicts(&classify_altfiles_account_error(error)).is_empty());
+
+        std::fs::remove_file(root_path.join("usr/lib/passwd"))?;
+        std::fs::create_dir(root_path.join("usr/lib/passwd"))?;
+        assert!(
+            read_optional_nofollow_utf8(
+                &root,
+                Path::new("usr/lib/passwd"),
+                "image /usr/lib/passwd",
+                "passwd",
+            )
+            .is_err()
+        );
+
+        std::fs::remove_dir(root_path.join("usr/lib/passwd"))?;
+        std::fs::write(root_path.join("usr/lib/passwd"), [0xff])?;
+        assert!(
+            read_optional_nofollow_utf8(
+                &root,
+                Path::new("usr/lib/passwd"),
+                "image /usr/lib/passwd",
+                "passwd",
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn account_output_uses_source_metadata_and_stages_merged_bytes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let stage = cap_dir(temp.path());
+        let metadata_source = HostPriorityEntry {
+            path: PathBuf::from("passwd"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("source"),
+                sha256: "source-digest".to_owned(),
+            },
+            mode: 0o100640,
+            uid: 123,
+            gid: 456,
+            xattrs: [(OsString::from("user.test"), b"value".to_vec())]
+                .into_iter()
+                .collect(),
+        };
+        let mut next_id = 0;
+        let output = stage_account_output(
+            Path::new("passwd"),
+            b"merged account data\n",
+            &metadata_source,
+            &stage,
+            &mut next_id,
+        )?;
+
+        assert_eq!(output.path, Path::new("passwd"));
+        assert_eq!(output.mode, metadata_source.mode);
+        assert_eq!(output.uid, metadata_source.uid);
+        assert_eq!(output.gid, metadata_source.gid);
+        assert_eq!(output.xattrs, metadata_source.xattrs);
+        assert_eq!(
+            std::fs::read(temp.path().join("data-0"))?,
+            b"merged account data\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_backups_use_content_digests_and_private_regular_modes() -> Result<()> {
+        let regular = HostPriorityEntry {
+            path: PathBuf::from("ssh/sshd_config"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("data-0"),
+                sha256: "0123456789abcdef".to_owned(),
+            },
+            mode: 0o100675,
+            uid: 1,
+            gid: 2,
+            xattrs: Default::default(),
+        };
+        let backup = make_host_priority_backup(&regular)?;
+        assert_eq!(
+            backup.path,
+            Path::new("ssh/sshd_config.bootc_0123456789abcdef")
+        );
+        assert_eq!(backup.mode, 0o100600);
+        assert_eq!(entry_sha256(&backup)?, "0123456789abcdef");
+
+        let symlink = HostPriorityEntry {
+            path: PathBuf::from("current"),
+            kind: HostPriorityEntryKind::Symlink {
+                target: OsString::from("../release"),
+                sha256: "target-digest".to_owned(),
+            },
+            mode: 0o120777,
+            uid: 0,
+            gid: 0,
+            xattrs: Default::default(),
+        };
+        let backup = make_host_priority_backup(&symlink)?;
+        let HostPriorityEntryKind::Symlink { target, sha256 } = backup.kind else {
+            panic!("symlink backup should preserve its target");
+        };
+        assert_eq!(target, "../release");
+        assert_eq!(sha256, "target-digest");
+        assert_eq!(backup.path, Path::new("current.bootc_target-digest"));
+        Ok(())
     }
 
     #[test]
