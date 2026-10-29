@@ -6782,9 +6782,181 @@ mod preserve_var_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cap_std_ext::dirext::CapStdExtDirExt;
+    use std::{
+        collections::BTreeMap,
+        fs,
+        os::unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt as StdMetadataExt, PermissionsExt, symlink},
+        },
+        time::Duration,
+    };
 
     fn cap_dir(path: &Path) -> CapStdDir {
         CapStdDir::open_ambient_dir(path, ambient_authority()).unwrap()
+    }
+
+    fn preflight_etc_host_priority(
+        image_etc: &CapStdDir,
+        host_etc: &CapStdDir,
+        root_ssh_authorized_keys_configured: bool,
+    ) -> Result<EtcHostPriorityPreflight> {
+        let parent = std::env::temp_dir();
+        let parent_fd = cap_dir(&parent);
+        preflight_etc_host_priority_impl(
+            image_etc,
+            image_etc,
+            host_etc,
+            None,
+            root_ssh_authorized_keys_configured,
+            &parent,
+            &parent_fd,
+            None,
+            || Ok(()),
+        )
+    }
+
+    fn preflight_etc_host_priority_layered(
+        root_etc: &CapStdDir,
+        usr_etc: &CapStdDir,
+        host_etc: &CapStdDir,
+        root_ssh_authorized_keys_configured: bool,
+    ) -> Result<EtcHostPriorityPreflight> {
+        let parent = std::env::temp_dir();
+        let parent_fd = cap_dir(&parent);
+        preflight_etc_host_priority_impl(
+            root_etc,
+            usr_etc,
+            host_etc,
+            None,
+            root_ssh_authorized_keys_configured,
+            &parent,
+            &parent_fd,
+            None,
+            || Ok(()),
+        )
+    }
+
+    fn report_skip(reason: &str) {
+        eprintln!("SKIP: {reason}");
+    }
+
+    fn require_user_xattrs(
+        result: std::result::Result<(), rustix::io::Errno>,
+        test: &str,
+    ) -> Result<bool> {
+        match result {
+            Ok(()) => Ok(true),
+            Err(error)
+                if matches!(
+                    error,
+                    rustix::io::Errno::OPNOTSUPP
+                        | rustix::io::Errno::NOSYS
+                        | rustix::io::Errno::PERM
+                        | rustix::io::Errno::ACCESS
+                ) =>
+            {
+                report_skip(&format!("{test} requires user xattrs: {error}"));
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    type FakeInodeIdentity = (u64, u64);
+
+    #[derive(Default)]
+    struct FakeHostPriorityLabelOps {
+        labels: BTreeMap<FakeInodeIdentity, Vec<u8>>,
+        fail_prepare: bool,
+        fail_after_relabel: Option<PathBuf>,
+        fail_restore_label: Option<PathBuf>,
+        relabeled: Vec<PathBuf>,
+        verified: Vec<PathBuf>,
+        restored: Vec<(PathBuf, Vec<u8>)>,
+    }
+
+    impl FakeHostPriorityLabelOps {
+        fn inode_identity(root: &CapStdDir, path: &Path) -> Result<FakeInodeIdentity> {
+            let metadata = root.symlink_metadata(path)?;
+            Ok((metadata.dev(), metadata.ino()))
+        }
+
+        fn expected_label(root: &CapStdDir, path: &Path) -> Result<Vec<u8>> {
+            let mode = root.symlink_metadata(path)?.mode();
+            Ok(format!("fake-policy:{}:{mode:o}", path.display()).into_bytes())
+        }
+
+        fn set_label(&mut self, root: &CapStdDir, path: &Path, label: &[u8]) -> Result<()> {
+            self.labels
+                .insert(Self::inode_identity(root, path)?, label.to_vec());
+            Ok(())
+        }
+
+        fn label(&self, root: &CapStdDir, path: &Path) -> Result<Option<&Vec<u8>>> {
+            Ok(self.labels.get(&Self::inode_identity(root, path)?))
+        }
+    }
+
+    impl HostPriorityLabelOps for FakeHostPriorityLabelOps {
+        fn prepare(&mut self) -> Result<()> {
+            if self.fail_prepare {
+                anyhow::bail!("injected global policy preparation failure with private detail");
+            }
+            Ok(())
+        }
+
+        fn require_label(&mut self, root: &CapStdDir, path: &Path) -> Result<Vec<u8>> {
+            Self::expected_label(root, path)
+        }
+
+        fn relabel(&mut self, root: &CapStdDir, path: &Path) -> Result<()> {
+            let expected = Self::expected_label(root, path)?;
+            self.labels
+                .insert(Self::inode_identity(root, path)?, expected);
+            self.relabeled.push(path.to_path_buf());
+            if self.fail_after_relabel.as_deref() == Some(path) {
+                anyhow::bail!("injected SELinux relabel failure at {path:?}");
+            }
+            Ok(())
+        }
+
+        fn read_label(&mut self, root: &CapStdDir, path: &Path) -> Result<Option<Vec<u8>>> {
+            self.verified.push(path.to_path_buf());
+            Ok(self.labels.get(&Self::inode_identity(root, path)?).cloned())
+        }
+
+        fn restore_label(
+            &mut self,
+            root: &CapStdDir,
+            path: &Path,
+            label: Option<&[u8]>,
+        ) -> Result<()> {
+            if self.fail_restore_label.as_deref() == Some(path) {
+                anyhow::bail!("injected label restoration failure with private detail");
+            }
+            let metadata = root.symlink_metadata(path)?;
+            let inode = Self::inode_identity(root, path)?;
+            let contents = if metadata.is_file() {
+                let mut file = root.open(path)?;
+                let mut contents = Vec::new();
+                file.read_to_end(&mut contents)?;
+                contents
+            } else {
+                Vec::new()
+            };
+            self.restored.push((path.to_path_buf(), contents));
+            match label {
+                Some(label) => {
+                    self.labels.insert(inode, label.to_vec());
+                }
+                None => {
+                    self.labels.remove(&inode);
+                }
+            }
+            Ok(())
+        }
     }
 
     #[test]
@@ -7635,6 +7807,483 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("changed after host-priority traversal"));
+        Ok(())
+    }
+    #[test]
+    fn host_priority_temp_names_differ_across_calls() -> Result<()> {
+        let first = unique_host_priority_name(OsStr::new("settings"), "backup")?;
+        let second = unique_host_priority_name(OsStr::new("settings"), "backup")?;
+
+        assert_ne!(first, second);
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_regular_temp_entry_syncs_after_metadata() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let staged_path = temp.path().join("staged");
+        let destination_path = temp.path().join("destination");
+        fs::create_dir(&staged_path)?;
+        fs::create_dir(&destination_path)?;
+        fs::write(staged_path.join("data"), b"staged contents")?;
+        fs::set_permissions(staged_path.join("data"), fs::Permissions::from_mode(0o640))?;
+        if !require_user_xattrs(
+            rustix::fs::lsetxattr(
+                staged_path.join("data"),
+                "user.bootc-sync-test",
+                b"metadata is durable",
+                XattrFlags::empty(),
+            ),
+            "regular temp entry sync test",
+        )? {
+            return Ok(());
+        }
+
+        let metadata = fs::metadata(staged_path.join("data"))?;
+        let entry = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("data"),
+                sha256: hex::encode(openssl::sha::sha256(b"staged contents")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::from([(
+                OsString::from("user.bootc-sync-test"),
+                b"metadata is durable".to_vec(),
+            )]),
+        };
+        let staged = cap_dir(&staged_path);
+        let destination = cap_dir(&destination_path);
+        let (parent, name) = open_parent_nofollow(&destination, &entry.path)?;
+        let mut syncs = 0;
+        create_temporary_entry_with_sync(
+            &staged,
+            &parent,
+            OsStr::new("temporary"),
+            &entry,
+            |file| {
+                syncs += 1;
+                if syncs == 2 {
+                    assert_eq!(file.metadata()?.mode(), entry.mode);
+                    let mut value = [0; 64];
+                    let size = lgetxattr(
+                        proc_fd_path(&parent, OsStr::new("temporary")),
+                        "user.bootc-sync-test",
+                        &mut value,
+                    )?;
+                    assert_eq!(&value[..size], b"metadata is durable");
+                }
+                Ok(())
+            },
+        )?;
+
+        assert_eq!(syncs, 2, "regular file contents and metadata both sync");
+        assert!(entry_matches_in_parent(
+            &parent,
+            OsStr::new("temporary"),
+            &entry,
+            &staged
+        )?);
+        assert_eq!(name, OsString::from("settings"));
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_symlink_temp_entry_does_not_sync_file_data() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let staged_path = temp.path().join("staged");
+        let destination_path = temp.path().join("destination");
+        fs::create_dir(&staged_path)?;
+        fs::create_dir(&destination_path)?;
+        let source_link = staged_path.join("link");
+        symlink("target", &source_link)?;
+        let metadata = fs::symlink_metadata(source_link)?;
+        let entry = HostPriorityEntry {
+            path: PathBuf::from("link"),
+            kind: HostPriorityEntryKind::Symlink {
+                target: OsString::from("target"),
+                sha256: hex::encode(openssl::sha::sha256(b"target")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::new(),
+        };
+        let staged = cap_dir(&staged_path);
+        let destination = cap_dir(&destination_path);
+        let (parent, _) = open_parent_nofollow(&destination, &entry.path)?;
+
+        create_temporary_entry_with_sync(
+            &staged,
+            &parent,
+            OsStr::new("temporary"),
+            &entry,
+            |_| anyhow::bail!("symlink unexpectedly requested a file sync"),
+        )?;
+
+        assert_eq!(
+            fs::read_link(destination_path.join("temporary"))?,
+            Path::new("target")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_entry_match_streams_large_regular_files() -> Result<()> {
+        use std::os::unix::fs::FileExt;
+
+        const LARGE_FILE_SIZE: u64 = 16 * 1024 * 1024;
+        let temp = tempfile::tempdir()?;
+        let staged_path = temp.path().join("staged");
+        let destination_path = temp.path().join("destination");
+        fs::create_dir(&staged_path)?;
+        fs::create_dir(&destination_path)?;
+        let staged_file = fs::File::create(staged_path.join("payload"))?;
+        staged_file.set_len(LARGE_FILE_SIZE)?;
+        let destination_file = fs::File::create(destination_path.join("large"))?;
+        destination_file.set_len(LARGE_FILE_SIZE)?;
+        let metadata = destination_file.metadata()?;
+        let entry = HostPriorityEntry {
+            path: PathBuf::from("large"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("payload"),
+                sha256: String::new(),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::new(),
+        };
+        let staged = cap_dir(&staged_path);
+        let destination = cap_dir(&destination_path);
+        let (parent, name) = open_parent_nofollow(&destination, &entry.path)?;
+
+        assert!(entry_matches_in_parent(&parent, &name, &entry, &staged)?);
+        destination_file.write_at(b"x", LARGE_FILE_SIZE - 1)?;
+        assert!(!entry_matches_in_parent(&parent, &name, &entry, &staged)?);
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_temp_entry_removes_unexpected_xattrs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let staged_path = temp.path().join("staged");
+        let destination_path = temp.path().join("destination");
+        fs::create_dir(&staged_path)?;
+        fs::create_dir(&destination_path)?;
+        fs::write(staged_path.join("data"), b"staged contents")?;
+        fs::write(destination_path.join("settings"), b"staged contents")?;
+        if !require_user_xattrs(
+            rustix::fs::lsetxattr(
+                destination_path.join("settings"),
+                "user.inherited-test",
+                b"inherited",
+                XattrFlags::empty(),
+            ),
+            "unexpected xattr cleanup test",
+        )? {
+            return Ok(());
+        }
+        if !require_user_xattrs(
+            rustix::fs::lsetxattr(
+                destination_path.join("settings"),
+                "user.expected-test",
+                b"expected",
+                XattrFlags::empty(),
+            ),
+            "unexpected xattr cleanup test",
+        )? {
+            return Ok(());
+        }
+        let metadata = fs::metadata(destination_path.join("settings"))?;
+        let expected_xattrs = std::collections::BTreeMap::from([(
+            OsString::from("user.expected-test"),
+            b"expected".to_vec(),
+        )]);
+        let entry = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("data"),
+                sha256: hex::encode(openssl::sha::sha256(b"staged contents")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: expected_xattrs.clone(),
+        };
+
+        let staged = cap_dir(&staged_path);
+        let destination = cap_dir(&destination_path);
+        let (parent, name) = open_parent_nofollow(&destination, &entry.path)?;
+        set_entry_metadata_in_parent(&parent, &name, &entry)?;
+
+        let actual_xattrs = read_nofollow_xattrs(&parent, &name)?;
+        assert_eq!(
+            actual_xattrs
+                .into_iter()
+                .filter(|(name, _)| name.as_bytes() != b"security.selinux")
+                .collect::<std::collections::BTreeMap<_, _>>(),
+            expected_xattrs
+        );
+        assert!(entry_matches_in_parent(&parent, &name, &entry, &staged)?);
+        Ok(())
+    }
+    #[test]
+    fn host_priority_replaces_with_host_and_preserves_image_backup() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path.join("shared"))?;
+        }
+        fs::set_permissions(image_path.join("shared"), fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(host_path.join("shared"), fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(
+            deploy_path.join("shared"),
+            fs::Permissions::from_mode(0o755),
+        )?;
+        fs::write(image_path.join("shared/settings"), b"image value")?;
+        fs::write(host_path.join("shared/settings"), b"host value")?;
+        fs::write(deploy_path.join("shared/settings"), b"image value")?;
+        fs::write(image_path.join("image-only"), b"keep")?;
+        fs::write(deploy_path.join("image-only"), b"keep")?;
+        fs::write(host_path.join("shared/host-only"), b"add")?;
+
+        let image = cap_dir(&image_path);
+        let host = cap_dir(&host_path);
+        let preflight = preflight_etc_host_priority(&image, &host, false)?;
+        let deployment = cap_dir(&deploy_path);
+        merge_etc_host_priority(&preflight, &deployment, &deployment, false)?;
+
+        let digest = hex::encode(openssl::sha::sha256(b"image value"));
+        assert_eq!(
+            fs::read(deploy_path.join("shared/settings"))?,
+            b"host value"
+        );
+        assert_eq!(
+            fs::read(deploy_path.join(format!("shared/settings.bootc_{digest}")))?,
+            b"image value"
+        );
+        assert_eq!(fs::read(deploy_path.join("shared/host-only"))?, b"add");
+        assert_eq!(fs::read(deploy_path.join("image-only"))?, b"keep");
+        assert_eq!(
+            fs::metadata(deploy_path.join("shared"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "shared directory metadata must remain image-owned"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_merges_children_into_existing_host_only_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        fs::create_dir_all(host_path.join("tree"))?;
+        fs::write(host_path.join("tree/planned"), b"from host")?;
+        fs::create_dir(deploy_path.join("tree"))?;
+        fs::write(deploy_path.join("tree/unrelated"), b"destination data")?;
+        fs::set_permissions(deploy_path.join("tree"), fs::Permissions::from_mode(0o711))?;
+
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
+        let deployment = cap_dir(&deploy_path);
+        merge_etc_host_priority(&preflight, &deployment, &deployment, false)?;
+
+        assert_eq!(fs::read(deploy_path.join("tree/planned"))?, b"from host");
+        assert_eq!(
+            fs::read(deploy_path.join("tree/unrelated"))?,
+            b"destination data"
+        );
+        assert_eq!(
+            fs::metadata(deploy_path.join("tree"))?.permissions().mode() & 0o7777,
+            0o711,
+            "existing destination directory metadata must be preserved"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_rejects_nested_directory_collision() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        fs::create_dir_all(host_path.join("tree/nested"))?;
+        fs::write(host_path.join("tree/nested/planned"), b"from host")?;
+        fs::create_dir(deploy_path.join("tree"))?;
+        fs::write(deploy_path.join("tree/nested"), b"destination file")?;
+
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
+        let deployment = cap_dir(&deploy_path);
+        let error =
+            merge_etc_host_priority(&preflight, &deployment, &deployment, false).unwrap_err();
+        assert!(format!("{error:#}").contains("not a real directory"));
+        assert_eq!(
+            fs::read(deploy_path.join("tree/nested"))?,
+            b"destination file"
+        );
+        assert!(!deploy_path.join("tree/nested/planned").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_rejects_symlink_and_non_directory_parents() -> Result<()> {
+        for symlink_parent in [true, false] {
+            let temp = tempfile::tempdir()?;
+            let image_path = temp.path().join("image");
+            let host_path = temp.path().join("host");
+            let deploy_path = temp.path().join("deploy");
+            let target_path = temp.path().join("target");
+            for path in [&image_path, &host_path, &deploy_path, &target_path] {
+                fs::create_dir(path)?;
+            }
+            fs::create_dir_all(host_path.join("tree"))?;
+            fs::write(host_path.join("tree/planned"), b"from host")?;
+            if symlink_parent {
+                symlink(&target_path, deploy_path.join("tree"))?;
+            } else {
+                fs::write(deploy_path.join("tree"), b"parent file")?;
+            }
+
+            let preflight =
+                preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
+            let deployment = cap_dir(&deploy_path);
+            assert!(merge_etc_host_priority(&preflight, &deployment, &deployment, false).is_err());
+            if symlink_parent {
+                assert_eq!(fs::read_link(deploy_path.join("tree"))?, target_path);
+                assert!(fs::read_dir(&target_path)?.next().is_none());
+            } else {
+                assert_eq!(fs::read(deploy_path.join("tree"))?, b"parent file");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_backs_up_symlinks_and_metadata_only_replacements() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        for root in [&image_path, &host_path, &deploy_path] {
+            symlink("image-target", root.join("link"))?;
+        }
+        fs::remove_file(host_path.join("link"))?;
+        symlink("host-target", host_path.join("link"))?;
+        fs::write(image_path.join("mode"), b"same bytes")?;
+        fs::write(host_path.join("mode"), b"same bytes")?;
+        fs::write(deploy_path.join("mode"), b"same bytes")?;
+        fs::set_permissions(host_path.join("mode"), fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(deploy_path.join("mode"), fs::Permissions::from_mode(0o644))?;
+
+        let image = cap_dir(&image_path);
+        let host = cap_dir(&host_path);
+        let preflight = preflight_etc_host_priority(&image, &host, false)?;
+        let deployment = cap_dir(&deploy_path);
+        merge_etc_host_priority(&preflight, &deployment, &deployment, false)?;
+
+        let link_hash = hex::encode(openssl::sha::sha256(b"image-target"));
+        assert_eq!(
+            fs::read_link(deploy_path.join(format!("link.bootc_{link_hash}")))?,
+            Path::new("image-target")
+        );
+        let mode_hash = hex::encode(openssl::sha::sha256(b"same bytes"));
+        let backup = deploy_path.join(format!("mode.bootc_{mode_hash}"));
+        assert_eq!(fs::read(&backup)?, b"same bytes");
+        assert_eq!(fs::metadata(backup)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(deploy_path.join("mode"))?.permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::read_link(deploy_path.join("link"))?,
+            Path::new("host-target")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_stages_and_applies_absolute_host_only_symlinks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        let target = b"/usr/bin/../usr/bin/mandb";
+        symlink(OsStr::from_bytes(target), host_path.join("apropos"))?;
+
+        let image = cap_dir(&image_path);
+        let host = cap_dir(&host_path);
+        let preflight = preflight_etc_host_priority(&image, &host, false)?;
+        let deployment = cap_dir(&deploy_path);
+        merge_etc_host_priority(&preflight, &deployment, &deployment, false)?;
+
+        assert_eq!(
+            fs::read_link(deploy_path.join("apropos"))?
+                .as_os_str()
+                .as_bytes(),
+            target
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_replaces_absolute_symlink_and_backs_up_exact_target() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        let image_target = b"/image/../usr/bin/mandb";
+        let host_target = b"/host/../usr/bin/mandb";
+        symlink(OsStr::from_bytes(image_target), image_path.join("apropos"))?;
+        symlink(OsStr::from_bytes(host_target), host_path.join("apropos"))?;
+        symlink(OsStr::from_bytes(image_target), deploy_path.join("apropos"))?;
+
+        let image = cap_dir(&image_path);
+        let host = cap_dir(&host_path);
+        let preflight = preflight_etc_host_priority(&image, &host, false)?;
+        let deployment = cap_dir(&deploy_path);
+        merge_etc_host_priority(&preflight, &deployment, &deployment, false)?;
+
+        let backup_hash = hex::encode(openssl::sha::sha256(image_target));
+        assert_eq!(
+            fs::read_link(deploy_path.join(format!("apropos.bootc_{backup_hash}")))?
+                .as_os_str()
+                .as_bytes(),
+            image_target
+        );
+        assert_eq!(
+            fs::read_link(deploy_path.join("apropos"))?
+                .as_os_str()
+                .as_bytes(),
+            host_target
+        );
         Ok(())
     }
 }
