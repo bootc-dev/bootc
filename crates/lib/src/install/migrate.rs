@@ -8586,4 +8586,630 @@ mod tests {
         assert_eq!(fs::read(deploy_path.join(&backup_name))?, b"image");
         Ok(())
     }
+    #[test]
+    fn host_priority_rollback_preserves_existing_directory_and_data() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        fs::create_dir_all(host_path.join("tree"))?;
+        fs::write(host_path.join("tree/a-new"), b"added before conflict")?;
+        fs::write(host_path.join("tree/z-conflict"), b"host winner")?;
+        fs::create_dir(deploy_path.join("tree"))?;
+        fs::write(deploy_path.join("tree/unrelated"), b"keep this data")?;
+        fs::write(
+            deploy_path.join("tree/z-conflict"),
+            b"unexpected destination",
+        )?;
+        fs::set_permissions(deploy_path.join("tree"), fs::Permissions::from_mode(0o711))?;
+
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
+        let deployment = cap_dir(&deploy_path);
+        assert!(merge_etc_host_priority(&preflight, &deployment, &deployment, false).is_err());
+
+        assert!(!deploy_path.join("tree/a-new").exists());
+        assert_eq!(
+            fs::read(deploy_path.join("tree/unrelated"))?,
+            b"keep this data"
+        );
+        assert_eq!(
+            fs::read(deploy_path.join("tree/z-conflict"))?,
+            b"unexpected destination"
+        );
+        assert_eq!(
+            fs::metadata(deploy_path.join("tree"))?.permissions().mode() & 0o7777,
+            0o711,
+            "rollback must not chmod an existing directory"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_apply_rolls_back_prior_changes_on_late_collision() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        for name in ["a", "b"] {
+            fs::write(image_path.join(name), format!("image-{name}"))?;
+            fs::write(host_path.join(name), format!("host-{name}"))?;
+            fs::write(deploy_path.join(name), format!("image-{name}"))?;
+        }
+        let image = cap_dir(&image_path);
+        let host = cap_dir(&host_path);
+        let preflight = preflight_etc_host_priority(&image, &host, false)?;
+        fs::write(deploy_path.join("b"), b"unexpected deploy data")?;
+        let deployment = cap_dir(&deploy_path);
+        let error =
+            merge_etc_host_priority(&preflight, &deployment, &deployment, false).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("neither the planned image leaf nor the host winner")
+        );
+        let apply_conflict = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<HostPriorityApplyFailure>())
+            .expect("changed planned destination should retain typed conflict context");
+        assert_eq!(apply_conflict.path, Path::new("b"));
+        assert_eq!(apply_conflict.code.as_str(), "planned_entry_conflict");
+        assert_eq!(fs::read(deploy_path.join("a"))?, b"image-a");
+        assert_eq!(fs::read(deploy_path.join("b"))?, b"unexpected deploy data");
+        assert_eq!(
+            fs::read_dir(&deploy_path)?
+                .filter_map(std::result::Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".bootc_"))
+                .count(),
+            0,
+            "transaction-created backups are rolled back"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_exchange_mismatch_exchanges_back_and_cleans_temp() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent_path = temp.path().join("parent");
+        let stage_path = temp.path().join("stage");
+        fs::create_dir(&parent_path)?;
+        fs::create_dir(&stage_path)?;
+        let parent = cap_dir(&parent_path);
+        let stage = cap_dir(&stage_path);
+        fs::write(parent_path.join("settings"), b"image")?;
+        let temp_name = unique_host_priority_name(OsStr::new("settings"), "stage")?;
+        fs::write(parent_path.join(&temp_name), b"host")?;
+        fs::write(stage_path.join("image"), b"image")?;
+        fs::write(stage_path.join("host"), b"host")?;
+        let mode = fs::metadata(parent_path.join("settings"))?.mode();
+        let uid = fs::metadata(parent_path.join("settings"))?.uid();
+        let gid = fs::metadata(parent_path.join("settings"))?.gid();
+        let xattrs = BTreeMap::new();
+        let displaced = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("image"),
+                sha256: hex::encode(openssl::sha::sha256(b"image")),
+            },
+            mode,
+            uid,
+            gid,
+            xattrs: xattrs.clone(),
+        };
+        let output = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("host"),
+                sha256: hex::encode(openssl::sha::sha256(b"host")),
+            },
+            mode,
+            uid,
+            gid,
+            xattrs,
+        };
+
+        let error = exchange_host_priority_entry(
+            &parent,
+            &temp_name,
+            OsStr::new("settings"),
+            &output,
+            &displaced,
+            &stage,
+            |parent, temp_name| {
+                let mut changed =
+                    parent.open_with(temp_name, OpenOptions::new().write(true).truncate(true))?;
+                std::io::Write::write_all(&mut changed, b"raced")?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("does not match the planned entry"));
+        assert!(format!("{error:#}").contains("settings"));
+        assert_eq!(fs::read(parent_path.join("settings"))?, b"raced");
+        assert!(!parent_path.join(&temp_name).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_exchange_failure_cleans_temp_without_masking_rename_error() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent_path = temp.path().join("parent");
+        let stage_path = temp.path().join("stage");
+        fs::create_dir(&parent_path)?;
+        fs::create_dir(&stage_path)?;
+        let parent = cap_dir(&parent_path);
+        let stage = cap_dir(&stage_path);
+        fs::write(parent_path.join("settings"), b"image")?;
+        let temp_name = unique_host_priority_name(OsStr::new("settings"), "stage")?;
+        fs::write(parent_path.join(&temp_name), b"host")?;
+        fs::write(stage_path.join("image"), b"image")?;
+        fs::write(stage_path.join("host"), b"host")?;
+        let metadata = fs::metadata(parent_path.join("settings"))?;
+        let displaced = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("image"),
+                sha256: hex::encode(openssl::sha::sha256(b"image")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::new(),
+        };
+        let output = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("host"),
+                sha256: hex::encode(openssl::sha::sha256(b"host")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::new(),
+        };
+
+        let error = exchange_host_priority_entry_with(
+            &parent,
+            &temp_name,
+            OsStr::new("settings"),
+            &output,
+            &displaced,
+            &stage,
+            |_, _, _| Err(rustix::io::Errno::PERM.into()),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<rustix::io::Errno>(),
+            Some(&rustix::io::Errno::PERM),
+            "cleanup context must retain the original rename errno"
+        );
+        assert_eq!(fs::read(parent_path.join("settings"))?, b"image");
+        let remaining = fs::read_dir(&parent_path)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(remaining, [OsString::from("settings")]);
+        assert!(!parent_path.join(&temp_name).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_exchange_ignores_displaced_selinux_label() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent_path = temp.path().join("parent");
+        let stage_path = temp.path().join("stage");
+        fs::create_dir(&parent_path)?;
+        fs::create_dir(&stage_path)?;
+        let parent = cap_dir(&parent_path);
+        let stage = cap_dir(&stage_path);
+        fs::write(parent_path.join("settings"), b"image")?;
+        fs::write(parent_path.join("temporary"), b"host")?;
+        fs::write(stage_path.join("image"), b"image")?;
+        fs::write(stage_path.join("host"), b"host")?;
+        let metadata = fs::metadata(parent_path.join("settings"))?;
+        let displaced = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("image"),
+                sha256: hex::encode(openssl::sha::sha256(b"image")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            // The planned source label may differ from the path-specific label
+            // assigned to the displaced entry in this deployment.
+            xattrs: BTreeMap::from([(
+                OsString::from("security.selinux"),
+                b"expected-label".to_vec(),
+            )]),
+        };
+        let output = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("host"),
+                sha256: hex::encode(openssl::sha::sha256(b"host")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::new(),
+        };
+
+        exchange_host_priority_entry(
+            &parent,
+            OsStr::new("temporary"),
+            OsStr::new("settings"),
+            &output,
+            &displaced,
+            &stage,
+            |_, _| Ok(()),
+        )?;
+
+        assert_eq!(fs::read(parent_path.join("settings"))?, b"host");
+        assert_eq!(fs::read(parent_path.join("temporary"))?, b"image");
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_exchange_non_selinux_xattr_mismatch_exchanges_back() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent_path = temp.path().join("parent");
+        let stage_path = temp.path().join("stage");
+        fs::create_dir(&parent_path)?;
+        fs::create_dir(&stage_path)?;
+        let parent = cap_dir(&parent_path);
+        let stage = cap_dir(&stage_path);
+        fs::write(parent_path.join("settings"), b"image")?;
+        fs::write(parent_path.join("temporary"), b"host")?;
+        fs::write(stage_path.join("image"), b"image")?;
+        fs::write(stage_path.join("host"), b"host")?;
+        if !require_user_xattrs(
+            rustix::fs::lsetxattr(
+                parent_path.join("settings"),
+                "user.bootc-exchange-test",
+                b"expected",
+                XattrFlags::empty(),
+            ),
+            "exchange xattr mismatch test",
+        )? {
+            return Ok(());
+        }
+        let metadata = fs::metadata(parent_path.join("settings"))?;
+        let displaced = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("image"),
+                sha256: hex::encode(openssl::sha::sha256(b"image")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::from([(
+                OsString::from("user.bootc-exchange-test"),
+                b"expected".to_vec(),
+            )]),
+        };
+        let output = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("host"),
+                sha256: hex::encode(openssl::sha::sha256(b"host")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::new(),
+        };
+
+        let error = exchange_host_priority_entry(
+            &parent,
+            OsStr::new("temporary"),
+            OsStr::new("settings"),
+            &output,
+            &displaced,
+            &stage,
+            |parent, temp_name| {
+                rustix::fs::lsetxattr(
+                    proc_fd_path(parent, temp_name),
+                    "user.bootc-exchange-test",
+                    b"different",
+                    XattrFlags::empty(),
+                )?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("does not match the planned entry"));
+        assert!(format!("{error:#}").contains("settings"));
+        assert_eq!(fs::read(parent_path.join("settings"))?, b"image");
+        assert!(!parent_path.join("temporary").exists());
+        Ok(())
+    }
+    #[test]
+    fn failed_exchange_back_keeps_replacement_journaled_for_outer_rollback() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent_path = temp.path().join("parent");
+        let stage_path = temp.path().join("stage");
+        fs::create_dir(&parent_path)?;
+        fs::create_dir(&stage_path)?;
+        fs::write(parent_path.join("settings"), b"image")?;
+        fs::write(stage_path.join("image"), b"image")?;
+        fs::write(stage_path.join("host"), b"host")?;
+        let parent = cap_dir(&parent_path);
+        let stage = cap_dir(&stage_path);
+        let temp_name = unique_host_priority_name(OsStr::new("settings"), "stage")?;
+        fs::write(parent_path.join(&temp_name), b"host")?;
+        let metadata = fs::metadata(parent_path.join("settings"))?;
+        let displaced = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("image"),
+                sha256: hex::encode(openssl::sha::sha256(b"image")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::new(),
+        };
+        let output = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("host"),
+                sha256: hex::encode(openssl::sha::sha256(b"host")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::new(),
+        };
+        let undo_name = PathBuf::from(&temp_name);
+        let mut applied = Vec::new();
+        let mut exchanges = 0;
+        let error = exchange_host_priority_entry_journaled(
+            &parent,
+            &temp_name,
+            OsStr::new("settings"),
+            &output,
+            &displaced,
+            &stage,
+            |parent, temporary, name| {
+                exchanges += 1;
+                if exchanges == 2 {
+                    anyhow::bail!("injected exchange-back failure");
+                }
+                renameat_with(parent, temporary, parent, name, RenameFlags::EXCHANGE)?;
+                Ok(())
+            },
+            |_, _| anyhow::bail!("injected verification failure"),
+            |exchanged| {
+                if exchanged {
+                    applied.push(AppliedHostPriorityPath::Replaced {
+                        output: output.clone(),
+                        displaced: displaced.clone(),
+                        undo_name: undo_name.clone(),
+                    });
+                } else {
+                    applied.pop();
+                }
+            },
+        )
+        .expect_err("verification and immediate exchange-back both fail");
+        assert!(format!("{error:#}").contains("injected exchange-back failure"));
+        assert_eq!(applied.len(), 1, "partial replacement remains journaled");
+        assert_eq!(fs::read(parent_path.join("settings"))?, b"host");
+
+        assert!(rollback_host_priority_paths(&parent, &stage, &applied, &[], &[]).is_empty());
+        assert_eq!(fs::read(parent_path.join("settings"))?, b"image");
+        assert!(!parent_path.join(&temp_name).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn exchange_back_sync_failure_cleans_staged_winner() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent_path = temp.path().join("parent");
+        let stage_path = temp.path().join("stage");
+        fs::create_dir(&parent_path)?;
+        fs::create_dir(&stage_path)?;
+        fs::write(parent_path.join("settings"), b"image")?;
+        fs::write(stage_path.join("image"), b"image")?;
+        fs::write(stage_path.join("host"), b"host")?;
+        let parent = cap_dir(&parent_path);
+        let stage = cap_dir(&stage_path);
+        let temp_name = unique_host_priority_name(OsStr::new("settings"), "stage")?;
+        fs::write(parent_path.join(&temp_name), b"host")?;
+        let metadata = fs::metadata(parent_path.join("settings"))?;
+        let displaced = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("image"),
+                sha256: hex::encode(openssl::sha::sha256(b"image")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::new(),
+        };
+        let output = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("host"),
+                sha256: hex::encode(openssl::sha::sha256(b"host")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::new(),
+        };
+        let mut exchanges = 0;
+        let mut applied = Vec::new();
+
+        let error = exchange_host_priority_entry_journaled_with_sync(
+            &parent,
+            &temp_name,
+            OsStr::new("settings"),
+            &output,
+            &displaced,
+            &stage,
+            |parent, temporary, name| {
+                exchanges += 1;
+                renameat_with(parent, temporary, parent, name, RenameFlags::EXCHANGE)?;
+                Ok(())
+            },
+            |_, _| anyhow::bail!("injected verification failure"),
+            |exchanged| {
+                if exchanged {
+                    applied.push(AppliedHostPriorityPath::Replaced {
+                        output: output.clone(),
+                        displaced: displaced.clone(),
+                        undo_name: PathBuf::from(&temp_name),
+                    });
+                } else {
+                    applied.pop();
+                }
+            },
+            |_| Err(rustix::io::Errno::IO.into()),
+        )
+        .expect_err("exchange-back sync fails");
+
+        assert_eq!(exchanges, 2, "exchange-back succeeded");
+        assert_eq!(
+            applied.len(),
+            0,
+            "restored replacement is no longer journaled"
+        );
+        assert_eq!(
+            error.downcast_ref::<rustix::io::Errno>(),
+            Some(&rustix::io::Errno::IO),
+            "exchange-back sync error must remain primary"
+        );
+        assert!(format!("{error:#}").contains("injected verification failure"));
+        assert_eq!(fs::read(parent_path.join("settings"))?, b"image");
+        let remaining = fs::read_dir(&parent_path)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(remaining, [OsString::from("settings")]);
+        assert!(
+            remaining
+                .iter()
+                .all(|name| !name.to_string_lossy().starts_with(".bootc-etc-stage."))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exchange_back_sync_and_staged_cleanup_failures_preserve_sync_error() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent_path = temp.path().join("parent");
+        let stage_path = temp.path().join("stage");
+        fs::create_dir(&parent_path)?;
+        fs::create_dir(&stage_path)?;
+        fs::write(parent_path.join("settings"), b"image")?;
+        fs::write(stage_path.join("image"), b"image")?;
+        fs::write(stage_path.join("host"), b"host")?;
+        let parent = cap_dir(&parent_path);
+        let stage = cap_dir(&stage_path);
+        let temp_name = unique_host_priority_name(OsStr::new("settings"), "stage")?;
+        fs::write(parent_path.join(&temp_name), b"host")?;
+        let metadata = fs::metadata(parent_path.join("settings"))?;
+        let displaced = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("image"),
+                sha256: hex::encode(openssl::sha::sha256(b"image")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::new(),
+        };
+        let output = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("host"),
+                sha256: hex::encode(openssl::sha::sha256(b"host")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::new(),
+        };
+        let mut exchanges = 0;
+        let mut applied = Vec::new();
+        let mut journal_updates = Vec::new();
+        let mut sync_attempts = 0;
+        let mut cleanup_attempts = 0;
+
+        let error = exchange_host_priority_entry_journaled_with_sync_and_cleanup(
+            &parent,
+            &temp_name,
+            OsStr::new("settings"),
+            &output,
+            &displaced,
+            &stage,
+            |parent, temporary, name| {
+                exchanges += 1;
+                renameat_with(parent, temporary, parent, name, RenameFlags::EXCHANGE)?;
+                Ok(())
+            },
+            |_, _| anyhow::bail!("injected verification failure"),
+            |exchanged| {
+                journal_updates.push(exchanged);
+                if exchanged {
+                    applied.push(AppliedHostPriorityPath::Replaced {
+                        output: output.clone(),
+                        displaced: displaced.clone(),
+                        undo_name: PathBuf::from(&temp_name),
+                    });
+                } else {
+                    applied.pop();
+                }
+            },
+            |_| {
+                sync_attempts += 1;
+                Err(rustix::io::Errno::IO.into())
+            },
+            |_, name, _| {
+                cleanup_attempts += 1;
+                assert_eq!(name, temp_name);
+                anyhow::bail!("injected staged-entry cleanup failure")
+            },
+        )
+        .expect_err("exchange-back sync and staged cleanup both fail");
+
+        assert_eq!(exchanges, 2, "exchange-back succeeded");
+        assert_eq!(sync_attempts, 1, "exchange-back parent sync failed");
+        assert_eq!(cleanup_attempts, 1, "staged cleanup was attempted");
+        assert_eq!(journal_updates, [true, false]);
+        assert!(
+            applied.is_empty(),
+            "restored replacement is no longer journaled"
+        );
+        assert_eq!(
+            error.downcast_ref::<rustix::io::Errno>(),
+            Some(&rustix::io::Errno::IO),
+            "exchange-back sync error must remain primary"
+        );
+        let error_chain = format!("{error:#}");
+        assert!(error_chain.contains("injected verification failure"));
+        assert!(error_chain.contains("injected staged-entry cleanup failure"));
+        assert_eq!(fs::read(parent_path.join("settings"))?, b"image");
+        assert_eq!(fs::read(parent_path.join(&temp_name))?, b"host");
+        let remaining = fs::read_dir(&parent_path)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(
+            remaining.len(),
+            2,
+            "staged entry remains after cleanup failure"
+        );
+        assert!(remaining.contains(&OsString::from("settings")));
+        assert!(remaining.contains(&temp_name));
+        Ok(())
+    }
 }
