@@ -1929,6 +1929,294 @@ impl MergeEtcAuditActions {
         };
     }
 }
+/// Keeps report publication state across the install and post-install migration.
+pub(crate) struct MergeEtcAuditState {
+    report: MergeEtcAuditReport,
+    relative_path: PathBuf,
+    explicit_path: bool,
+    target_root: Option<CapStdDir>,
+    deployment_root: Option<CapStdDir>,
+    stateroot_root: Option<CapStdDir>,
+    active: bool,
+    published: bool,
+}
+
+impl MergeEtcAuditState {
+    pub(crate) fn new(path: Option<&Path>, source_digest: &str) -> Result<Self> {
+        let explicit_path = path.is_some();
+        let relative_path = match path {
+            Some(path) => validate_audit_path(path)?,
+            None => default_audit_path(source_digest)?,
+        };
+        let timestamp = chrono::Utc::now();
+        let relative = relative_path
+            .to_str()
+            .context("Audit report path must be UTF-8")?
+            .to_owned();
+        Ok(Self {
+            report: MergeEtcAuditReport {
+                schema_version: AUDIT_SCHEMA_VERSION,
+                outcome: "failed",
+                code: "preflight_failed",
+                phase: "preflight",
+                timestamp: timestamp.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+                source_digest: source_digest.to_owned(),
+                report_path: relative,
+                scope: "target-root",
+                reconciliation_state: "not_started",
+                plan: MergeEtcAuditActions::empty(),
+                completed: MergeEtcAuditActions::empty(),
+                conflicts: Vec::new(),
+                reconciliation_failures: Vec::new(),
+            },
+            relative_path,
+            explicit_path,
+            target_root: None,
+            deployment_root: None,
+            stateroot_root: None,
+            active: false,
+            published: false,
+        })
+    }
+
+    pub(crate) fn set_target_root(&mut self, root: &CapStdDir) -> Result<()> {
+        self.target_root = Some(root.try_clone()?);
+        // From this point onward even image mount/open failures have enough
+        // information to publish the safe preflight failure report.
+        self.active = true;
+        Ok(())
+    }
+
+    pub(crate) fn set_deployment_root(&mut self, root: &CapStdDir) -> Result<()> {
+        self.deployment_root = Some(root.try_clone()?);
+        Ok(())
+    }
+
+    pub(crate) fn set_stateroot_root(&mut self, root: &CapStdDir) -> Result<()> {
+        self.stateroot_root = Some(root.try_clone()?);
+        Ok(())
+    }
+
+    pub(crate) fn set_preflight(&mut self, preflight: &EtcHostPriorityPreflight) -> Result<()> {
+        let mut added = Vec::new();
+        let mut replaced = Vec::new();
+        let mut accounts = Vec::new();
+        let mut backups = Vec::new();
+        for directory in &preflight.directories {
+            added.push(audit_entry(&directory.path, "added_from_host")?);
+        }
+        for operation in &preflight.operations {
+            let path = &operation.output.path;
+            let account = is_account_path(path);
+            if account {
+                accounts.push(audit_entry(
+                    path,
+                    if operation.displaced.is_some() {
+                        "merged_account_file"
+                    } else {
+                        "created_account_file_from_host"
+                    },
+                )?);
+            } else if operation.displaced.is_some() {
+                replaced.push(audit_entry(path, "host_entry_replaced_image_entry")?);
+            } else {
+                added.push(audit_entry(path, "added_from_host")?);
+            }
+            if operation.backup.is_some() {
+                backups.push(audit_entry(path, "preserved_displaced_image_entry")?);
+            }
+        }
+        sort_audit_entries(&mut added);
+        sort_audit_entries(&mut replaced);
+        sort_audit_entries(&mut accounts);
+        sort_audit_entries(&mut backups);
+        self.report.plan.added_host_only_paths = added;
+        self.report.plan.host_wins_replacements = replaced;
+        self.report.plan.account_file_merges = accounts;
+        self.report.plan.backups = backups;
+        self.report.plan.refresh_counts();
+        self.active = true;
+        Ok(())
+    }
+
+    pub(crate) fn fail(&mut self, phase: &'static str, conflicts: Vec<MergeEtcAuditConflict>) {
+        let conflicts = conflicts
+            .into_iter()
+            .filter(|conflict| safe_audit_conflict_path(&conflict.path).is_some())
+            .collect::<Vec<_>>();
+        let preflight_conflict = phase == "preflight" && !conflicts.is_empty();
+        self.report.outcome = if preflight_conflict {
+            "conflict"
+        } else {
+            "failed"
+        };
+        self.report.code = if preflight_conflict {
+            "preflight_conflict"
+        } else {
+            match phase {
+                "preflight" => "preflight_failed",
+                "install" => "install_failed",
+                "apply" => "apply_failed",
+                "post_install" => "post_install_failed",
+                _ => "operation_failed",
+            }
+        };
+        self.report.phase = phase;
+        self.report.conflicts = conflicts;
+        self.report.conflicts.sort_by(|a, b| a.path.cmp(&b.path));
+        self.active = true;
+    }
+
+    pub(crate) fn fail_selinux_label(&mut self, path: &Path) -> Result<()> {
+        let Some(path) = path.to_str() else {
+            self.fail("preflight", Vec::new());
+            return Ok(());
+        };
+        self.fail(
+            "preflight",
+            vec![MergeEtcAuditConflict {
+                path: format!("/etc/{path}"),
+                code: "selinux_label_conflict",
+            }],
+        );
+        Ok(())
+    }
+
+    fn has_conflicts(&self) -> bool {
+        !self.report.conflicts.is_empty()
+    }
+
+    pub(crate) fn success(&mut self) {
+        self.reconciliation_committed();
+        self.report.outcome = "success";
+        self.report.code = "success";
+        self.report.phase = "complete";
+        self.active = true;
+    }
+
+    pub(crate) fn reconciliation_committed(&mut self) {
+        self.report.completed = self.report.plan.clone();
+        self.report.reconciliation_state = "committed";
+    }
+
+    pub(crate) fn phase(&mut self, phase: &'static str) {
+        self.report.phase = phase;
+    }
+
+    pub(crate) fn finish_failed(&mut self, prefer_deployment: bool) -> Result<()> {
+        if self.active && !self.published {
+            if self.report.conflicts.is_empty() {
+                self.fail(self.report.phase, Vec::new());
+            }
+            if let Err(error) = self.publish(prefer_deployment) {
+                if self.explicit_path {
+                    return Err(error.context("Publishing user-specified --merge-etc audit report"));
+                }
+                tracing::warn!(
+                    "Failed to publish default --merge-etc audit report; consult the primary operation error for deployment state: {error:#}"
+                );
+            }
+            println!("{}", self.summary());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publish_success(&mut self) -> Result<()> {
+        if let Err(error) = self.publish(true) {
+            if self.explicit_path {
+                return Err(error.context(
+                    "Publishing successful --merge-etc audit report; deployment may already be applied",
+                ));
+            }
+            tracing::warn!(
+                "Deployment may already be applied, but the default --merge-etc audit report could not be published: {error:#}"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_failed_preserving_error(
+        &mut self,
+        primary: anyhow::Error,
+        prefer_deployment: bool,
+    ) -> anyhow::Error {
+        match self.finish_failed(prefer_deployment) {
+            Ok(()) => primary,
+            Err(audit_error) => primary.context(format!(
+                "Additionally failed to publish the --merge-etc audit report: {audit_error:#}"
+            )),
+        }
+    }
+
+    pub(crate) fn publish(&mut self, prefer_deployment: bool) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        // Defend the serialization boundary against unsafe path-specific
+        // conflict details.
+        self.report
+            .conflicts
+            .retain(|entry| safe_audit_conflict_path(&entry.path).is_some());
+        self.report
+            .reconciliation_failures
+            .retain(|entry| safe_audit_conflict_path(&entry.path).is_some());
+        let deployment_report = if prefer_deployment {
+            if self.relative_path.components().next() == Some(Component::Normal(OsStr::new("var")))
+            {
+                self.stateroot_root
+                    .as_ref()
+                    .map(|root| (root, "stateroot-var"))
+            } else {
+                None
+            }
+            .or_else(|| {
+                self.deployment_root
+                    .as_ref()
+                    .map(|root| (root, "deployment-root"))
+            })
+        } else {
+            None
+        };
+        let (root, scope) = match deployment_report {
+            Some((root, scope)) => (root, scope),
+            None => (
+                self.target_root
+                    .as_ref()
+                    .context("No target root is available for audit report publication")?,
+                if prefer_deployment && self.report.phase != "preflight" {
+                    "target-root-fallback"
+                } else {
+                    "target-root"
+                },
+            ),
+        };
+        let path = self.relative_path.as_path();
+        self.report.scope = scope;
+        let bytes = serde_json::to_vec_pretty(&self.report)?;
+        publish_noclobber(root, path, &bytes)?;
+        self.published = true;
+        Ok(())
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        format!(
+            "--merge-etc {}: planned {} host-only paths, {} host-wins replacements, {} account files, {} backups; completed {} host-only paths, {} host-wins replacements, {} account files, {} backups; {} conflicts ({}, scope: {})",
+            self.report.outcome,
+            self.report.plan.counts.added_host_only_paths,
+            self.report.plan.counts.host_wins_replacements,
+            self.report.plan.counts.account_file_merges,
+            self.report.plan.counts.backups,
+            self.report.completed.counts.added_host_only_paths,
+            self.report.completed.counts.host_wins_replacements,
+            self.report.completed.counts.account_file_merges,
+            self.report.completed.counts.backups,
+            self.report.conflicts.len(),
+            self.report.report_path,
+            self.report.scope,
+        )
+    }
+}
+
 fn default_audit_path(source_digest: &str) -> Result<PathBuf> {
     validate_source_digest(source_digest)?;
     let timestamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.fZ");
@@ -2058,6 +2346,183 @@ fn is_account_path(path: &Path) -> bool {
     ["passwd", "group", "shadow", "gshadow"]
         .iter()
         .any(|name| path == Path::new(name))
+}
+
+fn audit_report_matches(existing: &mut impl Read, expected: &[u8]) -> std::io::Result<bool> {
+    const BUFFER_SIZE: usize = 8 * 1024;
+
+    let mut buffer = [0; BUFFER_SIZE];
+    for expected_chunk in expected.chunks(BUFFER_SIZE) {
+        let mut filled = 0;
+        while filled < expected_chunk.len() {
+            match existing.read(&mut buffer[filled..expected_chunk.len()]) {
+                Ok(0) => return Ok(false),
+                Ok(read) => filled += read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        if &buffer[..expected_chunk.len()] != expected_chunk {
+            return Ok(false);
+        }
+    }
+
+    let mut extra = [0; 1];
+    loop {
+        match existing.read(&mut extra) {
+            Ok(0) => return Ok(true),
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn publish_noclobber(root: &CapStdDir, path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_noclobber_with_sync(root, path, bytes, |directory| {
+        // Capability directory handles may be O_PATH handles, which fsync
+        // rejects. Reopen the directory relative to its stable descriptor.
+        let readable = openat(
+            directory,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        fsync(readable)?;
+        Ok(())
+    })
+}
+
+fn publish_noclobber_with_sync(
+    root: &CapStdDir,
+    path: &Path,
+    bytes: &[u8],
+    mut sync_directory: impl FnMut(&OwnedFd) -> Result<()>,
+) -> Result<()> {
+    anyhow::ensure!(
+        !path.as_os_str().is_empty(),
+        "Audit report path must name a file"
+    );
+    let mut dir = root.as_fd().try_clone_to_owned()?;
+    let components = path.components().collect::<Vec<_>>();
+    anyhow::ensure!(!components.is_empty(), "Audit report path must name a file");
+    for component in &components[..components.len() - 1] {
+        let Component::Normal(name) = component else {
+            anyhow::bail!("Invalid audit report path");
+        };
+        match mkdirat(&dir, *name, Mode::from_raw_mode(0o755)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {
+                sync_directory(&dir).context("Synchronizing audit report parent directory")?
+            }
+            Err(error) => return Err(error.into()),
+        }
+        dir = openat(
+            &dir,
+            *name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?;
+    }
+    let Component::Normal(name) = components.last().context("Audit report path is empty")? else {
+        anyhow::bail!("Invalid audit report filename");
+    };
+    let temp_name = std::ffi::OsString::from(format!(".bootc-audit-{}.tmp", uuid::Uuid::new_v4()));
+    let temp_fd = openat(
+        &dir,
+        &temp_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::from_raw_mode(0o600),
+    )?;
+    let mut temp = std::fs::File::from(temp_fd);
+    let publish = (|| -> Result<()> {
+        temp.write_all(bytes)?;
+        temp.sync_all()?;
+        drop(temp);
+        match renameat_with(&dir, &temp_name, &dir, *name, RenameFlags::NOREPLACE) {
+            Ok(()) => Ok(()),
+            Err(rustix::io::Errno::EXIST) => {
+                let existing_fd = openat(
+                    &dir,
+                    *name,
+                    OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                    Mode::empty(),
+                )?;
+                let mut existing = std::fs::File::from(existing_fd);
+                anyhow::ensure!(
+                    existing.metadata()?.is_file(),
+                    "Audit report path already exists and is not a regular file"
+                );
+                anyhow::ensure!(
+                    audit_report_matches(&mut existing, bytes)?,
+                    "Audit report path already exists with different content"
+                );
+                unlinkat(&dir, &temp_name, AtFlags::empty())?;
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
+    })();
+    if publish.is_err() {
+        let _ = unlinkat(&dir, &temp_name, AtFlags::empty());
+    }
+    publish?;
+    sync_directory(&dir).context("Synchronizing audit report directory")?;
+    Ok(())
+}
+
+/// A leaf or directory copied into preflight staging. `data` is always an
+/// immutable snapshot; applying a plan never reopens the host's `/etc`.
+#[derive(Debug, Clone)]
+struct HostPriorityEntry {
+    path: PathBuf,
+    kind: HostPriorityEntryKind,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    xattrs: std::collections::BTreeMap<OsString, Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+enum HostPriorityEntryKind {
+    Directory,
+    // Regular-file digests cover file contents. Symlink digests cover the raw
+    // link-target bytes, never the contents the link might resolve to.
+    Regular {
+        staged_path: PathBuf,
+        sha256: String,
+    },
+    Symlink {
+        target: OsString,
+        sha256: String,
+    },
+}
+
+#[derive(Debug)]
+struct HostPriorityOperation {
+    output: HostPriorityEntry,
+    displaced: Option<HostPriorityEntry>,
+    backup: Option<HostPriorityEntry>,
+}
+
+/// A completely staged host-priority `/etc` reconciliation. It is constructed
+/// before any boot cleanup and contains no references to the live host tree.
+pub(crate) struct EtcHostPriorityPreflight {
+    operations: Vec<HostPriorityOperation>,
+    directories: Vec<HostPriorityEntry>,
+    labels: Vec<(PathBuf, u32)>,
+    staged_etc: CapStdDir,
+    _staging: tempfile::TempDir,
+    staging_identity: (u64, u64),
+}
+
+impl EtcHostPriorityPreflight {
+    pub(crate) fn labels(&self) -> &[(PathBuf, u32)] {
+        &self.labels
+    }
+
+    pub(crate) fn staging_identity(&self) -> (u64, u64) {
+        self.staging_identity
+    }
 }
 
 #[cfg(test)]
@@ -3356,5 +3821,86 @@ mod tests {
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].path, "/etc/ssh/sshd_config");
         assert_eq!(conflicts[0].code, "structural_conflict");
+    }
+
+    #[test]
+    fn audit_general_preflight_failure_uses_safe_code() -> Result<()> {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let mut report = MergeEtcAuditState::new(None, &digest)?;
+        report.fail("preflight", Vec::new());
+        let json = serde_json::to_value(&report.report)?;
+        assert_eq!(json["outcome"], "failed");
+        assert_eq!(json["phase"], "preflight");
+        assert_eq!(json["code"], "preflight_failed");
+        assert!(json["conflicts"].as_array().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn audit_report_publication_is_noclobber() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = CapStdDir::open_ambient_dir(temp.path(), ambient_authority())?;
+        let report = Path::new("var/audit/report.json");
+        publish_noclobber(&root, report, b"first report")?;
+        assert_eq!(std::fs::read(temp.path().join(report))?, b"first report");
+        assert!(publish_noclobber(&root, report, b"different report").is_err());
+        assert_eq!(std::fs::read(temp.path().join(report))?, b"first report");
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_actions_are_classified_in_the_audit_plan() -> Result<()> {
+        let staged = tempfile::tempdir()?;
+        let staged_etc = CapStdDir::open_ambient_dir(staged.path(), ambient_authority())?;
+        let entry = |path: &str| HostPriorityEntry {
+            path: PathBuf::from(path),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from(path),
+                sha256: "digest".to_owned(),
+            },
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            xattrs: Default::default(),
+        };
+        let mut host_dir = entry("host-dir");
+        host_dir.kind = HostPriorityEntryKind::Directory;
+        let preflight = EtcHostPriorityPreflight {
+            operations: vec![
+                HostPriorityOperation {
+                    output: entry("host.conf"),
+                    displaced: None,
+                    backup: None,
+                },
+                HostPriorityOperation {
+                    output: entry("settings.conf"),
+                    displaced: Some(entry("settings.conf")),
+                    backup: Some(entry("settings.conf")),
+                },
+                HostPriorityOperation {
+                    output: entry("passwd"),
+                    displaced: Some(entry("passwd")),
+                    backup: Some(entry("passwd")),
+                },
+            ],
+            directories: vec![host_dir],
+            labels: Vec::new(),
+            staged_etc,
+            _staging: staged,
+            staging_identity: (0, 0),
+        };
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let mut audit = MergeEtcAuditState::new(None, &digest)?;
+        audit.set_preflight(&preflight)?;
+
+        assert_eq!(audit.report.plan.counts.added_host_only_paths, 2);
+        assert_eq!(audit.report.plan.counts.host_wins_replacements, 1);
+        assert_eq!(audit.report.plan.counts.account_file_merges, 1);
+        assert_eq!(audit.report.plan.counts.backups, 2);
+        assert_eq!(
+            audit.report.plan.account_file_merges[0].action,
+            "merged_account_file"
+        );
+        Ok(())
     }
 }
