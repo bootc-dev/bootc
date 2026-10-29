@@ -3323,6 +3323,51 @@ fn read_nsswitch_config(
     anyhow::bail!("{description} symlink target does not resolve to a regular file")
 }
 
+fn traverse_preflight_trees(
+    root_etc: &CapStdDir,
+    usr_etc: &CapStdDir,
+    host_etc: &CapStdDir,
+    context: &'static str,
+) -> Result<(
+    etc_merge::LayeredHostPriorityTree,
+    composefs_ctl::composefs::generic_tree::FileSystem<etc_merge::CustomMetadata>,
+)> {
+    etc_merge::traverse_etc_host_priority_layered(root_etc, usr_etc, host_etc).map_err(|error| {
+        let unsupported_path = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<etc_merge::UnsupportedInodeType>())
+            .map(|unsupported| unsupported.path.clone());
+        let error = error.context(context);
+        match unsupported_path {
+            Some(path) => preflight_conflict_error(error, [path], "unsupported_inode_type"),
+            None => error,
+        }
+    })
+}
+
+/// Treat an inaccessible generated path as a conflict when an ancestor cannot
+/// be traversed without following a symlink or through a non-directory. Other
+/// errors remain errors during preflight, and are not exposed in audit output.
+fn generated_path_conflict(root: &CapStdDir, path: &Path) -> Result<bool> {
+    match path_exists_nofollow(root, path) {
+        Ok(exists) => Ok(exists),
+        Err(error) if is_inaccessible_ancestor(&error) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn is_inaccessible_ancestor(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            io.kind() == std::io::ErrorKind::NotADirectory || io.raw_os_error() == Some(libc::ELOOP)
+        }) || cause
+            .downcast_ref::<rustix::io::Errno>()
+            .is_some_and(|errno| {
+                *errno == rustix::io::Errno::LOOP || *errno == rustix::io::Errno::NOTDIR
+            })
+    })
+}
+
 fn read_account_files(
     root: &CapStdDir,
     expected: &std::collections::BTreeMap<PathBuf, Option<etc_merge::HostPriorityEntrySnapshot>>,
@@ -3666,6 +3711,200 @@ fn validate_nss_action(action: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn check_host_priority_backup_collision(
+    root_etc: &CapStdDir,
+    usr_etc: &CapStdDir,
+    host_etc: &CapStdDir,
+    expected: &HostPriorityEntry,
+    staged: &CapStdDir,
+    names: &mut BTreeSet<PathBuf>,
+) -> Result<bool> {
+    let path = &expected.path;
+    if !names.insert(path.to_path_buf()) {
+        return Err(preflight_conflict_error(
+            anyhow::anyhow!("Multiple displaced /etc entries map to backup path {path:?}"),
+            [path.to_path_buf()],
+            "backup_collision",
+        ));
+    }
+    let mut existed = false;
+    for (origin, tree) in [
+        (BackupSidecarOrigin::RootImage, root_etc),
+        (BackupSidecarOrigin::UsrImage, usr_etc),
+        (BackupSidecarOrigin::Host, host_etc),
+    ] {
+        if path_exists_nofollow(tree, path)? {
+            existed = true;
+            if !optional_entry_matches(tree, expected, staged)? {
+                return Err(preflight_conflict_error(
+                    BackupSidecarCollision {
+                        sidecar: path.to_path_buf(),
+                        origin,
+                    }
+                    .into(),
+                    [path.to_path_buf()],
+                    "backup_collision",
+                ));
+            }
+        }
+    }
+    Ok(existed)
+}
+
+fn check_backup_output_aliases(
+    operations: &[HostPriorityOperation],
+    directories: &[HostPriorityEntry],
+) -> Result<()> {
+    let output_paths = operations
+        .iter()
+        .map(|operation| operation.output.path.clone())
+        .chain(directories.iter().map(|entry| entry.path.clone()))
+        .collect::<BTreeSet<_>>();
+    for operation in operations {
+        if let Some(backup) = &operation.backup
+            && output_paths.contains(&backup.path)
+        {
+            return Err(preflight_conflict_error(
+                anyhow::anyhow!(
+                    "Backup path {:?} collides with a planned /etc output",
+                    backup.path
+                ),
+                [backup.path.clone()],
+                "backup_collision",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn entry_payload_eq(
+    left: &HostPriorityEntry,
+    right: &HostPriorityEntry,
+    staged: &CapStdDir,
+) -> Result<bool> {
+    Ok(match (&left.kind, &right.kind) {
+        (
+            HostPriorityEntryKind::Regular { staged_path: a, .. },
+            HostPriorityEntryKind::Regular { staged_path: b, .. },
+        ) => {
+            let mut left = staged.open(a)?;
+            let mut right = staged.open(b)?;
+            readers_equal(&mut left, &mut right)?
+        }
+        (
+            HostPriorityEntryKind::Symlink { target: a, .. },
+            HostPriorityEntryKind::Symlink { target: b, .. },
+        ) => a == b,
+        (HostPriorityEntryKind::Directory, HostPriorityEntryKind::Directory) => true,
+        _ => false,
+    })
+}
+
+fn readers_equal(left: &mut impl Read, right: &mut impl Read) -> Result<bool> {
+    fn fill(reader: &mut impl Read, buffer: &mut [u8]) -> Result<usize> {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            let size = reader.read(&mut buffer[filled..])?;
+            if size == 0 {
+                break;
+            }
+            filled += size;
+        }
+        Ok(filled)
+    }
+
+    let mut left_buffer = [0; STAGING_IO_BUFFER_SIZE];
+    let mut right_buffer = [0; STAGING_IO_BUFFER_SIZE];
+    loop {
+        let left_size = fill(left, &mut left_buffer)?;
+        let right_size = fill(right, &mut right_buffer)?;
+        if left_size != right_size || left_buffer[..left_size] != right_buffer[..right_size] {
+            return Ok(false);
+        }
+        if left_size == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn entry_metadata_eq_all(left: &HostPriorityEntry, right: &HostPriorityEntry) -> bool {
+    left.mode == right.mode
+        && left.uid == right.uid
+        && left.gid == right.gid
+        && left.xattrs == right.xattrs
+}
+
+fn optional_entry_matches(
+    root: &CapStdDir,
+    expected: &HostPriorityEntry,
+    staged: &CapStdDir,
+) -> Result<bool> {
+    let (parent, name) = match open_parent_nofollow(root, &expected.path) {
+        Ok(parent) => parent,
+        Err(error) if is_not_found(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    entry_matches_in_parent(&parent, &name, expected, staged)
+}
+
+fn entry_matches_in_parent(
+    parent: &CapStdDir,
+    name: &OsStr,
+    expected: &HostPriorityEntry,
+    staged: &CapStdDir,
+) -> Result<bool> {
+    let metadata = match parent.symlink_metadata(name) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let kind_matches = match &expected.kind {
+        HostPriorityEntryKind::Directory => metadata.is_dir(),
+        HostPriorityEntryKind::Regular { .. } => metadata.is_file(),
+        HostPriorityEntryKind::Symlink { .. } => metadata.is_symlink(),
+    };
+    if !kind_matches
+        || metadata.mode() != expected.mode
+        || metadata.uid() != expected.uid
+        || metadata.gid() != expected.gid
+        || !xattrs_equal_ignoring_selinux(&read_nofollow_xattrs(parent, name)?, &expected.xattrs)
+    {
+        return Ok(false);
+    }
+    match &expected.kind {
+        HostPriorityEntryKind::Directory => Ok(true),
+        HostPriorityEntryKind::Regular { staged_path, .. } => {
+            let fd = openat(
+                parent.as_filelike_view::<std::fs::File>().as_fd(),
+                name,
+                OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDONLY,
+                Mode::empty(),
+            )?;
+            let mut actual = std::fs::File::from(fd);
+            let mut expected_file = staged.open(staged_path)?;
+            if actual.metadata()?.len() != expected_file.metadata()?.len() {
+                return Ok(false);
+            }
+            readers_equal(&mut actual, &mut expected_file)
+        }
+        HostPriorityEntryKind::Symlink { target, .. } => Ok(OsString::from_vec(
+            rustix::fs::readlinkat(parent, name, vec![])?.into_bytes(),
+        ) == *target),
+    }
+}
+
+fn xattrs_equal_ignoring_selinux(
+    actual: &std::collections::BTreeMap<OsString, Vec<u8>>,
+    expected: &std::collections::BTreeMap<OsString, Vec<u8>>,
+) -> bool {
+    actual
+        .iter()
+        .filter(|(name, _)| name.as_bytes() != b"security.selinux")
+        .eq(expected
+            .iter()
+            .filter(|(name, _)| name.as_bytes() != b"security.selinux"))
 }
 
 #[cfg(test)]
@@ -4921,6 +5160,116 @@ mod tests {
 
     fn cap_dir(path: &Path) -> CapStdDir {
         CapStdDir::open_ambient_dir(path, ambient_authority()).unwrap()
+    }
+
+    #[test]
+    fn generated_paths_conflict_through_blocked_or_symlinked_ancestors() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path().join("etc");
+        std::fs::create_dir(&root_path)?;
+        let root = cap_dir(&root_path);
+        let generated = Path::new("tmpfiles.d/bootc-root-ssh.conf");
+
+        std::fs::write(root_path.join("tmpfiles.d"), b"not a directory")?;
+        assert!(generated_path_conflict(&root, generated)?);
+        std::fs::remove_file(root_path.join("tmpfiles.d"))?;
+
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside)?;
+        std::os::unix::fs::symlink(&outside, root_path.join("tmpfiles.d"))?;
+        assert!(generated_path_conflict(&root, generated)?);
+        std::fs::remove_file(root_path.join("tmpfiles.d"))?;
+
+        assert!(!generated_path_conflict(&root, generated)?);
+        Ok(())
+    }
+
+    #[test]
+    fn backup_sidecars_must_match_the_staged_payload_and_not_alias_outputs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path().join("root-etc");
+        let usr_path = temp.path().join("usr-etc");
+        let host_path = temp.path().join("host-etc");
+        let stage_path = temp.path().join("stage");
+        for path in [&root_path, &usr_path, &host_path, &stage_path] {
+            std::fs::create_dir(path)?;
+        }
+        let sidecar = Path::new("settings.bootc_digest");
+        std::fs::write(stage_path.join("data"), b"expected")?;
+        std::fs::write(host_path.join(sidecar), b"expected")?;
+        std::fs::set_permissions(
+            host_path.join(sidecar),
+            std::fs::Permissions::from_mode(0o600),
+        )?;
+        let metadata = std::fs::symlink_metadata(host_path.join(sidecar))?;
+        let expected = HostPriorityEntry {
+            path: sidecar.to_path_buf(),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("data"),
+                sha256: "digest".to_owned(),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: Default::default(),
+        };
+        let root = cap_dir(&root_path);
+        let usr = cap_dir(&usr_path);
+        let host = cap_dir(&host_path);
+        let stage = cap_dir(&stage_path);
+        let mut names = BTreeSet::new();
+        assert!(check_host_priority_backup_collision(
+            &root, &usr, &host, &expected, &stage, &mut names,
+        )?);
+
+        let operation = HostPriorityOperation {
+            output: expected.clone(),
+            displaced: None,
+            backup: Some(expected.clone()),
+        };
+        assert!(check_backup_output_aliases(&[operation], &[]).is_err());
+
+        std::fs::write(host_path.join(sidecar), b"different")?;
+        let error = check_host_priority_backup_collision(
+            &root,
+            &usr,
+            &host,
+            &expected,
+            &stage,
+            &mut BTreeSet::new(),
+        )
+        .unwrap_err();
+        let conflicts = audit_preflight_conflicts(&error);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].path, "/etc/settings.bootc_digest");
+        assert_eq!(conflicts[0].code, "backup_collision");
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_inode_traversal_becomes_a_safe_preflight_conflict() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path().join("root-etc");
+        let usr_path = temp.path().join("usr-etc");
+        let host_path = temp.path().join("host-etc");
+        for path in [&root_path, &usr_path, &host_path] {
+            std::fs::create_dir(path)?;
+        }
+        let root = cap_dir(&root_path);
+        let usr = cap_dir(&usr_path);
+        let host = cap_dir(&host_path);
+        mkfifoat(host.as_fd(), "unsupported-fifo", Mode::from_raw_mode(0o600))?;
+
+        let error =
+            match traverse_preflight_trees(&root, &usr, &host, "test host-priority traversal") {
+                Ok(_) => anyhow::bail!("unsupported inode unexpectedly passed traversal"),
+                Err(error) => error,
+            };
+        let conflicts = audit_preflight_conflicts(&error);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].path, "/etc/unsupported-fifo");
+        assert_eq!(conflicts[0].code, "unsupported_inode_type");
+        Ok(())
     }
 
     fn parse_effective_nsswitch(
