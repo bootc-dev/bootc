@@ -3488,6 +3488,22 @@ fn copy_and_hash(reader: &mut impl Read, writer: &mut impl Write) -> Result<Stri
     Ok(hex::encode(hasher.finish()))
 }
 
+fn fsync_directory(directory: &CapStdDir) -> Result<()> {
+    // Sync the containing directory after namespace changes. This does not
+    // make the multi-path transaction crash-atomic; regular file data and
+    // metadata are synced separately, while symlink metadata has no fd to sync.
+    // Capability directory handles may be O_PATH handles, which are not
+    // accepted by fsync(2), so reopen the same directory as a readable fd.
+    let fd = openat(
+        directory.as_fd(),
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    fsync(fd)?;
+    Ok(())
+}
+
 fn proc_fd_path(parent: &CapStdDir, name: &OsStr) -> PathBuf {
     Path::new(&format!(
         "/proc/self/fd/{}",
@@ -4276,6 +4292,311 @@ fn entry_metadata_eq_all(left: &HostPriorityEntry, right: &HostPriorityEntry) ->
         && left.uid == right.uid
         && left.gid == right.gid
         && left.xattrs == right.xattrs
+}
+
+#[cfg(test)]
+fn set_entry_metadata(root: &CapStdDir, entry: &HostPriorityEntry) -> Result<()> {
+    let (parent, name) = open_parent_nofollow(root, &entry.path)?;
+    set_entry_metadata_in_parent(&parent, &name, entry)
+}
+
+fn set_entry_metadata_in_parent(
+    parent: &CapStdDir,
+    name: &OsStr,
+    entry: &HostPriorityEntry,
+) -> Result<()> {
+    chownat(
+        parent,
+        name,
+        Some(Uid::from_raw(entry.uid)),
+        Some(Gid::from_raw(entry.gid)),
+        AtFlags::SYMLINK_NOFOLLOW,
+    )?;
+    let xattr_path = proc_fd_path(parent, name);
+    if !matches!(&entry.kind, HostPriorityEntryKind::Symlink { .. }) {
+        parent.set_permissions(name, Permissions::from_mode(entry.mode))?;
+    }
+    let actual_xattrs = read_nofollow_xattrs(parent, name)?;
+    for attr in actual_xattrs
+        .keys()
+        .filter(|attr| attr.as_bytes() != b"security.selinux" && !entry.xattrs.contains_key(*attr))
+    {
+        lremovexattr(&xattr_path, attr).with_context(|| {
+            format!("Removing inherited xattr {attr:?} on /etc/{:?}", entry.path)
+        })?;
+    }
+    for (attr, value) in &entry.xattrs {
+        if attr.as_bytes() == b"security.selinux" {
+            continue;
+        }
+        lsetxattr(&xattr_path, attr, value, XattrFlags::empty())
+            .with_context(|| format!("Setting xattr {attr:?} on /etc/{:?}", entry.path))?;
+    }
+    anyhow::ensure!(
+        xattrs_equal_ignoring_selinux(&read_nofollow_xattrs(parent, name)?, &entry.xattrs),
+        "/etc entry {:?} has unexpected non-SELinux xattrs after normalization",
+        entry.path
+    );
+    Ok(())
+}
+
+fn create_temporary_entry(
+    staged: &CapStdDir,
+    parent: &CapStdDir,
+    temp_name: &OsStr,
+    entry: &HostPriorityEntry,
+) -> Result<()> {
+    create_temporary_entry_with_sync(staged, parent, temp_name, entry, |file| {
+        file.sync_all()?;
+        Ok(())
+    })
+}
+
+fn create_temporary_entry_with_sync(
+    staged: &CapStdDir,
+    parent: &CapStdDir,
+    temp_name: &OsStr,
+    entry: &HostPriorityEntry,
+    mut sync_file: impl FnMut(&std::fs::File) -> Result<()>,
+) -> Result<()> {
+    let result = (|| {
+        let mut regular_file = None;
+        match &entry.kind {
+            HostPriorityEntryKind::Directory => {
+                anyhow::bail!("Cannot publish a directory as a leaf")
+            }
+            HostPriorityEntryKind::Regular { staged_path, .. } => {
+                let mut source = staged.open(staged_path)?;
+                let fd = openat(
+                    parent.as_fd(),
+                    temp_name,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::CLOEXEC
+                        | OFlags::NOFOLLOW,
+                    Mode::from_raw_mode(0o600),
+                )?;
+                let mut target = std::fs::File::from(fd);
+                std::io::copy(&mut source, &mut target)?;
+                sync_file(&target)?;
+                regular_file = Some(target);
+            }
+            HostPriorityEntryKind::Symlink { target, .. } => {
+                symlinkat(target, parent, temp_name)?;
+            }
+        }
+        set_entry_metadata_in_parent(parent, temp_name, entry).and_then(|()| {
+            anyhow::ensure!(
+                entry_matches_in_parent(parent, temp_name, entry, staged)?,
+                "Temporary /etc entry {:?} does not match its staged metadata or content",
+                entry.path
+            );
+            if let Some(file) = regular_file.as_ref() {
+                // Sync normalized regular-file metadata before publication.
+                // Symlink metadata has no equivalent file descriptor to sync,
+                // so this does not make symlink metadata durable.
+                sync_file(file).context("Synchronizing temporary /etc entry metadata")?;
+            }
+            Ok(())
+        })
+    })();
+    if let Err(error) = result {
+        let _ = remove_entry(parent, temp_name, entry);
+        return Err(error);
+    }
+    Ok(())
+}
+
+static NEXT_HOST_PRIORITY_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+fn unique_host_priority_name(basename: &OsStr, purpose: &str) -> Result<OsString> {
+    for _ in 0..100 {
+        let id = NEXT_HOST_PRIORITY_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let name = OsString::from(format!(
+            ".bootc-etc-{purpose}.{}.{}.{}",
+            std::process::id(),
+            Uuid::new_v4(),
+            id
+        ));
+        if &name != basename {
+            return Ok(name);
+        }
+    }
+    anyhow::bail!("Unable to allocate a unique /etc staging name")
+}
+
+fn remove_entry(parent: &CapStdDir, name: &OsStr, entry: &HostPriorityEntry) -> Result<()> {
+    if matches!(&entry.kind, HostPriorityEntryKind::Directory) {
+        parent.remove_dir(name)?;
+    } else {
+        parent.remove_file(name)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn exchange_host_priority_entry(
+    parent: &CapStdDir,
+    temp_name: &OsStr,
+    name: &OsStr,
+    output: &HostPriorityEntry,
+    displaced: &HostPriorityEntry,
+    staged: &CapStdDir,
+    after_exchange: impl FnOnce(&CapStdDir, &OsStr) -> Result<()>,
+) -> Result<()> {
+    exchange_host_priority_entry_with(
+        parent,
+        temp_name,
+        name,
+        output,
+        displaced,
+        staged,
+        |parent, temp_name, name| {
+            renameat_with(parent, temp_name, parent, name, RenameFlags::EXCHANGE)?;
+            Ok(())
+        },
+        after_exchange,
+    )
+}
+
+#[cfg(test)]
+fn exchange_host_priority_entry_with(
+    parent: &CapStdDir,
+    temp_name: &OsStr,
+    name: &OsStr,
+    output: &HostPriorityEntry,
+    displaced: &HostPriorityEntry,
+    staged: &CapStdDir,
+    exchange: impl FnMut(&CapStdDir, &OsStr, &OsStr) -> Result<()>,
+    after_exchange: impl FnOnce(&CapStdDir, &OsStr) -> Result<()>,
+) -> Result<()> {
+    exchange_host_priority_entry_journaled(
+        parent,
+        temp_name,
+        name,
+        output,
+        displaced,
+        staged,
+        exchange,
+        after_exchange,
+        |_| {},
+    )
+}
+
+fn exchange_host_priority_entry_journaled(
+    parent: &CapStdDir,
+    temp_name: &OsStr,
+    name: &OsStr,
+    output: &HostPriorityEntry,
+    displaced: &HostPriorityEntry,
+    staged: &CapStdDir,
+    exchange: impl FnMut(&CapStdDir, &OsStr, &OsStr) -> Result<()>,
+    after_exchange: impl FnOnce(&CapStdDir, &OsStr) -> Result<()>,
+    update_journal: impl FnMut(bool),
+) -> Result<()> {
+    exchange_host_priority_entry_journaled_with_sync(
+        parent,
+        temp_name,
+        name,
+        output,
+        displaced,
+        staged,
+        exchange,
+        after_exchange,
+        update_journal,
+        fsync_directory,
+    )
+}
+
+fn exchange_host_priority_entry_journaled_with_sync(
+    parent: &CapStdDir,
+    temp_name: &OsStr,
+    name: &OsStr,
+    output: &HostPriorityEntry,
+    displaced: &HostPriorityEntry,
+    staged: &CapStdDir,
+    exchange: impl FnMut(&CapStdDir, &OsStr, &OsStr) -> Result<()>,
+    after_exchange: impl FnOnce(&CapStdDir, &OsStr) -> Result<()>,
+    update_journal: impl FnMut(bool),
+    sync_directory: impl FnMut(&CapStdDir) -> Result<()>,
+) -> Result<()> {
+    exchange_host_priority_entry_journaled_with_sync_and_cleanup(
+        parent,
+        temp_name,
+        name,
+        output,
+        displaced,
+        staged,
+        exchange,
+        after_exchange,
+        update_journal,
+        sync_directory,
+        remove_entry,
+    )
+}
+
+fn exchange_host_priority_entry_journaled_with_sync_and_cleanup(
+    parent: &CapStdDir,
+    temp_name: &OsStr,
+    name: &OsStr,
+    output: &HostPriorityEntry,
+    displaced: &HostPriorityEntry,
+    staged: &CapStdDir,
+    mut exchange: impl FnMut(&CapStdDir, &OsStr, &OsStr) -> Result<()>,
+    after_exchange: impl FnOnce(&CapStdDir, &OsStr) -> Result<()>,
+    mut update_journal: impl FnMut(bool),
+    mut sync_directory: impl FnMut(&CapStdDir) -> Result<()>,
+    cleanup_after_sync_failure: impl FnOnce(&CapStdDir, &OsStr, &HostPriorityEntry) -> Result<()>,
+) -> Result<()> {
+    if let Err(error) = exchange(parent, temp_name, name) {
+        return match remove_entry(parent, temp_name, output) {
+            Ok(()) => Err(error).context("Atomically publishing host-priority /etc replacement"),
+            Err(cleanup_error) => Err(error).context(format!(
+                "Atomically publishing host-priority /etc replacement; additionally failed to remove staged entry: {cleanup_error:#}"
+            )),
+        };
+    }
+    // Record the namespace mutation before any verification or sync can fail;
+    // the caller's transaction rollback owns this replacement from here on.
+    update_journal(true);
+
+    let verification = after_exchange(parent, temp_name).and_then(|()| {
+        sync_directory(parent).context("Synchronizing host-priority /etc replacement")?;
+        anyhow::ensure!(
+            entry_matches_in_parent(parent, temp_name, displaced, staged)?,
+            "Displaced image leaf at {:?} does not match the planned entry after exchange",
+            displaced.path
+        );
+        Ok(())
+    });
+    if let Err(error) = verification {
+        if let Err(rollback_error) = exchange(parent, temp_name, name) {
+            return Err(error.context(format!(
+                "Additionally failed to exchange back host-priority /etc replacement: {rollback_error}"
+            )));
+        }
+        // The namespace is restored once exchange-back succeeds. Remove the
+        // journal entry then, even if the following durability sync fails.
+        update_journal(false);
+        if let Err(sync_error) = sync_directory(parent) {
+            return match cleanup_after_sync_failure(parent, temp_name, output) {
+                Ok(()) => Err(sync_error).context(format!(
+                    "Synchronizing host-priority /etc exchange-back after failed replacement verification: {error:#}"
+                )),
+                Err(cleanup_error) => Err(sync_error).context(format!(
+                    "Synchronizing host-priority /etc exchange-back after failed replacement verification: {error:#}; additionally failed to clean staged replacement: {cleanup_error:#}"
+                )),
+            };
+        }
+        if let Err(cleanup_error) = remove_entry(parent, temp_name, output) {
+            return Err(error.context(format!(
+                "Additionally failed to clean staged replacement after exchange rollback: {cleanup_error:#}"
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn optional_entry_matches(
