@@ -4599,6 +4599,330 @@ fn exchange_host_priority_entry_journaled_with_sync_and_cleanup(
     Ok(())
 }
 
+/// Label operations are isolated from transaction orchestration so tests can
+/// exercise the exact production decision and rollback paths without relying
+/// on the host's SELinux policy or labels.
+trait HostPriorityLabelOps {
+    fn prepare(&mut self) -> Result<()>;
+    fn require_label(&mut self, root: &CapStdDir, path: &Path) -> Result<Vec<u8>>;
+    fn relabel(&mut self, root: &CapStdDir, path: &Path) -> Result<()>;
+    fn read_label(&mut self, root: &CapStdDir, path: &Path) -> Result<Option<Vec<u8>>>;
+    fn restore_label(&mut self, root: &CapStdDir, path: &Path, label: Option<&[u8]>) -> Result<()>;
+}
+
+#[derive(Debug)]
+enum AppliedHostPriorityPath {
+    Added(HostPriorityEntry),
+    Replaced {
+        output: HostPriorityEntry,
+        displaced: HostPriorityEntry,
+        undo_name: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostPriorityDirectoryState {
+    CreatedNow,
+    Resumable,
+    Shared,
+}
+
+fn selinux_label_matches(actual: Option<&[u8]>, expected: &[u8]) -> bool {
+    actual.is_some_and(|actual| {
+        // The kernel may expose the security context with its terminating NUL,
+        // while ostree's policy API returns the same context without it.
+        actual == expected || actual.strip_suffix(&[0]) == Some(expected)
+    })
+}
+
+fn restore_host_priority_labels(
+    label_ops: &mut dyn HostPriorityLabelOps,
+    destination: &CapStdDir,
+    staged: &CapStdDir,
+    labels: &[(HostPriorityEntry, Option<Vec<u8>>)],
+) -> Vec<HostPriorityCleanupFailure> {
+    let mut failures = Vec::new();
+    for (entry, original_label) in labels.iter().rev() {
+        let result = (|| -> Result<()> {
+            let (parent, name) = open_parent_nofollow(destination, &entry.path)?;
+            anyhow::ensure!(
+                entry_matches_in_parent(&parent, &name, entry, staged)?,
+                "Pre-existing path {:?} changed before label restoration",
+                entry.path
+            );
+            let current_label = label_ops.read_label(destination, &entry.path)?;
+            if current_label.as_deref() == original_label.as_deref() {
+                return Ok(());
+            }
+            label_ops.restore_label(destination, &entry.path, original_label.as_deref())
+        })();
+        if let Err(error) = result {
+            failures.push(HostPriorityCleanupFailure {
+                path: entry.path.clone(),
+                code: "label_restoration_failed",
+                diagnostic: format!("SELinux label restoration failed: {error:#}"),
+            });
+        }
+    }
+    failures
+}
+
+fn rollback_host_priority_paths(
+    destination: &CapStdDir,
+    staged: &CapStdDir,
+    applied: &[AppliedHostPriorityPath],
+    backups: &[HostPriorityEntry],
+    directories: &[HostPriorityEntry],
+) -> Vec<HostPriorityCleanupFailure> {
+    let mut failures = Vec::new();
+    for path in applied.iter().rev() {
+        let result = (|| -> Result<()> {
+            match path {
+                AppliedHostPriorityPath::Added(output) => {
+                    anyhow::ensure!(
+                        optional_entry_matches(destination, output, staged)?,
+                        "Added output {:?} changed before rollback",
+                        output.path
+                    );
+                    let (parent, name) = open_parent_nofollow(destination, &output.path)?;
+                    parent.remove_file(name)?;
+                    fsync_directory(&parent)?;
+                }
+                AppliedHostPriorityPath::Replaced {
+                    output,
+                    displaced,
+                    undo_name,
+                } => {
+                    let (parent, name) = open_parent_nofollow(destination, &output.path)?;
+                    let undo = undo_name
+                        .file_name()
+                        .context("Rollback path has no filename")?;
+                    anyhow::ensure!(
+                        entry_matches_in_parent(&parent, &name, output, staged)?
+                            && entry_matches_in_parent(&parent, undo, displaced, staged)?,
+                        "Replacement or undo entry for {:?} changed before rollback",
+                        output.path
+                    );
+                    renameat_with(&parent, undo, &parent, &name, RenameFlags::EXCHANGE)?;
+                    fsync_directory(&parent)?;
+                    parent.remove_file(undo)?;
+                    fsync_directory(&parent)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let output = match path {
+                AppliedHostPriorityPath::Added(output)
+                | AppliedHostPriorityPath::Replaced { output, .. } => output,
+            };
+            failures.push(HostPriorityCleanupFailure {
+                path: output.path.clone(),
+                code: "rollback_failed",
+                diagnostic: format!("content rollback failed: {error:#}"),
+            });
+        }
+    }
+    for backup in backups.iter().rev() {
+        match open_parent_nofollow(destination, &backup.path) {
+            Ok((parent, name)) => match entry_matches_in_parent(&parent, &name, backup, staged) {
+                Ok(true) => {
+                    if let Err(error) = parent.remove_file(name) {
+                        failures.push(HostPriorityCleanupFailure {
+                            path: backup.path.clone(),
+                            code: "rollback_failed",
+                            diagnostic: format!("removing created backup failed: {error:#}"),
+                        });
+                    } else if let Err(error) = fsync_directory(&parent) {
+                        failures.push(HostPriorityCleanupFailure {
+                            path: backup.path.clone(),
+                            code: "rollback_failed",
+                            diagnostic: format!("syncing created backup removal failed: {error:#}"),
+                        });
+                    }
+                }
+                Ok(false) => failures.push(HostPriorityCleanupFailure {
+                    path: backup.path.clone(),
+                    code: "rollback_failed",
+                    diagnostic: "created backup changed before rollback".to_owned(),
+                }),
+                Err(error) => failures.push(HostPriorityCleanupFailure {
+                    path: backup.path.clone(),
+                    code: "rollback_failed",
+                    diagnostic: format!("checking created backup failed: {error:#}"),
+                }),
+            },
+            Err(error) => failures.push(HostPriorityCleanupFailure {
+                path: backup.path.clone(),
+                code: "rollback_failed",
+                diagnostic: format!("opening created backup parent failed: {error:#}"),
+            }),
+        }
+    }
+    for directory in directories.iter().rev() {
+        match open_parent_nofollow(destination, &directory.path) {
+            Ok((parent, name)) => {
+                if let Err(error) = parent.remove_dir(name) {
+                    failures.push(HostPriorityCleanupFailure {
+                        path: directory.path.clone(),
+                        code: "rollback_failed",
+                        diagnostic: format!("removing created directory failed: {error:#}"),
+                    });
+                } else if let Err(error) = fsync_directory(&parent) {
+                    failures.push(HostPriorityCleanupFailure {
+                        path: directory.path.clone(),
+                        code: "rollback_failed",
+                        diagnostic: format!("syncing created directory removal failed: {error:#}"),
+                    });
+                }
+            }
+            Err(error) => failures.push(HostPriorityCleanupFailure {
+                path: directory.path.clone(),
+                code: "rollback_failed",
+                diagnostic: format!("opening created directory parent failed: {error:#}"),
+            }),
+        }
+    }
+    failures
+}
+
+fn ensure_host_priority_directory(
+    root: &CapStdDir,
+    entry: &HostPriorityEntry,
+    created_directories: &mut Vec<HostPriorityEntry>,
+) -> Result<HostPriorityDirectoryState> {
+    let (parent, name) = open_parent_nofollow(root, &entry.path)?;
+    match parent.symlink_metadata(&name) {
+        Ok(_) => return classify_existing_host_priority_directory(&parent, &name, entry),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let temp_name = unique_host_priority_name(&name, "directory")?;
+    parent
+        .create_dir(&temp_name)
+        .with_context(|| format!("Creating temporary /etc directory for {:?}", entry.path))?;
+
+    if let Err(error) = set_entry_metadata_in_parent(&parent, &temp_name, entry) {
+        return match parent.remove_dir(&temp_name) {
+            Ok(()) => Err(error),
+            Err(cleanup_error) => Err(error.context(format!(
+                "Additionally failed to remove temporary directory {temp_name:?}: {cleanup_error}"
+            ))),
+        };
+    }
+
+    match renameat_with(&parent, &temp_name, &parent, &name, RenameFlags::NOREPLACE) {
+        Ok(()) => {
+            // Track immediately after rename so the caller can roll back even
+            // if the required parent fsync fails.
+            created_directories.push(entry.clone());
+            fsync_directory(&parent)
+                .context("Synchronizing published host-priority /etc directory")?;
+            Ok(HostPriorityDirectoryState::CreatedNow)
+        }
+        Err(error) => {
+            let cleanup = parent.remove_dir(&temp_name);
+            if error == rustix::io::Errno::EXIST {
+                cleanup.with_context(|| {
+                    format!("Removing unpublished temporary directory {temp_name:?}")
+                })?;
+                classify_existing_host_priority_directory(&parent, &name, entry)
+            } else if let Err(cleanup_error) = cleanup {
+                Err(anyhow::anyhow!(error).context(format!(
+                    "Additionally failed to remove temporary directory {temp_name:?}: {cleanup_error}"
+                )))
+            } else {
+                Err(error).with_context(|| {
+                    format!(
+                        "Publishing /etc directory {:?} without replacement",
+                        entry.path
+                    )
+                })
+            }
+        }
+    }
+}
+
+fn classify_existing_host_priority_directory(
+    parent: &CapStdDir,
+    name: &OsStr,
+    entry: &HostPriorityEntry,
+) -> Result<HostPriorityDirectoryState> {
+    let initial = parent
+        .symlink_metadata(name)
+        .with_context(|| format!("Inspecting destination directory {:?}", entry.path))?;
+    anyhow::ensure!(
+        initial.is_dir(),
+        "Destination path {:?} is not a real directory",
+        entry.path
+    );
+    let fd = openat(
+        parent.as_filelike_view::<std::fs::File>().as_fd(),
+        name,
+        OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::DIRECTORY,
+        Mode::empty(),
+    )?;
+    let directory = std::fs::File::from(fd);
+    let metadata = directory.metadata()?;
+    let xattrs = read_fd_xattrs(&directory)?;
+    let after_metadata = directory.metadata()?;
+    let after_xattrs = read_fd_xattrs(&directory)?;
+    let final_metadata = parent.symlink_metadata(name)?;
+    anyhow::ensure!(
+        metadata.mode() == after_metadata.mode()
+            && metadata.uid() == after_metadata.uid()
+            && metadata.gid() == after_metadata.gid()
+            && metadata.dev() == after_metadata.dev()
+            && metadata.ino() == after_metadata.ino()
+            && xattrs == after_xattrs
+            && same_inode(
+                metadata.dev(),
+                metadata.ino(),
+                final_metadata.dev(),
+                final_metadata.ino(),
+            ),
+        "Destination directory {:?} changed while inspecting",
+        entry.path
+    );
+
+    if metadata.mode() == entry.mode
+        && metadata.uid() == entry.uid
+        && metadata.gid() == entry.gid
+        && xattrs_equal_ignoring_selinux(&xattrs, &entry.xattrs)
+    {
+        Ok(HostPriorityDirectoryState::Resumable)
+    } else {
+        Ok(HostPriorityDirectoryState::Shared)
+    }
+}
+
+fn publish_new_entry(
+    staged: &CapStdDir,
+    destination: &CapStdDir,
+    entry: &HostPriorityEntry,
+    created_backups: &mut Vec<HostPriorityEntry>,
+) -> Result<()> {
+    let (parent, name) = open_parent_nofollow(destination, &entry.path)?;
+    let temp_name = unique_host_priority_name(&name, "backup")?;
+    create_temporary_entry(staged, &parent, &temp_name, entry)?;
+    match renameat_with(&parent, &temp_name, &parent, &name, RenameFlags::NOREPLACE) {
+        Ok(()) => {
+            // Track immediately after rename so the caller can roll back even
+            // if the required parent fsync fails.
+            created_backups.push(entry.clone());
+            fsync_directory(&parent)
+                .context("Synchronizing published host-priority /etc backup")?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = remove_entry(&parent, &temp_name, entry);
+            Err(error)
+                .with_context(|| format!("Publishing backup {:?} without replacement", entry.path))
+        }
+    }
+}
+
 fn optional_entry_matches(
     root: &CapStdDir,
     expected: &HostPriorityEntry,
