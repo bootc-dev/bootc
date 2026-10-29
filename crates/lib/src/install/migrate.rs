@@ -2525,6 +2525,448 @@ impl EtcHostPriorityPreflight {
     }
 }
 
+/// Production entrypoint: the mounted image root supplies the NSS altfiles
+/// databases, while `/etc` selection follows the same layered host-priority
+/// rules used for deployment staging.
+pub(crate) fn preflight_etc_host_priority_layered_with_image_root(
+    root_etc: &CapStdDir,
+    usr_etc: &CapStdDir,
+    host_etc: &CapStdDir,
+    image_root: &CapStdDir,
+    root_ssh_authorized_keys_configured: bool,
+    staging_parent: &Path,
+    staging_parent_fd: &CapStdDir,
+) -> Result<EtcHostPriorityPreflight> {
+    preflight_etc_host_priority_impl(
+        root_etc,
+        usr_etc,
+        host_etc,
+        Some(image_root),
+        root_ssh_authorized_keys_configured,
+        staging_parent,
+        staging_parent_fd,
+        None,
+        || Ok(()),
+    )
+}
+
+fn preflight_etc_host_priority_impl(
+    root_etc: &CapStdDir,
+    usr_etc: &CapStdDir,
+    host_etc: &CapStdDir,
+    image_root: Option<&CapStdDir>,
+    root_ssh_authorized_keys_configured: bool,
+    staging_parent: &Path,
+    staging_parent_fd: &CapStdDir,
+    staging_available_override: Option<(u64, u64)>,
+    after_staging: impl FnOnce() -> Result<()>,
+) -> Result<EtcHostPriorityPreflight> {
+    let (image_tree, host_tree) = traverse_preflight_trees(
+        root_etc,
+        usr_etc,
+        host_etc,
+        "Traversing image and host /etc trees for host-priority reconciliation",
+    )?;
+    let image_tree_fingerprint = etc_merge::host_priority_tree_fingerprint(image_tree.tree())?;
+    let host_tree_fingerprint = etc_merge::host_priority_tree_fingerprint(&host_tree)?;
+    let plan = etc_merge::plan_host_priority_reconciliation_layered(&image_tree, &host_tree)
+        .context("Planning layered host-priority /etc reconciliation")?;
+
+    if !plan.unmergable_paths().is_empty() {
+        let diagnostic = plan
+            .unmergable_paths()
+            .iter()
+            .map(|conflict| format!("{:?}: {}", conflict.path, conflict.reason))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let details = plan
+            .unmergable_paths()
+            .iter()
+            .map(|conflict| PreflightConflictDetail {
+                paths: vec![conflict.path.clone()],
+                root: "/etc",
+                code: if is_account_path(&conflict.path) {
+                    "account_conflict"
+                } else {
+                    "structural_conflict"
+                },
+            })
+            .collect();
+        return Err(anyhow::Error::new(PreflightConflictFailure {
+            conflicts: details,
+            source: anyhow::anyhow!(
+                "Host-priority /etc reconciliation has structural conflicts: {diagnostic}"
+            ),
+        }));
+    }
+
+    ensure_no_generated_path_conflicts(
+        root_etc,
+        usr_etc,
+        host_etc,
+        root_ssh_authorized_keys_configured,
+    )?;
+
+    let altfiles = if let Some(image_root) = image_root {
+        let (passwd, group) =
+            effective_nsswitch_altfiles(root_etc, usr_etc, host_etc, &image_tree, &host_tree)?;
+        if passwd || group {
+            let image_passwd = if passwd {
+                read_optional_nofollow_utf8(
+                    image_root,
+                    Path::new("usr/lib/passwd"),
+                    "image /usr/lib/passwd",
+                    "passwd",
+                )
+                .map_err(classify_altfiles_account_error)?
+                .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let image_group = if group {
+                read_optional_nofollow_utf8(
+                    image_root,
+                    Path::new("usr/lib/group"),
+                    "image /usr/lib/group",
+                    "group",
+                )
+                .map_err(classify_altfiles_account_error)?
+                .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            Some((image_passwd, image_group))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let estimate = estimate_staging_space(&plan, root_etc, usr_etc, host_etc)?;
+    ensure_staging_space(staging_parent_fd, estimate, staging_available_override)?;
+
+    // Stage on the physical target root, never in TMPDIR and never inside the
+    // old /var, /boot, or OSTree data. This also makes the preflight data
+    // available to the apply phase even when installer scratch space is small.
+    let staging = tempfile::Builder::new()
+        .prefix(".bootc-etc-stage-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(staging_parent)
+        .context("Creating host-priority /etc staging directory on target filesystem")?;
+    let staged_etc = CapStdDir::open_ambient_dir(staging.path(), ambient_authority())
+        .context("Opening host-priority /etc staging directory")?;
+    let staging_metadata = staged_etc.dir_metadata()?;
+    anyhow::ensure!(
+        staging_metadata.dev() == staging_parent_fd.dir_metadata()?.dev(),
+        "Host-priority staging directory is not on the physical target filesystem"
+    );
+    let mut next_stage_id = 0usize;
+    let mut operations = Vec::new();
+    let mut directories = Vec::new();
+    let mut labels = Vec::new();
+    let mut backup_names = BTreeSet::new();
+    let mut verified_source_backups = BTreeSet::new();
+
+    // Same-path ordinary leaves are replaced with the complete host entry.
+    for replacement in plan.replacements() {
+        let path = replacement.path();
+        let output_fingerprint = etc_merge::host_priority_entry_snapshot(&host_tree, path)
+            .context("Host-priority plan lost a host replacement entry")?;
+        let image_fingerprint = etc_merge::host_priority_entry_snapshot(image_tree.tree(), path)
+            .context("Host-priority plan lost a displaced image entry")?;
+        let output = snapshot_host_priority_entry(
+            host_etc,
+            path,
+            &staged_etc,
+            &mut next_stage_id,
+            &output_fingerprint,
+        )
+        .with_context(|| format!("Staging host replacement for /etc/{path:?}"))?;
+        let image_source = image_layer_dir(image_tree.layer(path), root_etc, usr_etc)?;
+        let displaced = snapshot_host_priority_entry(
+            image_source,
+            path,
+            &staged_etc,
+            &mut next_stage_id,
+            &image_fingerprint,
+        )
+        .with_context(|| format!("Staging displaced image /etc/{path:?}"))?;
+        let backup = make_host_priority_backup(&displaced)?;
+        let backup_path = backup.path.clone();
+        if check_host_priority_backup_collision(
+            root_etc,
+            usr_etc,
+            host_etc,
+            &backup,
+            &staged_etc,
+            &mut backup_names,
+        )? {
+            verified_source_backups.insert(backup_path.clone());
+        }
+        if let ReplacementBackup::Known {
+            path: planned,
+            sha256,
+        } = replacement.backup()
+        {
+            anyhow::ensure!(
+                planned == &backup_path,
+                "Planner backup path differs from staged backup for {path:?}"
+            );
+            let actual = entry_sha256(&displaced)?;
+            anyhow::ensure!(
+                sha256 == &actual,
+                "Image leaf digest changed while staging /etc/{path:?}"
+            );
+        }
+        labels.push((path.to_path_buf(), output.mode));
+        labels.push((backup_path, backup.mode));
+        operations.push(HostPriorityOperation {
+            output,
+            displaced: Some(displaced),
+            backup: Some(backup),
+        });
+    }
+
+    // Account files are reconciled together so name/ID/reference errors are
+    // detected before any boot changes. Metadata follows the host file when it
+    // exists, otherwise the image file remains authoritative.
+    let image_account_fingerprints = plan
+        .account_paths()
+        .iter()
+        .map(|path| {
+            (
+                path.clone(),
+                etc_merge::host_priority_entry_snapshot(image_tree.tree(), path),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let host_account_fingerprints = plan
+        .account_paths()
+        .iter()
+        .map(|path| {
+            (
+                path.clone(),
+                etc_merge::host_priority_entry_snapshot(&host_tree, path),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let image_accounts =
+        read_layered_account_files(root_etc, usr_etc, &image_tree, &image_account_fingerprints)?;
+    let host_accounts = read_account_files(host_etc, &host_account_fingerprints)?;
+    let merged_accounts = match altfiles {
+        Some((passwd, group)) => {
+            reconcile_account_files_with_altfiles(&image_accounts, &host_accounts, &passwd, &group)
+        }
+        None => reconcile_account_files(&image_accounts, &host_accounts),
+    }
+    .map_err(|error| {
+        let altfiles_path = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<AltfilesAccountError>())
+            .map(|failure| PathBuf::from(failure.file.name()));
+        let account_path = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<AccountFileError>())
+            .map(|account_error| PathBuf::from(account_error.file.name()));
+        let error = error.context("Reconciling host and image account files");
+        match altfiles_path {
+            Some(path) => {
+                preflight_conflict_error_at(error, [path], "/usr/lib", "altfiles_account_conflict")
+            }
+            None => match account_path {
+                Some(path) => preflight_conflict_error(error, [path], "account_conflict"),
+                None => error,
+            },
+        }
+    })?;
+    for path in plan.account_paths() {
+        let name = path.to_str().context("Non-UTF-8 account path")?;
+        let merged = match name {
+            "passwd" => Some(merged_accounts.passwd.as_bytes()),
+            "group" => Some(merged_accounts.group.as_bytes()),
+            "shadow" => merged_accounts.shadow.as_deref().map(str::as_bytes),
+            "gshadow" => merged_accounts.gshadow.as_deref().map(str::as_bytes),
+            _ => anyhow::bail!("Unexpected account path {path:?}"),
+        };
+        let Some(bytes) = merged else { continue };
+        let image_fingerprint = etc_merge::host_priority_entry_snapshot(image_tree.tree(), path);
+        let host_fingerprint = etc_merge::host_priority_entry_snapshot(&host_tree, path);
+        let image_source = image_layer_dir(image_tree.layer(path), root_etc, usr_etc)?;
+        let image_entry = snapshot_optional_host_priority_entry(
+            image_source,
+            path,
+            &staged_etc,
+            &mut next_stage_id,
+            image_fingerprint.as_ref(),
+        )?;
+        let host_entry = snapshot_optional_host_priority_entry(
+            host_etc,
+            path,
+            &staged_etc,
+            &mut next_stage_id,
+            host_fingerprint.as_ref(),
+        )?;
+        let metadata_source = host_entry.as_ref().or(image_entry.as_ref());
+        let Some(metadata_source) = metadata_source else {
+            // The account helper's required passwd/group strings can be empty;
+            // do not synthesize absent files when neither source had one.
+            continue;
+        };
+        let merged_entry = stage_account_output(
+            path,
+            bytes,
+            metadata_source,
+            &staged_etc,
+            &mut next_stage_id,
+        )?;
+        let needs_change = match image_entry.as_ref() {
+            Some(original) => {
+                !entry_payload_eq(original, &merged_entry, &staged_etc)?
+                    || !entry_metadata_eq_all(original, &merged_entry)
+            }
+            None => true,
+        };
+        if !needs_change {
+            continue;
+        }
+
+        let displaced = image_entry;
+        let backup = if let Some(displaced) = displaced.as_ref() {
+            let backup = make_host_priority_backup(displaced)?;
+            if check_host_priority_backup_collision(
+                root_etc,
+                usr_etc,
+                host_etc,
+                &backup,
+                &staged_etc,
+                &mut backup_names,
+            )? {
+                verified_source_backups.insert(backup.path.clone());
+            }
+            labels.push((backup.path.clone(), backup.mode));
+            Some(backup)
+        } else {
+            None
+        };
+        labels.push((path.clone(), merged_entry.mode));
+        operations.push(HostPriorityOperation {
+            output: merged_entry,
+            displaced,
+            backup,
+        });
+    }
+
+    // Added paths include every member of a new host-only subtree. A verified
+    // pre-existing backup sidecar is already represented by its replacement or
+    // account operation and must not also become a generic host-only addition.
+    for path in plan.added_paths() {
+        if verified_source_backups.contains(path) {
+            continue;
+        }
+        let fingerprint = etc_merge::host_priority_entry_snapshot(&host_tree, path)
+            .context("Host-priority plan lost a host-only entry")?;
+        let host_entry = snapshot_host_priority_entry(
+            host_etc,
+            path,
+            &staged_etc,
+            &mut next_stage_id,
+            &fingerprint,
+        )
+        .with_context(|| format!("Staging host-only /etc path {path:?}"))?;
+        if matches!(host_entry.kind, HostPriorityEntryKind::Directory) {
+            labels.push((path.clone(), host_entry.mode));
+            directories.push(host_entry);
+        } else {
+            labels.push((path.clone(), host_entry.mode));
+            operations.push(HostPriorityOperation {
+                output: host_entry,
+                displaced: None,
+                backup: None,
+            });
+        }
+    }
+
+    // No destination or backup may alias another planned output. This catches
+    // names that the generic tree planner cannot know are backup artifacts.
+    check_backup_output_aliases(&operations, &directories)?;
+
+    // Keep this check after every source path has been staged. Per-entry checks
+    // protect planned paths, while the tree fingerprints also detect additions
+    // and removals that were not part of the plan.
+    after_staging()?;
+    let (current_image_tree, current_host_tree) = traverse_preflight_trees(
+        root_etc,
+        usr_etc,
+        host_etc,
+        "Re-traversing image and host /etc after host-priority staging",
+    )?;
+    anyhow::ensure!(
+        etc_merge::host_priority_tree_fingerprint(current_image_tree.tree())?
+            == image_tree_fingerprint,
+        "Image /etc tree changed during host-priority preflight"
+    );
+    anyhow::ensure!(
+        etc_merge::host_priority_tree_fingerprint(&current_host_tree)? == host_tree_fingerprint,
+        "Host /etc tree changed during host-priority preflight"
+    );
+
+    print_preflight_plan_summary(&plan);
+
+    Ok(EtcHostPriorityPreflight {
+        operations,
+        directories,
+        labels,
+        staged_etc,
+        _staging: staging,
+        staging_identity: (staging_metadata.dev(), staging_metadata.ino()),
+    })
+}
+
+fn ensure_no_generated_path_conflicts(
+    root_etc: &CapStdDir,
+    usr_etc: &CapStdDir,
+    host_etc: &CapStdDir,
+    root_ssh_authorized_keys_configured: bool,
+) -> Result<()> {
+    for (path, reason) in [
+        (
+            Path::new("fstab"),
+            "is generated or replaced during installation",
+        ),
+        (
+            Path::new("tmpfiles.d/bootc-root-ssh.conf"),
+            "is generated during installation when root SSH keys are configured",
+        ),
+    ] {
+        if path == Path::new("tmpfiles.d/bootc-root-ssh.conf")
+            && !root_ssh_authorized_keys_configured
+        {
+            continue;
+        }
+        if generated_path_conflict(root_etc, path)?
+            || generated_path_conflict(usr_etc, path)?
+            || generated_path_conflict(host_etc, path)?
+        {
+            return Err(preflight_conflict_error(
+                anyhow::anyhow!("/etc/{} {reason}", path.display()),
+                [path.to_path_buf()],
+                "generated_path_conflict",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn print_preflight_plan_summary(plan: &etc_merge::LayeredHostPriorityReconciliationPlan) {
+    println!(
+        "  Host-priority /etc plan: {} additions, {} replacements, {} account files",
+        plan.added_paths().len(),
+        plan.replacements().len(),
+        plan.account_paths().len()
+    );
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct StagingSpaceEstimate {
     bytes: u64,
