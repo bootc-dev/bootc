@@ -3057,6 +3057,389 @@ fn proc_fd_path(parent: &CapStdDir, name: &OsStr) -> PathBuf {
     .join(name)
 }
 
+fn normalize_nsswitch_symlink_target(
+    target: &OsStr,
+    resolved: &[OsString],
+    description: &str,
+) -> Result<(Vec<OsString>, Vec<OsString>)> {
+    let target_bytes = target.as_bytes();
+    anyhow::ensure!(
+        !target_bytes.is_empty(),
+        "{description} has an empty symlink target"
+    );
+
+    let absolute = target_bytes.first() == Some(&b'/');
+    let target_bytes = if absolute {
+        target_bytes
+            .strip_prefix(b"/etc/")
+            .with_context(|| format!("{description} has an unsupported absolute symlink target"))?
+    } else {
+        target_bytes
+    };
+    anyhow::ensure!(
+        !target_bytes.is_empty(),
+        "{description} has an empty or invalid symlink target"
+    );
+
+    let mut components = Vec::new();
+    for part in target_bytes.split(|byte| *byte == b'/') {
+        anyhow::ensure!(
+            !part.is_empty(),
+            "{description} has an invalid empty symlink path component"
+        );
+        components.push(OsString::from_vec(part.to_vec()));
+    }
+
+    let mut base = resolved.to_vec();
+    if absolute {
+        base.clear();
+    } else {
+        // A relative symlink is interpreted from its containing directory.
+        base.pop();
+    }
+    Ok((base, components))
+}
+
+/// Select and inspect one path component using the immutable traversal
+/// snapshots. Host entries win at each hop, just as they do during planning.
+fn select_nsswitch_entry(
+    root_etc: &CapStdDir,
+    usr_etc: &CapStdDir,
+    host_etc: &CapStdDir,
+    image: &etc_merge::LayeredHostPriorityTree,
+    host_tree: &composefs_ctl::composefs::generic_tree::FileSystem<etc_merge::CustomMetadata>,
+    path: &Path,
+    description: &str,
+) -> Result<(
+    CapStdDir,
+    etc_merge::HostPriorityEntrySnapshot,
+    CapStdDir,
+    OsString,
+    cap_std_ext::cap_std::fs::Metadata,
+)> {
+    let host_expected = etc_merge::host_priority_entry_snapshot(host_tree, path);
+    let (source, expected) = if let Some(expected) = host_expected {
+        (host_etc, expected)
+    } else if let Some(layer) = image.layer(path) {
+        let expected = etc_merge::host_priority_entry_snapshot(image.tree(), path)
+            .with_context(|| format!("Image /etc/{path:?} disappeared after traversal"))?;
+        (image_layer_dir(Some(layer), root_etc, usr_etc)?, expected)
+    } else {
+        anyhow::bail!("{description} symlink target /etc/{path:?} is dangling");
+    };
+    let (parent, name) = open_parent_nofollow(source, path)
+        .with_context(|| format!("Opening selected /etc/{path:?} without following parents"))?;
+    let metadata = parent
+        .symlink_metadata_optional(&name)?
+        .with_context(|| format!("Selected /etc/{path:?} disappeared after traversal"))?;
+    Ok((source.try_clone()?, expected, parent, name, metadata))
+}
+
+fn read_regular_bytes(root: &CapStdDir, path: &Path) -> Result<Vec<u8>> {
+    let (parent, name) = open_parent_nofollow(root, path)?;
+    let fd = openat(
+        parent.as_filelike_view::<std::fs::File>().as_fd(),
+        name,
+        OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::RDONLY,
+        Mode::empty(),
+    )?;
+    let file = std::fs::File::from(fd);
+    let metadata = file.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "Expected a regular file at {path:?}");
+    anyhow::ensure!(
+        metadata.len() <= MAX_ACCOUNT_FILE_BYTES,
+        "Account file /etc/{path:?} exceeds the {MAX_ACCOUNT_FILE_BYTES}-byte in-memory parsing limit"
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_ACCOUNT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_ACCOUNT_FILE_BYTES,
+        "Account file /etc/{path:?} exceeds the {MAX_ACCOUNT_FILE_BYTES}-byte in-memory parsing limit"
+    );
+    Ok(bytes)
+}
+
+fn effective_nsswitch_altfiles(
+    root_etc: &CapStdDir,
+    usr_etc: &CapStdDir,
+    host_etc: &CapStdDir,
+    image: &etc_merge::LayeredHostPriorityTree,
+    host_tree: &composefs_ctl::composefs::generic_tree::FileSystem<etc_merge::CustomMetadata>,
+) -> Result<(bool, bool)> {
+    let path = Path::new("nsswitch.conf");
+    if etc_merge::host_priority_entry_snapshot(host_tree, path).is_none()
+        && image.layer(path).is_none()
+    {
+        return Ok((false, false));
+    }
+    let config = read_nsswitch_config(
+        root_etc,
+        usr_etc,
+        host_etc,
+        image,
+        host_tree,
+        "effective /etc/nsswitch.conf",
+    )
+    .map_err(|error| {
+        let parse_failure = error
+            .chain()
+            .any(|cause| cause.downcast_ref::<NsswitchParseFailure>().is_some());
+        if parse_failure {
+            preflight_conflict_error(error, [path.to_path_buf()], "nsswitch_parse_error")
+        } else {
+            error
+        }
+    })?;
+    parse_nsswitch_altfiles(&config).map_err(|source| {
+        let source = anyhow::Error::new(NsswitchParseFailure { source });
+        preflight_conflict_error(source, [path.to_path_buf()], "nsswitch_parse_error")
+    })
+}
+
+fn read_nsswitch_config(
+    root_etc: &CapStdDir,
+    usr_etc: &CapStdDir,
+    host_etc: &CapStdDir,
+    image: &etc_merge::LayeredHostPriorityTree,
+    host_tree: &composefs_ctl::composefs::generic_tree::FileSystem<etc_merge::CustomMetadata>,
+    description: &str,
+) -> Result<String> {
+    const MAX_SYMLINKS: usize = 40;
+
+    enum PendingComponent {
+        Path(OsString),
+        FinishSymlink(PathBuf),
+    }
+
+    let mut pending =
+        std::collections::VecDeque::from([PendingComponent::Path(OsString::from("nsswitch.conf"))]);
+    let mut resolved = Vec::<OsString>::new();
+    let mut active_symlinks = BTreeSet::new();
+    let mut symlink_count = 0usize;
+
+    while let Some(next) = pending.pop_front() {
+        let component = match next {
+            PendingComponent::Path(component) => component,
+            PendingComponent::FinishSymlink(path) => {
+                active_symlinks.remove(&path);
+                continue;
+            }
+        };
+        if component == OsStr::new(".") {
+            continue;
+        }
+        if component == OsStr::new("..") {
+            anyhow::ensure!(
+                resolved.pop().is_some(),
+                "{description} symlink escapes the selected /etc capability"
+            );
+            continue;
+        }
+        anyhow::ensure!(
+            !component.is_empty() && !component.as_bytes().contains(&b'/'),
+            "{description} has an invalid path component"
+        );
+        resolved.push(component);
+        let path = resolved.iter().collect::<PathBuf>();
+
+        // Resolve every component against the immutable traversal snapshots,
+        // preferring the host tree exactly as reconciliation does. In
+        // particular, never let open_parent_nofollow implicitly follow a
+        // symlink in an ancestor directory.
+        let (source, expected, parent, name, metadata) = select_nsswitch_entry(
+            root_etc,
+            usr_etc,
+            host_etc,
+            image,
+            host_tree,
+            &path,
+            description,
+        )?;
+        if metadata.is_symlink() {
+            symlink_count += 1;
+            anyhow::ensure!(
+                symlink_count <= MAX_SYMLINKS,
+                "{description} has an excessively deep symlink chain"
+            );
+            anyhow::ensure!(
+                active_symlinks.insert(path.clone()),
+                "{description} contains a symlink cycle at /etc/{path:?}"
+            );
+            let target =
+                OsString::from_vec(rustix::fs::readlinkat(&parent, &name, vec![])?.into_bytes());
+            anyhow::ensure!(
+                expected.symlink_target.as_ref() == Some(&target),
+                "Symlink /etc/{path:?} changed after traversal"
+            );
+            let (base, target_components) =
+                normalize_nsswitch_symlink_target(&target, &resolved, description)?;
+            resolved = base;
+            pending.push_front(PendingComponent::FinishSymlink(path));
+            for part in target_components.into_iter().rev() {
+                pending.push_front(PendingComponent::Path(part));
+            }
+            continue;
+        }
+
+        let is_final = !pending
+            .iter()
+            .any(|component| matches!(component, PendingComponent::Path(_)));
+        if is_final {
+            anyhow::ensure!(metadata.is_file(), "{description} is not a regular file");
+            anyhow::ensure!(
+                expected.symlink_target.is_none(),
+                "Entry /etc/{path:?} changed type after traversal"
+            );
+            let expected_digest = expected
+                .content_sha256
+                .as_deref()
+                .context("Final nsswitch.conf target has no content fingerprint")?;
+            let bytes = read_regular_bytes(&source, &path)?;
+            let digest = hex::encode(openssl::sha::sha256(&bytes));
+            anyhow::ensure!(
+                expected_digest == digest,
+                "{description} target /etc/{path:?} changed after traversal"
+            );
+            return String::from_utf8(bytes)
+                .map_err(|source| {
+                    anyhow::Error::new(NsswitchParseFailure {
+                        source: source.into(),
+                    })
+                })
+                .with_context(|| format!("{description} is not UTF-8"));
+        }
+
+        anyhow::ensure!(
+            metadata.is_dir(),
+            "{description} has a non-directory parent at /etc/{path:?}"
+        );
+        anyhow::ensure!(
+            expected.content_sha256.is_none() && expected.symlink_target.is_none(),
+            "Entry /etc/{path:?} changed type after traversal"
+        );
+    }
+
+    anyhow::bail!("{description} symlink target does not resolve to a regular file")
+}
+
+fn parse_nsswitch_altfiles(config: &str) -> Result<(bool, bool)> {
+    let mut passwd = None;
+    let mut group = None;
+    for (index, raw) in config.lines().enumerate() {
+        let line = raw.split_once('#').map_or(raw, |(before, _)| before).trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((database, sources)) = line.split_once(':') else {
+            let first = line.split_ascii_whitespace().next().unwrap_or_default();
+            if matches!(first, "passwd" | "group") {
+                anyhow::bail!("Malformed nsswitch.conf database line {}", index + 1);
+            }
+            continue;
+        };
+        let database = database.trim();
+        let relevant = match database {
+            "passwd" => Some(&mut passwd),
+            "group" => Some(&mut group),
+            _ => {
+                let first = database.split_ascii_whitespace().next().unwrap_or_default();
+                anyhow::ensure!(
+                    !matches!(first, "passwd" | "group"),
+                    "Malformed nsswitch.conf database line {}",
+                    index + 1
+                );
+                continue;
+            }
+        };
+        anyhow::ensure!(
+            !sources.contains(':'),
+            "Malformed nsswitch.conf database line {}",
+            index + 1
+        );
+        let uses_altfiles = parse_nsswitch_sources(sources)
+            .with_context(|| format!("Malformed nsswitch.conf database line {}", index + 1))?;
+        let slot = relevant.expect("relevant NSS database");
+        anyhow::ensure!(
+            slot.replace(uses_altfiles).is_none(),
+            "Duplicate nsswitch.conf database line {}",
+            index + 1
+        );
+    }
+    Ok((passwd.unwrap_or(false), group.unwrap_or(false)))
+}
+
+fn parse_nsswitch_sources(sources: &str) -> Result<bool> {
+    let mut source_count = 0usize;
+    let mut uses_altfiles = false;
+    let mut token = String::new();
+    let mut in_action = false;
+    let mut action = String::new();
+
+    let finish_source = |token: &mut String, source_count: &mut usize, uses_altfiles: &mut bool| {
+        if !token.is_empty() {
+            *source_count += 1;
+            *uses_altfiles |= token == "altfiles";
+            token.clear();
+        }
+    };
+
+    for character in sources.chars() {
+        if in_action {
+            match character {
+                '[' => anyhow::bail!("nested NSS action clause"),
+                ']' => {
+                    validate_nss_action(&action)?;
+                    in_action = false;
+                }
+                value if value.is_whitespace() => action.push(' '),
+                value => action.push(value),
+            }
+            continue;
+        }
+        match character {
+            '[' => {
+                finish_source(&mut token, &mut source_count, &mut uses_altfiles);
+                in_action = true;
+                action.clear();
+            }
+            ']' | ':' => anyhow::bail!("unexpected delimiter in NSS source list"),
+            value if value.is_whitespace() => {
+                finish_source(&mut token, &mut source_count, &mut uses_altfiles)
+            }
+            value => token.push(value),
+        }
+    }
+    anyhow::ensure!(!in_action, "unterminated NSS action clause");
+    finish_source(&mut token, &mut source_count, &mut uses_altfiles);
+    anyhow::ensure!(source_count > 0, "empty NSS source list");
+    Ok(uses_altfiles)
+}
+
+fn validate_nss_action(action: &str) -> Result<()> {
+    let directives = action.split_ascii_whitespace().collect::<Vec<_>>();
+    anyhow::ensure!(!directives.is_empty(), "empty NSS action clause");
+    for directive in directives {
+        let Some((status, action)) = directive.split_once('=') else {
+            anyhow::bail!("malformed NSS action directive");
+        };
+        let status = status.strip_prefix('!').unwrap_or(status);
+        anyhow::ensure!(
+            ["SUCCESS", "NOTFOUND", "UNAVAIL", "TRYAGAIN"]
+                .iter()
+                .any(|valid| status.eq_ignore_ascii_case(valid)),
+            "unknown NSS action status"
+        );
+        anyhow::ensure!(
+            ["return", "continue", "merge"]
+                .iter()
+                .any(|valid| action.eq_ignore_ascii_case(valid)),
+            "unknown NSS action"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod preserve_var_tests {
     use super::*;
@@ -4310,6 +4693,161 @@ mod tests {
 
     fn cap_dir(path: &Path) -> CapStdDir {
         CapStdDir::open_ambient_dir(path, ambient_authority()).unwrap()
+    }
+
+    fn parse_effective_nsswitch(
+        root: &CapStdDir,
+        usr: &CapStdDir,
+        host: &CapStdDir,
+    ) -> Result<(bool, bool)> {
+        let (image, host_tree) = etc_merge::traverse_etc_host_priority_layered(root, usr, host)?;
+        effective_nsswitch_altfiles(root, usr, host, &image, &host_tree)
+    }
+
+    #[test]
+    fn effective_nsswitch_follows_host_symlink_before_image_config() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path().join("root-etc");
+        let usr_path = temp.path().join("usr-etc");
+        let host_path = temp.path().join("host-etc");
+        for path in [&root_path, &usr_path, &host_path] {
+            std::fs::create_dir(path)?;
+        }
+        std::fs::write(usr_path.join("nsswitch.conf"), b"passwd: files altfiles\n")?;
+        std::fs::create_dir(host_path.join("authselect"))?;
+        std::os::unix::fs::symlink(
+            "/etc/authselect/nsswitch.conf",
+            host_path.join("nsswitch.conf"),
+        )?;
+        std::fs::write(
+            host_path.join("authselect/nsswitch.conf"),
+            b"passwd: files altfiles\ngroup: files\n",
+        )?;
+
+        let root = cap_dir(&root_path);
+        let usr = cap_dir(&usr_path);
+        let host = cap_dir(&host_path);
+        assert_eq!(parse_effective_nsswitch(&root, &usr, &host)?, (true, false));
+        std::fs::write(
+            host_path.join("authselect/nsswitch.conf"),
+            b"passwd: files\ngroup: files altfiles\n",
+        )?;
+        assert_eq!(parse_effective_nsswitch(&root, &usr, &host)?, (false, true));
+        Ok(())
+    }
+
+    #[test]
+    fn effective_nsswitch_resolves_relative_symlink_chains() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path().join("root-etc");
+        let usr_path = temp.path().join("usr-etc");
+        let host_path = temp.path().join("host-etc");
+        for path in [&root_path, &usr_path, &host_path] {
+            std::fs::create_dir(path)?;
+        }
+        std::fs::create_dir(host_path.join("authselect"))?;
+        std::os::unix::fs::symlink("authselect/current.conf", host_path.join("nsswitch.conf"))?;
+        std::os::unix::fs::symlink(
+            "../nsswitch.real",
+            host_path.join("authselect/current.conf"),
+        )?;
+        std::fs::write(
+            host_path.join("nsswitch.real"),
+            b"passwd: files\ngroup: files altfiles\n",
+        )?;
+
+        assert_eq!(
+            parse_effective_nsswitch(
+                &cap_dir(&root_path),
+                &cap_dir(&usr_path),
+                &cap_dir(&host_path)
+            )?,
+            (false, true)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nsswitch_symlink_targets_resolve_from_the_containing_directory() -> Result<()> {
+        let resolved = vec![OsString::from("sub"), OsString::from("nsswitch.conf")];
+        let (base, relative) = normalize_nsswitch_symlink_target(
+            OsStr::new("../shared/nsswitch.conf"),
+            &resolved,
+            "test nsswitch.conf",
+        )?;
+        assert_eq!(base, [OsString::from("sub")]);
+        assert_eq!(
+            relative,
+            [
+                OsString::from(".."),
+                OsString::from("shared"),
+                OsString::from("nsswitch.conf")
+            ]
+        );
+
+        let (base, absolute) = normalize_nsswitch_symlink_target(
+            OsStr::new("/etc/passwd"),
+            &resolved,
+            "test nsswitch.conf",
+        )?;
+        assert!(base.is_empty());
+        assert_eq!(absolute, [OsString::from("passwd")]);
+        assert!(
+            normalize_nsswitch_symlink_target(
+                OsStr::new("/var/passwd"),
+                &resolved,
+                "test nsswitch.conf"
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nsswitch_parser_matches_source_tokens_and_rejects_unreliable_lines() {
+        let valid = [
+            (
+                "# passwd: altfiles\npasswd: files [SUCCESS=return] altfiles # enabled\ngroup: files notaltfiles\n",
+                (true, false),
+            ),
+            ("passwd: files [!UNAVAIL=return] altfiles\n", (true, false)),
+            (
+                "passwd: files [success=RETURN notfound=Continue] altfiles\n",
+                (true, false),
+            ),
+            ("group: files [!tRyAgAiN=MeRgE] altfiles\n", (false, true)),
+            ("passwd: files notaltfiles\ngroup: files\n", (false, false)),
+        ];
+        for (config, expected) in valid {
+            assert_eq!(
+                parse_nsswitch_altfiles(config).unwrap(),
+                expected,
+                "{config:?}"
+            );
+        }
+
+        for malformed in [
+            "passwd files\n",
+            "passwd:\n",
+            "passwd: files [SUCCESS=return\n",
+            "passwd: files ]\n",
+            "passwd: files [[SUCCESS=return]]\n",
+            "passwd: files [UNKNOWN=return]\n",
+            "passwd: files [SUCCESS=unknown]\n",
+            "passwd: files [!!UNAVAIL=return]\n",
+            "passwd: files [!UNKNOWN=return]\n",
+            "passwd: files [!SUCCESS=]\n",
+            "passwd: files [=return]\n",
+            "passwd: files [SUCCESS=return,,NOTFOUND=continue]\n",
+            "passwd: files []\n",
+            "passwd: files\npasswd: altfiles\n",
+            "group: files : altfiles\n",
+        ] {
+            assert!(
+                parse_nsswitch_altfiles(malformed).is_err(),
+                "malformed relevant nsswitch line must fail: {malformed:?}"
+            );
+        }
     }
 
     #[test]
