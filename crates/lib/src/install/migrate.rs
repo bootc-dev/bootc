@@ -5689,6 +5689,237 @@ mod tests {
     }
 
     #[test]
+    fn preflight_stages_host_only_entries_before_returning_a_plan() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path().join("root-etc");
+        let usr_path = temp.path().join("usr-etc");
+        let host_path = temp.path().join("host-etc");
+        let target_path = temp.path().join("target");
+        for path in [&root_path, &usr_path, &host_path, &target_path] {
+            std::fs::create_dir(path)?;
+        }
+        std::fs::write(host_path.join("host-only.conf"), b"host value\n")?;
+        let root = cap_dir(&root_path);
+        let usr = cap_dir(&usr_path);
+        let host = cap_dir(&host_path);
+        let target = cap_dir(&target_path);
+        let after_staging_called = std::cell::Cell::new(false);
+
+        let preflight = preflight_etc_host_priority_impl(
+            &root,
+            &usr,
+            &host,
+            None,
+            false,
+            &target_path,
+            &target,
+            None,
+            || {
+                after_staging_called.set(true);
+                Ok(())
+            },
+        )?;
+
+        assert!(after_staging_called.get());
+        assert_eq!(preflight.operations.len(), 1);
+        assert_eq!(
+            preflight.operations[0].output.path,
+            Path::new("host-only.conf")
+        );
+        let HostPriorityEntryKind::Regular { staged_path, .. } =
+            &preflight.operations[0].output.kind
+        else {
+            panic!("host-only regular file should have a staged regular payload");
+        };
+        assert_eq!(
+            std::fs::read(preflight._staging.path().join(staged_path))?,
+            b"host value\n"
+        );
+        assert_eq!(
+            preflight.staging_identity.0,
+            target.dir_metadata()?.dev(),
+            "staging must remain on the physical target filesystem"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_keeps_generated_and_structural_conflicts_fatal() -> Result<()> {
+        fn run_preflight(
+            root: &Path,
+            usr: &Path,
+            host: &Path,
+            target: &Path,
+        ) -> Result<EtcHostPriorityPreflight> {
+            preflight_etc_host_priority_impl(
+                &cap_dir(root),
+                &cap_dir(usr),
+                &cap_dir(host),
+                None,
+                false,
+                target,
+                &cap_dir(target),
+                None,
+                || Ok(()),
+            )
+        }
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("root-etc");
+        let usr = temp.path().join("usr-etc");
+        let host = temp.path().join("host-etc");
+        let target = temp.path().join("target");
+        for path in [&root, &usr, &host, &target] {
+            std::fs::create_dir(path)?;
+        }
+        std::fs::write(host.join("fstab"), b"generated path")?;
+        let error = match run_preflight(&root, &usr, &host, &target) {
+            Ok(_) => anyhow::bail!("generated fstab unexpectedly passed preflight"),
+            Err(error) => error,
+        };
+        let conflicts = audit_preflight_conflicts(&error);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].path, "/etc/fstab");
+        assert_eq!(conflicts[0].code, "generated_path_conflict");
+        assert_eq!(std::fs::read_dir(&target)?.count(), 0);
+
+        std::fs::remove_file(host.join("fstab"))?;
+        std::fs::write(root.join("collision"), b"image file")?;
+        std::fs::create_dir(host.join("collision"))?;
+        let error = match run_preflight(&root, &usr, &host, &target) {
+            Ok(_) => anyhow::bail!("file/directory conflict unexpectedly passed preflight"),
+            Err(error) => error,
+        };
+        let conflicts = audit_preflight_conflicts(&error);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].path, "/etc/collision");
+        assert_eq!(conflicts[0].code, "structural_conflict");
+        assert_eq!(std::fs::read_dir(&target)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_stages_merged_account_files_and_reuses_verified_backups() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path().join("root-etc");
+        let usr_path = temp.path().join("usr-etc");
+        let host_path = temp.path().join("host-etc");
+        let target_path = temp.path().join("target");
+        for path in [&root_path, &usr_path, &host_path, &target_path] {
+            std::fs::create_dir(path)?;
+        }
+        let image_passwd =
+            b"alice:image:1000:1000:Alice:/home/alice:/bin/sh\nimage-only:x:1001:1001::/:/bin/sh\n";
+        let host_passwd =
+            b"alice:host:1000:1000:Host:/home/alice:/bin/bash\nhost-only:x:1002:1002::/:/bin/sh\n";
+        std::fs::write(root_path.join("passwd"), image_passwd)?;
+        std::fs::write(host_path.join("passwd"), host_passwd)?;
+        let passwd_backup = format!(
+            "passwd.bootc_{}",
+            hex::encode(openssl::sha::sha256(image_passwd))
+        );
+        std::fs::write(host_path.join(&passwd_backup), image_passwd)?;
+        std::fs::set_permissions(
+            host_path.join(&passwd_backup),
+            std::fs::Permissions::from_mode(0o600),
+        )?;
+        std::fs::write(root_path.join("group"), b"staff:x:1000:\n")?;
+        std::fs::write(
+            host_path.join("group"),
+            b"staff:!:1000:alice\noperators:x:1002:\n",
+        )?;
+
+        let preflight = preflight_etc_host_priority_impl(
+            &cap_dir(&root_path),
+            &cap_dir(&usr_path),
+            &cap_dir(&host_path),
+            None,
+            false,
+            &target_path,
+            &cap_dir(&target_path),
+            None,
+            || Ok(()),
+        )?;
+        let staged_bytes = |name: &str| -> Result<Vec<u8>> {
+            let operation = preflight
+                .operations
+                .iter()
+                .find(|operation| operation.output.path == Path::new(name))
+                .with_context(|| format!("missing staged account output {name}"))?;
+            let HostPriorityEntryKind::Regular { staged_path, .. } = &operation.output.kind else {
+                anyhow::bail!("account output {name} must be a regular staged file")
+            };
+            Ok(std::fs::read(preflight._staging.path().join(staged_path))?)
+        };
+
+        let passwd = String::from_utf8(staged_bytes("passwd")?)?;
+        assert!(passwd.contains("alice:host:1000:1000:Host:/home/alice:/bin/bash"));
+        assert!(passwd.contains("image-only:x:1001:1001"));
+        assert!(passwd.contains("host-only:x:1002:1002"));
+        let group = String::from_utf8(staged_bytes("group")?)?;
+        assert!(group.contains("staff:!:1000:alice"));
+        assert!(group.contains("operators:x:1002:"));
+        assert!(
+            !preflight
+                .operations
+                .iter()
+                .any(|operation| operation.output.path == Path::new(&passwd_backup)),
+            "verified backup sidecars are not staged again as ordinary additions"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn altfiles_data_is_read_only_when_selected_by_effective_nsswitch() -> Result<()> {
+        for (active, expected_error) in [(false, false), (true, true)] {
+            let temp = tempfile::tempdir()?;
+            let root_path = temp.path().join("root-etc");
+            let usr_path = temp.path().join("usr-etc");
+            let host_path = temp.path().join("host-etc");
+            let image_root_path = temp.path().join("image-root");
+            let target_path = temp.path().join("target");
+            for path in [
+                &root_path,
+                &usr_path,
+                &host_path,
+                &image_root_path,
+                &target_path,
+            ] {
+                std::fs::create_dir(path)?;
+            }
+            std::fs::create_dir_all(image_root_path.join("usr/lib"))?;
+            std::fs::write(image_root_path.join("usr/lib/passwd"), [0xff])?;
+            std::fs::write(
+                usr_path.join("nsswitch.conf"),
+                if active {
+                    "passwd: files altfiles\n"
+                } else {
+                    "passwd: files\n"
+                }
+                .as_bytes(),
+            )?;
+
+            let result = preflight_etc_host_priority_layered_with_image_root(
+                &cap_dir(&root_path),
+                &cap_dir(&usr_path),
+                &cap_dir(&host_path),
+                &cap_dir(&image_root_path),
+                false,
+                &target_path,
+                &cap_dir(&target_path),
+            );
+            assert_eq!(result.is_err(), expected_error, "active={active}");
+            if let Err(error) = result {
+                let conflicts = audit_preflight_conflicts(&error);
+                assert_eq!(conflicts.len(), 1);
+                assert_eq!(conflicts[0].path, "/usr/lib/passwd");
+                assert_eq!(conflicts[0].code, "altfiles_account_conflict");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unsupported_inode_traversal_becomes_a_safe_preflight_conflict() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root_path = temp.path().join("root-etc");
