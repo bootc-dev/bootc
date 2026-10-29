@@ -2525,6 +2525,538 @@ impl EtcHostPriorityPreflight {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct StagingSpaceEstimate {
+    bytes: u64,
+    inodes: u64,
+    account_input_bytes: u64,
+    account_outputs: u64,
+}
+
+fn estimate_staging_space(
+    plan: &etc_merge::LayeredHostPriorityReconciliationPlan,
+    root_etc: &CapStdDir,
+    usr_etc: &CapStdDir,
+    host_etc: &CapStdDir,
+) -> Result<StagingSpaceEstimate> {
+    let mut estimate = StagingSpaceEstimate::default();
+    for replacement in plan.replacements() {
+        let path = replacement.path();
+        let image_source = image_layer_dir(plan.image_layer(path), root_etc, usr_etc)?;
+        add_staging_source(image_source, path, false, &mut estimate)?;
+        add_staging_source(host_etc, path, false, &mut estimate)?;
+    }
+    for path in plan.added_paths() {
+        add_staging_source(host_etc, path, false, &mut estimate)?;
+    }
+    for path in plan.account_paths() {
+        let image_source = image_layer_dir(plan.image_layer(path), root_etc, usr_etc)?;
+        let image_present = add_staging_source(image_source, path, true, &mut estimate)?;
+        let host_present = add_staging_source(host_etc, path, true, &mut estimate)?;
+        if image_present || host_present {
+            // Account output combines bounded inputs; reserve a deliberately
+            // loose upper bound for serialization and newline normalization.
+            estimate.account_outputs += 1;
+        }
+    }
+    Ok(estimate)
+}
+
+fn add_staging_source(
+    root: &CapStdDir,
+    path: &Path,
+    account: bool,
+    estimate: &mut StagingSpaceEstimate,
+) -> Result<bool> {
+    let (parent, name) = match open_parent_nofollow(root, path) {
+        Ok(parent) => parent,
+        Err(error) if is_not_found(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let Some(metadata) = parent.symlink_metadata_optional(&name)? else {
+        return Ok(false);
+    };
+    if metadata.is_file() {
+        if account {
+            anyhow::ensure!(
+                metadata.len() <= MAX_ACCOUNT_FILE_BYTES,
+                "Account file /etc/{path:?} exceeds the {MAX_ACCOUNT_FILE_BYTES}-byte in-memory parsing limit"
+            );
+            estimate.account_input_bytes =
+                estimate.account_input_bytes.saturating_add(metadata.len());
+        }
+        estimate.bytes = estimate.bytes.saturating_add(metadata.len());
+        estimate.inodes = estimate.inodes.saturating_add(1);
+    } else if metadata.is_symlink() {
+        estimate.inodes = estimate.inodes.saturating_add(1);
+    } else {
+        anyhow::ensure!(
+            metadata.is_dir(),
+            "Unsupported /etc entry at {path:?} while estimating staging space"
+        );
+    }
+    Ok(true)
+}
+
+fn ensure_staging_space(
+    parent: &CapStdDir,
+    estimate: StagingSpaceEstimate,
+    available_override: Option<(u64, u64)>,
+) -> Result<()> {
+    let (available_bytes, available_inodes) = match available_override {
+        Some(available) => available,
+        None => {
+            let stats = rustix::fs::fstatvfs(parent.as_fd())?;
+            (
+                stats.f_bavail.saturating_mul(stats.f_frsize),
+                stats.f_favail,
+            )
+        }
+    };
+    // This is a conservative diagnostic, not a reservation: concurrent users
+    // can consume space afterward, so writes still handle ENOSPC normally.
+    let byte_headroom = (estimate.bytes / 10).max(1024 * 1024);
+    let estimated_account_output = estimate
+        .account_input_bytes
+        .saturating_mul(2)
+        .saturating_add(64 * 1024);
+    let required_bytes = estimate
+        .bytes
+        .saturating_add(estimated_account_output)
+        .saturating_add(byte_headroom);
+    let inode_headroom = (estimate.inodes / 10).max(16);
+    let required_inodes = estimate
+        .inodes
+        .saturating_add(estimate.account_outputs)
+        .saturating_add(inode_headroom);
+    anyhow::ensure!(
+        available_bytes >= required_bytes && available_inodes >= required_inodes,
+        "Insufficient space for host-priority /etc staging on the target filesystem (estimated requirement: {required_bytes} bytes and {required_inodes} inodes including safety headroom; available: {available_bytes} bytes and {available_inodes} inodes). This is an estimate, not a reservation; writes can still fail with ENOSPC"
+    );
+    Ok(())
+}
+
+fn image_layer_dir<'a>(
+    layer: Option<etc_merge::ImageEtcLayer>,
+    root_etc: &'a CapStdDir,
+    usr_etc: &'a CapStdDir,
+) -> Result<&'a CapStdDir> {
+    match layer.unwrap_or(etc_merge::ImageEtcLayer::RootEtc) {
+        etc_merge::ImageEtcLayer::RootEtc => Ok(root_etc),
+        etc_merge::ImageEtcLayer::UsrEtc => Ok(usr_etc),
+    }
+}
+
+fn open_child_dir_nofollow(parent: &CapStdDir, name: &OsStr) -> std::io::Result<CapStdDir> {
+    use rustix::fs::{Mode, OFlags};
+
+    let fd = rustix::fs::openat(
+        parent.as_filelike_view::<std::fs::File>().as_fd(),
+        name,
+        OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY,
+        Mode::empty(),
+    )?;
+    Ok(CapStdDir::from_std_file(std::fs::File::from(fd)))
+}
+
+fn open_parent_nofollow(root: &CapStdDir, path: &Path) -> Result<(CapStdDir, OsString)> {
+    let name = path
+        .file_name()
+        .context("Reconciliation path has no final component")?
+        .to_os_string();
+    let mut parent = root.try_clone()?;
+    if let Some(parent_path) = path.parent() {
+        for component in parent_path.components() {
+            let std::path::Component::Normal(component) = component else {
+                anyhow::bail!("Non-canonical reconciliation path {path:?}");
+            };
+            parent = open_child_dir_nofollow(&parent, component)
+                .with_context(|| format!("Opening /etc parent in {path:?}"))?;
+        }
+    }
+    Ok((parent, name))
+}
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+fn same_inode(left_dev: u64, left_ino: u64, right_dev: u64, right_ino: u64) -> bool {
+    left_dev == right_dev && left_ino == right_ino
+}
+
+fn read_fd_xattrs(fd: impl AsFd) -> Result<std::collections::BTreeMap<OsString, Vec<u8>>> {
+    let fd = fd.as_fd();
+    read_fd_xattrs_with(
+        |buffer| rustix::fs::flistxattr(fd, buffer),
+        |name, buffer| rustix::fs::fgetxattr(fd, name, buffer),
+    )
+}
+
+fn read_fd_xattrs_with(
+    mut list: impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
+    mut get: impl FnMut(&OsStr, &mut [u8]) -> rustix::io::Result<usize>,
+) -> Result<std::collections::BTreeMap<OsString, Vec<u8>>> {
+    for _ in 0..XATTR_MAX_COLLECTION_ATTEMPTS {
+        let names = match list_fd_xattrs(&mut list) {
+            Ok(names) => names,
+            Err(error) if is_xattr_missing(&error) => continue,
+            Err(error) => return Err(xattr_collection_error(error)),
+        };
+        let mut result = std::collections::BTreeMap::new();
+        let mut retry_collection = false;
+        for name in names
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty())
+        {
+            let name = OsStr::from_bytes(name);
+            match read_xattr_buffer(|buffer| get(name, buffer), "Xattr value") {
+                Ok(value) => {
+                    result.insert(name.to_os_string(), value);
+                }
+                Err(error) if is_xattr_missing(&error) => {
+                    retry_collection = true;
+                    break;
+                }
+                Err(error) => return Err(xattr_collection_error(error)),
+            }
+        }
+        if !retry_collection {
+            return Ok(result);
+        }
+    }
+    anyhow::bail!("Xattrs changed repeatedly during collection")
+}
+
+fn list_fd_xattrs(
+    list: &mut impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
+) -> Result<Vec<u8>> {
+    read_xattr_buffer(list, "Xattr name list")
+}
+
+fn read_xattr_buffer(
+    mut read: impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
+    description: &str,
+) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        XATTR_INITIAL_BUFFER_SIZE <= XATTR_MAX_BUFFER_SIZE,
+        "{description} exceeds Linux's 64 KiB limit"
+    );
+    let mut buffer = vec![0; XATTR_INITIAL_BUFFER_SIZE];
+    let mut retries = 0;
+    loop {
+        match read(&mut buffer) {
+            Ok(size) => {
+                anyhow::ensure!(size <= buffer.len(), "{description} changed during read");
+                buffer.truncate(size);
+                return Ok(buffer);
+            }
+            Err(rustix::io::Errno::RANGE) => {
+                retries += 1;
+                anyhow::ensure!(
+                    retries <= XATTR_MAX_READ_RETRIES,
+                    "{description} changed repeatedly"
+                );
+                let mut empty = [];
+                let queried_size = match read(&mut empty) {
+                    Ok(size) => size,
+                    Err(rustix::io::Errno::RANGE) => buffer.len(),
+                    Err(error) => return Err(error.into()),
+                };
+                let next_size = next_xattr_buffer_size(buffer.len(), queried_size, description)?;
+                buffer.resize(next_size, 0);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn next_xattr_buffer_size(
+    current_size: usize,
+    queried_size: usize,
+    description: &str,
+) -> Result<usize> {
+    anyhow::ensure!(
+        queried_size <= XATTR_MAX_BUFFER_SIZE,
+        "{description} exceeds Linux's 64 KiB limit"
+    );
+    let geometric_size = current_size
+        .checked_mul(2)
+        .with_context(|| format!("{description} buffer size overflow"))?;
+    let next_size = queried_size.max(geometric_size);
+    anyhow::ensure!(
+        next_size <= XATTR_MAX_BUFFER_SIZE,
+        "{description} exceeds Linux's 64 KiB limit"
+    );
+    anyhow::ensure!(next_size > current_size, "{description} is too large");
+    Ok(next_size)
+}
+
+fn is_xattr_missing(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NODATA)
+}
+
+fn xattr_collection_error(error: anyhow::Error) -> anyhow::Error {
+    if error.chain().any(|cause| {
+        cause.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::OPNOTSUPP)
+    }) {
+        error.context(
+            "Filesystem does not support xattrs; xattrs are required for /etc reconciliation",
+        )
+    } else {
+        error
+    }
+}
+
+fn snapshot_optional_host_priority_entry(
+    root: &CapStdDir,
+    path: &Path,
+    stage: &CapStdDir,
+    next_id: &mut usize,
+    expected: Option<&etc_merge::HostPriorityEntrySnapshot>,
+) -> Result<Option<HostPriorityEntry>> {
+    if expected.is_none() {
+        anyhow::ensure!(
+            !path_exists_nofollow(root, path)?,
+            "Entry /etc/{path:?} appeared after host-priority traversal"
+        );
+        return Ok(None);
+    }
+    Ok(Some(snapshot_host_priority_entry(
+        root,
+        path,
+        stage,
+        next_id,
+        expected.expect("checked above"),
+    )?))
+}
+
+fn snapshot_host_priority_entry(
+    root: &CapStdDir,
+    path: &Path,
+    stage: &CapStdDir,
+    next_id: &mut usize,
+    expected: &etc_merge::HostPriorityEntrySnapshot,
+) -> Result<HostPriorityEntry> {
+    let (parent, name) = open_parent_nofollow(root, path)?;
+    let initial_metadata = parent.symlink_metadata(&name)?;
+    let (mode, uid, gid, dev, ino, kind, xattrs) = if initial_metadata.is_dir() {
+        let fd = openat(
+            parent.as_filelike_view::<std::fs::File>().as_fd(),
+            &name,
+            OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::DIRECTORY,
+            Mode::empty(),
+        )?;
+        let file = std::fs::File::from(fd);
+        let metadata = file.metadata()?;
+        let xattrs = read_fd_xattrs(&file)?;
+        anyhow::ensure!(
+            file.metadata()?.mode() == metadata.mode() && read_fd_xattrs(&file)? == xattrs,
+            "Directory /etc/{path:?} metadata or xattrs changed while staging"
+        );
+        (
+            metadata.mode(),
+            metadata.uid(),
+            metadata.gid(),
+            metadata.dev(),
+            metadata.ino(),
+            HostPriorityEntryKind::Directory,
+            xattrs,
+        )
+    } else if initial_metadata.is_file() {
+        let fd = openat(
+            parent.as_filelike_view::<std::fs::File>().as_fd(),
+            &name,
+            OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDONLY,
+            Mode::empty(),
+        )?;
+        let mut file = std::fs::File::from(fd);
+        let metadata = file.metadata()?;
+        let xattrs = read_fd_xattrs(&file)?;
+        if is_account_path(path) {
+            anyhow::ensure!(
+                metadata.len() <= MAX_ACCOUNT_FILE_BYTES,
+                "Account file /etc/{path:?} exceeds the {MAX_ACCOUNT_FILE_BYTES}-byte in-memory parsing limit"
+            );
+        }
+        let staged_path = PathBuf::from(format!("data-{next_id}"));
+        *next_id += 1;
+        let mut staged = create_staged_regular(stage, &staged_path)?;
+        let sha256 = if is_account_path(path) {
+            let mut bytes = Vec::new();
+            Read::by_ref(&mut file)
+                .take(MAX_ACCOUNT_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            anyhow::ensure!(
+                bytes.len() as u64 <= MAX_ACCOUNT_FILE_BYTES,
+                "Account file /etc/{path:?} exceeds the {MAX_ACCOUNT_FILE_BYTES}-byte in-memory parsing limit"
+            );
+            let digest = hex::encode(openssl::sha::sha256(&bytes));
+            staged.write_all(&bytes)?;
+            digest
+        } else {
+            copy_and_hash(&mut file, &mut staged)?
+        };
+        staged.flush()?;
+        let after_read = file.metadata()?;
+        anyhow::ensure!(
+            metadata.mode() == after_read.mode()
+                && metadata.uid() == after_read.uid()
+                && metadata.gid() == after_read.gid()
+                && metadata.len() == after_read.len()
+                && metadata.mtime() == after_read.mtime()
+                && metadata.mtime_nsec() == after_read.mtime_nsec()
+                && read_fd_xattrs(&file)? == xattrs,
+            "Entry /etc/{path:?} metadata or xattrs changed while staging"
+        );
+        let current_metadata = parent.symlink_metadata(&name)?;
+        anyhow::ensure!(
+            same_inode(
+                metadata.dev(),
+                metadata.ino(),
+                current_metadata.dev(),
+                current_metadata.ino(),
+            ),
+            "Entry /etc/{path:?} changed while staging"
+        );
+        (
+            metadata.mode(),
+            metadata.uid(),
+            metadata.gid(),
+            metadata.dev(),
+            metadata.ino(),
+            HostPriorityEntryKind::Regular {
+                staged_path,
+                sha256,
+            },
+            xattrs,
+        )
+    } else if initial_metadata.is_symlink() {
+        let target =
+            OsString::from_vec(rustix::fs::readlinkat(&parent, &name, vec![])?.into_bytes());
+        let xattrs = read_nofollow_xattrs(&parent, &name)?;
+        let metadata = parent.symlink_metadata(&name)?;
+        anyhow::ensure!(
+            same_inode(
+                initial_metadata.dev(),
+                initial_metadata.ino(),
+                metadata.dev(),
+                metadata.ino(),
+            ),
+            "Symlink /etc/{path:?} changed while staging"
+        );
+        let sha256 = hex::encode(openssl::sha::sha256(target.as_os_str().as_encoded_bytes()));
+        (
+            metadata.mode(),
+            metadata.uid(),
+            metadata.gid(),
+            metadata.dev(),
+            metadata.ino(),
+            HostPriorityEntryKind::Symlink { target, sha256 },
+            xattrs,
+        )
+    } else {
+        anyhow::bail!("Unsupported /etc entry at {path:?}")
+    };
+    let final_metadata = parent.symlink_metadata(&name)?;
+    anyhow::ensure!(
+        same_inode(dev, ino, final_metadata.dev(), final_metadata.ino()),
+        "Entry /etc/{path:?} changed while staging"
+    );
+    anyhow::ensure!(
+        mode == expected.mode
+            && uid == expected.uid
+            && gid == expected.gid
+            && xattrs == expected.xattrs,
+        "Metadata or xattrs for /etc/{path:?} changed after host-priority traversal"
+    );
+    match &kind {
+        HostPriorityEntryKind::Directory => anyhow::ensure!(
+            expected.content_sha256.is_none()
+                && expected.verity.is_none()
+                && expected.symlink_target.is_none(),
+            "Entry type for /etc/{path:?} changed after host-priority traversal"
+        ),
+        HostPriorityEntryKind::Regular { sha256, .. } => anyhow::ensure!(
+            expected.content_sha256.as_deref() == Some(sha256.as_str())
+                && expected.symlink_target.is_none(),
+            "Data for /etc/{path:?} changed after host-priority traversal"
+        ),
+        HostPriorityEntryKind::Symlink { target, .. } => anyhow::ensure!(
+            expected.content_sha256.is_none()
+                && expected.verity.is_none()
+                && expected.symlink_target.as_ref() == Some(target),
+            "Symlink /etc/{path:?} changed after host-priority traversal"
+        ),
+    }
+    Ok(HostPriorityEntry {
+        path: path.to_path_buf(),
+        kind,
+        mode,
+        uid,
+        gid,
+        xattrs,
+    })
+}
+
+fn path_exists_nofollow(root: &CapStdDir, path: &Path) -> Result<bool> {
+    let (parent, name) = match open_parent_nofollow(root, path) {
+        Ok(parent) => parent,
+        Err(error) if is_not_found(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(parent.symlink_metadata_optional(name)?.is_some())
+}
+fn read_nofollow_xattrs(
+    parent: &CapStdDir,
+    name: &OsStr,
+) -> Result<std::collections::BTreeMap<OsString, Vec<u8>>> {
+    let path = proc_fd_path(parent, name);
+    read_fd_xattrs_with(
+        |buffer| llistxattr(&path, buffer),
+        |attr_name, buffer| lgetxattr(&path, attr_name, buffer),
+    )
+}
+
+fn create_staged_regular(stage: &CapStdDir, path: &Path) -> Result<std::fs::File> {
+    let fd = openat(
+        stage.as_fd(),
+        path,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::from_raw_mode(0o600),
+    )?;
+    Ok(std::fs::File::from(fd))
+}
+
+fn copy_and_hash(reader: &mut impl Read, writer: &mut impl Write) -> Result<String> {
+    let mut hasher = openssl::sha::Sha256::new();
+    let mut buffer = [0; STAGING_IO_BUFFER_SIZE];
+    loop {
+        let size = reader.read(&mut buffer)?;
+        if size == 0 {
+            break;
+        }
+        hasher.update(&buffer[..size]);
+        writer.write_all(&buffer[..size])?;
+    }
+    Ok(hex::encode(hasher.finish()))
+}
+
+fn proc_fd_path(parent: &CapStdDir, name: &OsStr) -> PathBuf {
+    Path::new(&format!(
+        "/proc/self/fd/{}",
+        parent
+            .as_filelike_view::<std::fs::File>()
+            .as_fd()
+            .as_raw_fd()
+    ))
+    .join(name)
+}
+
 #[cfg(test)]
 mod preserve_var_tests {
     use super::*;
@@ -3776,6 +4308,10 @@ mod preserve_var_tests {
 mod tests {
     use super::*;
 
+    fn cap_dir(path: &Path) -> CapStdDir {
+        CapStdDir::open_ambient_dir(path, ambient_authority()).unwrap()
+    }
+
     #[test]
     fn audit_paths_require_a_safe_var_relative_file() {
         for path in [
@@ -3901,6 +4437,91 @@ mod tests {
             audit.report.plan.account_file_merges[0].action,
             "merged_account_file"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn staging_space_estimate_counts_files_and_requires_headroom() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        std::fs::write(temp.path().join("settings.conf"), b"value")?;
+        let root = CapStdDir::open_ambient_dir(temp.path(), ambient_authority())?;
+        let mut estimate = StagingSpaceEstimate::default();
+
+        assert!(add_staging_source(
+            &root,
+            Path::new("settings.conf"),
+            false,
+            &mut estimate
+        )?);
+        assert!(!add_staging_source(
+            &root,
+            Path::new("missing.conf"),
+            false,
+            &mut estimate
+        )?);
+        assert_eq!(estimate.bytes, 5);
+        assert_eq!(estimate.inodes, 1);
+        ensure_staging_space(&root, estimate, Some((2 * 1024 * 1024, 32)))?;
+        assert!(ensure_staging_space(&root, estimate, Some((0, 0))).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn xattr_reads_grow_buffers_with_bounded_retries() -> Result<()> {
+        let calls = std::cell::Cell::new(0);
+        let bytes = read_xattr_buffer(
+            |buffer| match calls.get() {
+                0 => {
+                    calls.set(1);
+                    Err(rustix::io::Errno::RANGE)
+                }
+                1 => {
+                    calls.set(2);
+                    assert!(buffer.is_empty());
+                    Ok(300)
+                }
+                _ => {
+                    buffer[..300].fill(0x5a);
+                    Ok(300)
+                }
+            },
+            "test xattr",
+        )?;
+        assert_eq!(bytes, vec![0x5a; 300]);
+        assert_eq!(next_xattr_buffer_size(256, 300, "test xattr")?, 512);
+        assert_eq!(next_xattr_buffer_size(256, 0, "test xattr")?, 512);
+        assert!(next_xattr_buffer_size(256, XATTR_MAX_BUFFER_SIZE + 1, "test").is_err());
+        assert!(next_xattr_buffer_size(usize::MAX, 0, "test").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_snapshot_rejects_change_since_traversal() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let stage_path = temp.path().join("stage");
+        for path in [&image_path, &host_path, &stage_path] {
+            std::fs::create_dir(path)?;
+        }
+        std::fs::write(host_path.join("settings"), b"planned bytes")?;
+        let image = cap_dir(&image_path);
+        let host = cap_dir(&host_path);
+        let (_, host_tree) = etc_merge::traverse_etc_host_priority(&image, &host)?;
+        let fingerprint =
+            etc_merge::host_priority_entry_snapshot(&host_tree, Path::new("settings")).unwrap();
+        std::fs::write(host_path.join("settings"), b"changed during preflight")?;
+        let mut next_id = 0;
+
+        let error = snapshot_host_priority_entry(
+            &host,
+            Path::new("settings"),
+            &cap_dir(&stage_path),
+            &mut next_id,
+            &fingerprint,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("changed after host-priority traversal"));
         Ok(())
     }
 }
