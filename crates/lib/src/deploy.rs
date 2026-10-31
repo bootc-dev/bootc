@@ -687,6 +687,21 @@ pub(crate) async fn image_exists_in_unified_storage(
     imgstore.exists(&image_ref_str).await
 }
 
+/// Detect a deployment's stored image even when its pull source and origin differ.
+pub(crate) async fn deployment_uses_unified_storage(
+    store: &Storage,
+    deployment: &crate::spec::BootEntry,
+) -> Result<bool> {
+    // Non-container OSTree deployments have no image to keep in unified storage.
+    if deployment.image.is_none() {
+        return Ok(false);
+    }
+    let id = deployment
+        .container_image_id(store)?
+        .context("No container image associated with deployment")?;
+    store.get_ensure_imgstore()?.exists(&id).await
+}
+
 /// Unified approach: Use bootc's CStorage to pull the image, then prepare from containers-storage.
 /// This reuses the same infrastructure as LBIs.
 pub(crate) async fn prepare_for_pull_unified(
@@ -708,12 +723,21 @@ pub(crate) async fn prepare_for_pull_unified(
         &imgref.transport
     );
 
-    // Pull the image into bootc containers-storage with per-layer
-    // download progress via the podman native API.
-    imgstore
-        .pull_with_progress(&image_ref_str)
-        .await
-        .context("Pulling image into bootc containers-storage")?;
+    // Refresh host-storage deliveries, but preserve the existing pull path for
+    // images built directly in bootc storage.
+    if imgref.to_image_proxy_ref()?.transport == ostree_container::Transport::ContainerStorage
+        && crate::image::image_exists_in_host_storage(&imgref.image).await?
+    {
+        imgstore
+            .pull_from_host_storage(&imgref.image)
+            .await
+            .context("Copying image from host containers-storage into bootc storage")?;
+    } else {
+        imgstore
+            .pull_with_progress(&image_ref_str)
+            .await
+            .context("Pulling image into bootc containers-storage")?;
+    }
 
     // Now create a containers-storage reference to read from bootc storage
     tracing::info!("Unified pull: now importing from containers-storage transport");
