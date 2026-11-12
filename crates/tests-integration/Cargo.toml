@@ -13,6 +13,7 @@ path = "src/tests-integration.rs"
 [dependencies]
 # Workspace dependencies
 anyhow = { workspace = true }
+bootc-blockdev = { package = "bootc-internal-blockdev", path = "../blockdev" }
 bootc-initramfs-setup = { path = "../initramfs" }
 camino = { workspace = true }
 cap-std-ext = { workspace = true }
