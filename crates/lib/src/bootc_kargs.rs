@@ -87,16 +87,18 @@ fn compute_apply_kargs_diff(
 /// # Arguments
 /// * `new_fs`       - Directory handle to the new filesystem containing kargs.d files
 /// * `current_root` - Optional directory handle to current root filesystem
+/// * `sys_arch`     - Architecture the kargs are for, as `std::env::consts::ARCH` names it
 /// * `new_kargs`    - Mutable cmdline that will be modified with the computed diff
 pub(crate) fn compute_new_kargs(
     new_fs: &Dir,
     current_root: Option<&Dir>,
+    sys_arch: &str,
     new_kargs: &mut Cmdline,
 ) -> Result<()> {
-    let remote_kargs = get_kargs_in_root(new_fs, std::env::consts::ARCH)?;
+    let remote_kargs = get_kargs_in_root(new_fs, sys_arch)?;
 
     let existing_kargs = match current_root {
-        Some(root) => get_kargs_in_root(root, std::env::consts::ARCH)?,
+        Some(root) => get_kargs_in_root(root, sys_arch)?,
         None => Cmdline::new(),
     };
 

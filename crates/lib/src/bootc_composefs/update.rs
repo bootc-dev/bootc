@@ -74,7 +74,7 @@ pub(crate) async fn is_image_pulled(
 ) -> Result<(Option<Sha512HashValue>, ImgConfigManifest, String)> {
     let imgref_repr = imgref.to_image_proxy_ref()?;
     let (img_config_manifest, manifest_digest) =
-        get_container_manifest_and_config(&imgref_repr).await?;
+        get_container_manifest_and_config(&imgref_repr, None).await?;
 
     let container_pulled =
         lookup_config_splitstream(repo, img_config_manifest.manifest.config().digest())?;

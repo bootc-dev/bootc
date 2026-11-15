@@ -125,7 +125,9 @@ use crate::{
 };
 use crate::{parsers::grub_menuconfig::MenuEntry, store::BootedComposefs};
 
+use crate::install::oci_arch;
 use crate::install::{BOOT, RootSetup, State, UkiAddonOpts};
+use ostree_ext::oci_spec::image::Arch;
 
 /// Contains the EFP's filesystem UUID. Used by grub
 pub(crate) const EFI_UUID_FILE: &str = "efiuuid.cfg";
@@ -912,7 +914,15 @@ pub(crate) fn setup_composefs_bls_boot(
         None
     };
 
-    compute_new_kargs(mounted_erofs, current_root, &mut cmdline_refs)?;
+    // An install may target another architecture; an upgrade runs on the
+    // system it upgrades.
+    let sys_arch = match &setup_type {
+        BootSetupType::Setup((_, state, ..)) => {
+            oci_arch::kargs_arch(&state.config_opts.oci_arch())?
+        }
+        BootSetupType::Upgrade(..) => std::env::consts::ARCH,
+    };
+    compute_new_kargs(mounted_erofs, current_root, sys_arch, &mut cmdline_refs)?;
 
     let (entry_paths, _tmpdir_guard) = match bootloader.kind()? {
         BootloaderKind::GRUBClassic => {
@@ -2691,6 +2701,15 @@ fn install_composefs_bootloader(
     if bootloader == Bootloader::None {
         return Ok(());
     }
+    // Only systemd-boot installs from the image's own binaries; the other
+    // paths name or run the host's.
+    let arch = state.config_opts.oci_arch();
+    ensure!(
+        oci_arch::is_host(&arch)
+            || (bootloader == Bootloader::Systemd && oci_arch::uses_efi(&arch)),
+        "Installing for {arch} from {} requires systemd-boot, not {bootloader:?}",
+        oci_arch::host()
+    );
     let mounted_root = MountedImageRoot::new(composefs_mnt_fd, &root_setup.device_info)?;
 
     if bootloader == Bootloader::Ukiboot {
@@ -2701,7 +2720,7 @@ fn install_composefs_bootloader(
         .or(root_setup.rootfs_uuid.as_deref())
         .ok_or_else(|| anyhow!("No uuid for boot/root"))?;
 
-    if cfg!(target_arch = "s390x") {
+    if arch == Arch::s390x {
         // TODO: Integrate s390x support into install_via_bootupd
         crate::bootloader::install_via_zipl(
             &root_setup.device_info.require_single_root()?,

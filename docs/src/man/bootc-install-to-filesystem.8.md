@@ -125,6 +125,10 @@ is currently expected to be empty by default.
     - ukiboot
     - none
 
+**--oci-arch**=*ARCH*
+
+    The OCI architecture of the image being installed, such as `amd64` or `arm64` (as with `podman run --arch`). Defaults to the architecture bootc runs on. Installing for another architecture is supported for `install to-disk` with the composefs backend, systemd-boot and `--block-setup direct`, from an `oci:` directory or uncompressed `oci-archive:` source, and needs systemd >= 252. With `--run-repart` it needs systemd >= 254, and the repart.d definitions still come from the environment bootc runs in, not from the image
+
 **--composefs-backend**
 
     Use the composefs backend instead of ostree. This is the default for images with a UKI, and for images with /usr/lib/composefs/setup-root-conf.toml and no ostree prepare-root.conf

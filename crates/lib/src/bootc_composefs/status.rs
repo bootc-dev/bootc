@@ -54,7 +54,9 @@ use crate::composefs_consts::{
     COMPOSEFS_STAGED_DEPLOYMENT_FNAME, COMPOSEFS_TRANSIENT_STATE_DIR, ORIGIN_KEY_BOOT,
     ORIGIN_KEY_BOOT_TYPE, STATE_DIR_RELATIVE,
 };
+use crate::install::oci_arch;
 use crate::spec::Bootloader;
+use ostree_ext::oci_spec::image::Arch;
 
 /// Used for storing the container image info alongside of .origin file
 #[derive(Debug, Serialize, Deserialize)]
@@ -415,12 +417,19 @@ pub(crate) fn list_bootloader_entries(storage: &Storage) -> Result<Vec<Bootloade
 /// imgref = transport:image_name
 ///
 /// Returns the image manifest and config, along with the digest of the
-/// manifest as the registry reported it.
+/// manifest as the registry reported it. From an image index this selects
+/// `oci_arch`'s manifest, or the host's when it is `None`.
 #[context("Getting container info")]
 pub(crate) async fn get_container_manifest_and_config(
     imgref: &ImageReference,
+    oci_arch: Option<&Arch>,
 ) -> Result<(ImgConfigManifest, String)> {
     let mut config = crate::deploy::new_proxy_config();
+    if let Some(oci_arch) = oci_arch {
+        let mut cmd = std::process::Command::new(bootc_utils::skopeo_bin());
+        cmd.args(oci_arch::skopeo_platform_args(oci_arch));
+        config.skopeo_cmd = Some(cmd);
+    }
 
     ostree_ext::container::merge_default_container_proxy_opts(&mut config)?;
 

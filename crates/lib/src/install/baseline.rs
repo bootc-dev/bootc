@@ -36,12 +36,14 @@ use super::RW_KARG;
 use super::RootSetup;
 use super::State;
 use super::config::Filesystem;
+use super::oci_arch::{self, FirmwareBootPartition};
 use crate::bootloader::systemd_version;
 use crate::task::Task;
 use bootc_blockdev::dps::BIOS_BOOT;
 #[cfg(feature = "install-to-disk")]
 use bootc_mount::is_mounted_in_pid1_mountns;
 use linux_kernel_cmdline::utf8::Cmdline;
+use ocidir::oci_spec::image::Arch;
 
 /// Check whether DPS auto-discovery is enabled.  When `true`,
 /// `root=UUID=` is omitted and `systemd-gpt-auto-generator` discovers
@@ -279,6 +281,9 @@ const REPART_INCLUDE_PARTITIONS_MIN_VERSION: u32 = 253;
 /// ext4 fs-verity). Older versions silently ignore it.
 const REPART_MKFS_OPTIONS_MIN_VERSION: u32 = 254;
 
+/// The first systemd version whose systemd-repart accepts `--architecture=`.
+const REPART_ARCHITECTURE_MIN_VERSION: u32 = 254;
+
 /// The repart.d configuration search directories, in descending priority. A
 /// definition present in a higher-priority directory masks a same-named one
 /// below it (matching systemd's own semantics).
@@ -414,6 +419,7 @@ fn write_repart_file(dir: &Path, name: &str, conf: &str) -> Result<()> {
 #[context("Running systemd-repart")]
 fn systemd_repart(
     device: &Device,
+    arch: &Arch,
     root_size: Option<u64>,
     rootfs: Option<Filesystem>,
     generic_image: bool,
@@ -421,7 +427,7 @@ fn systemd_repart(
     // Dry-run to check what partitions would be created
     // Send `generic_image` as false so that we can see ALL defined
     // partitions
-    let dry_partitions = systemd_repart_run(device, false, true, RepartDefinitions::Image)?;
+    let dry_partitions = systemd_repart_run(device, arch, false, true, RepartDefinitions::Image)?;
 
     if dry_partitions.is_empty() {
         anyhow::bail!("systemd-repart returned empty partitions");
@@ -446,7 +452,7 @@ fn systemd_repart(
         } else {
             RepartDefinitions::Image
         };
-        let partitions = systemd_repart_run(device, generic_image, false, definitions)?;
+        let partitions = systemd_repart_run(device, arch, generic_image, false, definitions)?;
         let layout = parse_repart_layout(&partitions)?;
         return Ok(layout);
     }
@@ -475,6 +481,7 @@ fn systemd_repart(
         write_repart_file(generated.path(), &root_name, &root_conf)?;
         let planned = systemd_repart_run(
             device,
+            arch,
             false,
             true,
             RepartDefinitions::WithGenerated(generated.path()),
@@ -512,7 +519,7 @@ fn systemd_repart(
         write_repart_file(generated.path(), &dropin, &planned_size_pin(*size))?;
     }
 
-    let partitions = systemd_repart_run(device, generic_image, false, definitions)?;
+    let partitions = systemd_repart_run(device, arch, generic_image, false, definitions)?;
     let layout = parse_repart_layout(&partitions)?;
 
     Ok(layout)
@@ -570,10 +577,12 @@ impl RepartDefinitions<'_> {
 }
 
 /// Run systemd-repart on the device and return the parsed JSON output.
+/// `arch`: the architecture the partition types are for.
 /// `dry_run`: if true, no changes are written to disk.
 /// `definitions`: which repart.d definitions to read.
 fn systemd_repart_run(
     device: &Device,
+    arch: &Arch,
     generic_image: bool,
     dry_run: bool,
     definitions: RepartDefinitions,
@@ -598,6 +607,12 @@ fn systemd_repart_run(
         "--empty=force",
         "--root=/",
     ]);
+    // Architecture-specific types, including the `root` alias, otherwise
+    // resolve to the host's. The definitions themselves are still those of
+    // the environment bootc runs in, not of the target image.
+    if !oci_arch::is_host(arch) {
+        cmd.arg(format!("--architecture={}", oci_arch::systemd_arch(arch)?));
+    }
 
     cmd.args(definitions.args(generic_image));
     cmd.arg(device.path());
@@ -734,12 +749,13 @@ fn validate_repart_boot_layout(
 
 fn image_repart_partitions(
     device: &Device,
+    arch: &Arch,
     layout: Option<AbootDiskLayout>,
 ) -> Result<Vec<RepartPartition>> {
     if !can_use_systemd_repart() {
         return Ok(Vec::new());
     }
-    let partitions = systemd_repart_run(device, false, true, RepartDefinitions::Image)?;
+    let partitions = systemd_repart_run(device, arch, false, true, RepartDefinitions::Image)?;
     validate_repart_boot_layout(&partitions, layout)?;
     Ok(partitions)
 }
@@ -860,6 +876,7 @@ fn aboot_repart_definitions(
 #[context("Running systemd-repart for aboot")]
 fn systemd_repart_aboot(
     device: &Device,
+    arch: &Arch,
     layout: AbootDiskLayout,
     image_partitions: &[RepartPartition],
     generated_definitions: &[(String, String)],
@@ -881,6 +898,7 @@ fn systemd_repart_aboot(
     }
     let partitions = systemd_repart_run(
         device,
+        arch,
         false,
         false,
         RepartDefinitions::Only(definitions.path()),
@@ -895,6 +913,7 @@ fn sfdisk(
     root_size: Option<u64>,
     composefs_backend: bool,
     requires_bootpart: bool,
+    arch: &Arch,
 ) -> Result<PartitionLayout> {
     // Generate partitioning spec as input to sfdisk
     let mut partno = 0;
@@ -902,28 +921,29 @@ fn sfdisk(
     writeln!(partitioning_buf, "label: gpt")?;
     let random_label = uuid::Uuid::new_v4();
     writeln!(&mut partitioning_buf, "label-id: {random_label}")?;
-    if cfg!(target_arch = "x86_64") {
-        partno += 1;
-        writeln!(
-            &mut partitioning_buf,
-            r#"size=1MiB, bootable, type=21686148-6449-6E6F-744E-656564454649, name="BIOS-BOOT""#
-        )?;
-    } else if cfg!(target_arch = "powerpc64") {
-        // PowerPC-PReP-boot
-        partno += 1;
-        let label = PREPBOOT_LABEL;
-        let uuid = PREPBOOT_GUID;
-        writeln!(
-            &mut partitioning_buf,
-            r#"size=4MiB, bootable, type={uuid}, name="{label}""#
-        )?;
-    } else if cfg!(any(target_arch = "aarch64", target_arch = "s390x")) {
+    match oci_arch::firmware_boot_partition(arch)? {
+        Some(FirmwareBootPartition::BiosBoot) => {
+            partno += 1;
+            writeln!(
+                &mut partitioning_buf,
+                r#"size=1MiB, bootable, type=21686148-6449-6E6F-744E-656564454649, name="BIOS-BOOT""#
+            )?;
+        }
+        Some(FirmwareBootPartition::PrepBoot) => {
+            // PowerPC-PReP-boot
+            partno += 1;
+            let label = PREPBOOT_LABEL;
+            let uuid = PREPBOOT_GUID;
+            writeln!(
+                &mut partitioning_buf,
+                r#"size=4MiB, bootable, type={uuid}, name="{label}""#
+            )?;
+        }
         // No bootloader partition is necessary
-    } else {
-        anyhow::bail!("Unsupported architecture: {}", std::env::consts::ARCH);
+        None => {}
     }
 
-    let esp_partno = if super::ARCH_USES_EFI {
+    let esp_partno = if oci_arch::uses_efi(arch) {
         let esp_guid = bootc_blockdev::dps::ESP;
         partno += 1;
 
@@ -959,7 +979,7 @@ fn sfdisk(
     let root_size = root_size
         .map(|v| Cow::Owned(format!("size={v}MiB, ")))
         .unwrap_or_else(|| Cow::Borrowed(""));
-    let rootpart_uuid = uuid::Uuid::parse_str(bootc_blockdev::dps::this_arch_root())?;
+    let rootpart_uuid = uuid::Uuid::parse_str(oci_arch::root_partition_type(arch)?)?;
     writeln!(
         &mut partitioning_buf,
         r#"{root_size}type={rootpart_uuid}, name="root""#
@@ -998,6 +1018,43 @@ pub(crate) fn install_create_rootfs(
         anyhow::bail!("Device {} is mounted", device.path())
     }
 
+    let use_systemd_repart =
+        state.aboot_disk_layout.is_some() || (run_repart && can_use_systemd_repart());
+    let arch = state.config_opts.oci_arch();
+
+    // Use the install configuration to find the block setup, if we have one
+    let block_setup = if let Some(config) = install_config {
+        config.get_block_setup(opts.block_setup.as_ref().copied())?
+    } else if opts.filesystem.is_some() || use_systemd_repart {
+        // Otherwise, if a filesystem is specified then we default to whatever was
+        // specified via --block-setup, or the default
+        opts.block_setup.unwrap_or_default()
+    } else {
+        // If there was no default filesystem, then there's no default block setup,
+        // and we need to error out.
+        anyhow::bail!("No install configuration found, and no filesystem specified")
+    };
+
+    // Refuse what a cross install cannot do before wiping anything.
+    if !oci_arch::is_host(&arch) {
+        let host = oci_arch::host();
+        // tpm2-luks enrolls the TPM of the machine running the install, which
+        // is not the one that will boot the disk.
+        anyhow::ensure!(
+            block_setup == BlockSetup::Direct,
+            "Installing for {arch} from {host} requires --block-setup direct, not {block_setup}"
+        );
+        // systemd-repart resolves architecture-specific partition types for
+        // another architecture only with --architecture.
+        if use_systemd_repart {
+            let version = systemd_version()?;
+            anyhow::ensure!(
+                version >= REPART_ARCHITECTURE_MIN_VERSION,
+                "Installing for {arch} from {host} with systemd-repart requires systemd >= {REPART_ARCHITECTURE_MIN_VERSION}, found {version}"
+            );
+        }
+    }
+
     // Handle wiping any existing data
     if opts.wipe {
         let dev = &opts.device;
@@ -1028,25 +1085,11 @@ pub(crate) fn install_create_rootfs(
         );
     }
     let image_partitions = if state.aboot_disk_layout.is_some() || run_repart {
-        image_repart_partitions(&device, state.aboot_disk_layout)?
+        image_repart_partitions(&device, &arch, state.aboot_disk_layout)?
     } else {
         Vec::new()
     };
-    let use_systemd_repart =
-        state.aboot_disk_layout.is_some() || (run_repart && can_use_systemd_repart());
 
-    // Use the install configuration to find the block setup, if we have one
-    let block_setup = if let Some(config) = install_config {
-        config.get_block_setup(opts.block_setup.as_ref().copied())?
-    } else if opts.filesystem.is_some() || use_systemd_repart {
-        // Otherwise, if a filesystem is specified then we default to whatever was
-        // specified via --block-setup, or the default
-        opts.block_setup.unwrap_or_default()
-    } else {
-        // If there was no default filesystem, then there's no default block setup,
-        // and we need to error out.
-        anyhow::bail!("No install configuration found, and no filesystem specified")
-    };
     let serial = device.serial.as_deref().unwrap_or("<unknown>");
     let model = device.model.as_deref().unwrap_or("<unknown>");
     let discoverable = state.aboot_disk_layout.is_none() && use_discoverable_partitions(state);
@@ -1056,7 +1099,7 @@ pub(crate) fn install_create_rootfs(
             "{layout:?} aboot layout requires --block-setup direct"
         );
         anyhow::ensure!(
-            layout != AbootDiskLayout::Ukiboot || super::ARCH_USES_EFI,
+            layout != AbootDiskLayout::Ukiboot || oci_arch::uses_efi(&arch),
             "ukiboot disk layout requires x86_64 or aarch64"
         );
         anyhow::ensure!(
@@ -1107,6 +1150,7 @@ pub(crate) fn install_create_rootfs(
     let layout = if let Some(aboot_disk_layout) = state.aboot_disk_layout {
         systemd_repart_aboot(
             &device,
+            &arch,
             aboot_disk_layout,
             &image_partitions,
             aboot_definitions.as_deref().unwrap(),
@@ -1115,6 +1159,7 @@ pub(crate) fn install_create_rootfs(
     } else if use_systemd_repart {
         systemd_repart(
             &device,
+            &arch,
             root_size,
             opts.filesystem,
             state.config_opts.generic_image,
@@ -1125,6 +1170,7 @@ pub(crate) fn install_create_rootfs(
             root_size,
             state.composefs_options.composefs_backend,
             block_setup.requires_bootpart(),
+            &arch,
         )?
     };
 
@@ -1168,7 +1214,7 @@ pub(crate) fn install_create_rootfs(
     let root_device = device.find_device_by_partno(layout.rootpn)?;
 
     // Verify the partition type matches the DPS root partition type for this architecture
-    let expected_parttype = bootc_blockdev::dps::this_arch_root();
+    let expected_parttype = oci_arch::root_partition_type(&arch)?;
     if !root_device
         .parttype
         .as_ref()
