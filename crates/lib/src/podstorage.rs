@@ -429,16 +429,17 @@ impl CStorage {
         self.run_images_cmd(cmd).await
     }
 
+    /// Prune images other than those referenced by the supplied roots.
+    ///
+    /// `non_bound_roots` contains host image names or full containers-storage image IDs.
+    /// A host image may be absent from this store when using separate storage.
+    /// `bound_roots` contains bound image references to resolve to local image IDs.
     #[context("Pruning images in storage")]
     pub(crate) async fn prune_except_roots(
         &self,
         non_bound_roots: &HashSet<&str>,
         bound_roots: &HashSet<&str>,
     ) -> Result<Vec<String>> {
-        // NOTE: We have bound and non bound images as separate params as we can only 100% expect
-        // bound images to be present in our container store (in the non unified case).
-        // The image used for switching or provisioning the system might not exist on the
-        // system
         let all_images = self.list_images().await?;
         tracing::debug!("Images total: {}", all_images.len());
 
@@ -513,7 +514,8 @@ impl CStorage {
                 .flatten()
                 .any(|name| non_bound_roots.contains(name.as_str()));
 
-            let found_by_id = root_images_ids.contains(&image.id);
+            let found_by_id =
+                non_bound_roots.contains(image.id.as_str()) || root_images_ids.contains(&image.id);
 
             if !found_by_name && !found_by_id {
                 garbage.push(image.id);
