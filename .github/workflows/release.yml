@@ -4,12 +4,13 @@ on:
   pull_request:
     types: [closed]
 
-permissions:
-  contents: write
-
 jobs:
   release:
     name: Create Release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     if: |
       (github.event_name == 'pull_request' &&
        github.event.pull_request.merged == true &&
@@ -89,6 +90,11 @@ jobs:
 
       - name: Run cargo xtask package
         run: cargo xtask package
+
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: target/bootc-${{ steps.extract_version.outputs.version }}*.tar.zstd
 
       - name: Create Release
         id: create_release
