@@ -28,6 +28,7 @@ use cap_std_ext::{cap_std, cap_tempfile};
 use fn_error_context::context;
 use ostree_ext::container::{ImageReference, Transport};
 use ostree_ext::ostree::{self};
+use serde::de::DeserializeOwned;
 use std::os::fd::OwnedFd;
 use tokio::process::Command as AsyncCommand;
 
@@ -386,10 +387,10 @@ impl CStorage {
         })
     }
 
-    #[context("Listing images")]
-    pub(crate) async fn list_images(&self) -> Result<Vec<crate::podman::ImageListEntry>> {
-        let mut cmd = self.new_image_cmd()?;
-        cmd.args(["list", "--format=json"]);
+    async fn run_images_cmd<T: Send + DeserializeOwned + 'static>(
+        &self,
+        mut cmd: Command,
+    ) -> Result<T> {
         cmd.stdin(Stdio::null());
         // It's maximally convenient for us to just pipe the whole output to a tempfile
         let mut stdout = tempfile::tempfile()?;
@@ -408,28 +409,118 @@ impl CStorage {
         tokio::task::spawn_blocking(move || -> Result<_> {
             stdout.seek(std::io::SeekFrom::Start(0))?;
             let stdout = std::io::BufReader::new(stdout);
-            let r = serde_json::from_reader(stdout)?;
+            let r: T = serde_json::from_reader(stdout)?;
             Ok(r)
         })
         .await?
     }
 
+    #[context("Listing images")]
+    pub(crate) async fn list_images(&self) -> Result<Vec<crate::podman::ImageListEntry>> {
+        let mut cmd = self.new_image_cmd()?;
+        cmd.args(["list", "--format=json"]);
+        self.run_images_cmd(cmd).await
+    }
+
+    #[context("Inspecting image {image}")]
+    pub(crate) async fn inspect_image(&self, image: &str) -> Result<Vec<crate::podman::Inspect>> {
+        let mut cmd = self.new_image_cmd()?;
+        cmd.args(["inspect", image]);
+        self.run_images_cmd(cmd).await
+    }
+
     #[context("Pruning images in storage")]
-    pub(crate) async fn prune_except_roots(&self, roots: &HashSet<&str>) -> Result<Vec<String>> {
+    pub(crate) async fn prune_except_roots(
+        &self,
+        non_bound_roots: &HashSet<&str>,
+        bound_roots: &HashSet<&str>,
+    ) -> Result<Vec<String>> {
+        // NOTE: We have bound and non bound images as separate params as we can only 100% expect
+        // bound images to be present in our container store (in the non unified case).
+        // The image used for switching or provisioning the system might not exist on the
+        // system
         let all_images = self.list_images().await?;
-        tracing::debug!("Images total: {}", all_images.len(),);
+        tracing::debug!("Images total: {}", all_images.len());
+
+        tracing::debug!("non_bound_roots: {non_bound_roots:?}");
+        tracing::debug!("bound_roots: {bound_roots:?}");
+
+        // Gather image IDs instead of comparing imgae names as users might've
+        // omitted the `docker/` prefix resulting in us incorrectly pruning a
+        // required image
+        let mut root_images_ids = vec![];
+
+        for img in bound_roots {
+            match self.inspect_image(img).await {
+                Ok(inspect) => {
+                    if let Some(image) = inspect.first() {
+                        root_images_ids.push(image.id.clone());
+                        continue;
+                    }
+
+                    tracing::warn!("Did not get image info for {img}")
+                }
+                // The bound image might've been skipped on install, or
+                // `podman inspect image` might've failed. In the latter
+                // case, check for image existence, and if the image actually
+                // exists, return the original inspect error as we don't want
+                // to prun an existing image
+                Err(e) => {
+                    // Since bound images are matched only by id below, first try
+                    // to recover the id from the image list we already fetched by
+                    // matching on name, so the image stays protected without
+                    // aborting the whole prune
+                    let matched: Vec<String> = all_images
+                        .iter()
+                        .filter(|entry| {
+                            entry
+                                .names
+                                .iter()
+                                .flatten()
+                                // This is best effort since here we could absolutely run into
+                                // the same issue that [`root_images_ids`] is trying to solve
+                                .any(|name| name.as_str() == *img)
+                        })
+                        .map(|entry| entry.id.clone())
+                        .collect();
+
+                    if !matched.is_empty() {
+                        tracing::warn!(
+                            "Failed to inspect bound image {img}; protecting it by name: {e}"
+                        );
+                        root_images_ids.extend(matched);
+                        continue;
+                    }
+
+                    // No name matched. A present but unresolvable image must fail
+                    // the prune. A genuinely absent one is safe to skip
+                    if self.exists_strict(img).await? {
+                        return Err(e).with_context(|| {
+                            format!("Bound image {img} is present but could not be resolved")
+                        });
+                    }
+
+                    tracing::warn!("Bound image not present, skipping: {img}: {e}");
+                }
+            }
+        }
+
         let mut garbage = Vec::new();
         for image in all_images {
-            if image
+            let found_by_name = image
                 .names
                 .iter()
                 .flatten()
-                .all(|name| !roots.contains(name.as_str()))
-            {
+                .any(|name| non_bound_roots.contains(name.as_str()));
+
+            let found_by_id = root_images_ids.contains(&image.id);
+
+            if !found_by_name && !found_by_id {
                 garbage.push(image.id);
             }
         }
-        tracing::debug!("Images to prune: {}", garbage.len());
+
+        tracing::debug!("Images to prune: {:?}", garbage);
         for garbage in garbage.chunks(SUBCMD_ARGV_CHUNKING) {
             let mut cmd = self.new_image_cmd()?;
             cmd.stdin(Stdio::null());
@@ -452,6 +543,28 @@ impl CStorage {
         let mut cmd = AsyncCommand::from(self.new_image_cmd()?);
         cmd.args(["exists", image]);
         Ok(cmd.status().await?.success())
+    }
+
+    /// Like [`Self::exists`], but distinguish a definitive "not found" from an
+    /// operational failure. `podman image exists` exits 0 if the image is
+    /// present, 1 if it is absent, and 125 (or another nonzero code)
+    /// on an operational error. Returns `Ok(true)` when present, `Ok(false)`
+    /// only on a definitive absence, and an error otherwise.
+    async fn exists_strict(&self, image: &str) -> Result<bool> {
+        if !resolvable_in_storage(image) {
+            tracing::debug!("Not a storage reference: {image}");
+            return Ok(false);
+        }
+        let mut cmd = AsyncCommand::from(self.new_image_cmd()?);
+        cmd.args(["exists", image]);
+        let status = cmd.status().await?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            other => {
+                anyhow::bail!("`podman image exists {image}` failed with status {other:?}")
+            }
+        }
     }
 
     /// Fetch the image if it is not already present; return whether
