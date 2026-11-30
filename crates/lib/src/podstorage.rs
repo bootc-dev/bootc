@@ -460,10 +460,47 @@ impl CStorage {
 
                     tracing::warn!("Did not get image info for {img}")
                 }
-                // The bound image might've been skipped on installation
-                // So, don't throw an error if we fail to find it
+                // The bound image might've been skipped on install, or
+                // `podman inspect image` might've failed. In the latter
+                // case, check for image existence, and if the image actually
+                // exists, return the original inspect error as we don't want
+                // to prun an existing image
                 Err(e) => {
-                    tracing::warn!("Failed to get image info for {img}: {e}")
+                    // Since bound images are matched only by id below, first try
+                    // to recover the id from the image list we already fetched by
+                    // matching on name, so the image stays protected without
+                    // aborting the whole prune
+                    let matched: Vec<String> = all_images
+                        .iter()
+                        .filter(|entry| {
+                            entry
+                                .names
+                                .iter()
+                                .flatten()
+                                // This is best effort since here we could absolutely run into
+                                // the same issue that [`root_images_ids`] is trying to solve
+                                .any(|name| name.as_str() == *img)
+                        })
+                        .map(|entry| entry.id.clone())
+                        .collect();
+
+                    if !matched.is_empty() {
+                        tracing::warn!(
+                            "Failed to inspect bound image {img}; protecting it by name: {e}"
+                        );
+                        root_images_ids.extend(matched);
+                        continue;
+                    }
+
+                    // No name matched. A present but unresolvable image must fail
+                    // the prune. A genuinely absent one is safe to skip
+                    if self.exists_strict(img).await? {
+                        return Err(e).with_context(|| {
+                            format!("Bound image {img} is present but could not be resolved")
+                        });
+                    }
+
+                    tracing::warn!("Bound image not present, skipping: {img}: {e}");
                 }
             }
         }
@@ -506,6 +543,28 @@ impl CStorage {
         let mut cmd = AsyncCommand::from(self.new_image_cmd()?);
         cmd.args(["exists", image]);
         Ok(cmd.status().await?.success())
+    }
+
+    /// Like [`Self::exists`], but distinguish a definitive "not found" from an
+    /// operational failure. `podman image exists` exits 0 if the image is
+    /// present, 1 if it is absent, and 125 (or another nonzero code)
+    /// on an operational error. Returns `Ok(true)` when present, `Ok(false)`
+    /// only on a definitive absence, and an error otherwise.
+    async fn exists_strict(&self, image: &str) -> Result<bool> {
+        if !resolvable_in_storage(image) {
+            tracing::debug!("Not a storage reference: {image}");
+            return Ok(false);
+        }
+        let mut cmd = AsyncCommand::from(self.new_image_cmd()?);
+        cmd.args(["exists", image]);
+        let status = cmd.status().await?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            other => {
+                anyhow::bail!("`podman image exists {image}` failed with status {other:?}")
+            }
+        }
     }
 
     /// Fetch the image if it is not already present; return whether
