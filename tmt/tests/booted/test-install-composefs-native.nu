@@ -49,7 +49,7 @@ def install [image: string, ...args: string] {
         -v /dev:/dev -v /var/lib/containers:/var/lib/containers -v /var/tmp:/var/tmp
         $image
         bootc install to-disk --disable-selinux --via-loopback
-        --root-ssh-authorized-keys $KEYS ...$args $DISK)
+        --filesystem ext4 --root-ssh-authorized-keys $KEYS ...$args $DISK)
 
     # Inspect the root partition of the installed disk
     let parts = sfdisk --json $DISK | from json | get partitiontable
