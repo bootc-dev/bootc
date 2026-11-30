@@ -42,7 +42,19 @@ def first_boot [] {
 
     assert ($result.stderr | str contains "embedded composefs= digest") "Expected an embedded composefs digest mismatch in stderr"
     assert ($result.stderr | str contains "doesn't match any") "Expected no compatible composefs image in stderr"
-    assert ($result.stderr | str contains "/usr/share/new-file") $"Expected '/usr/share/new-file' in stderr"
+
+    # Make sure the ONLY diff is /usr/share/new-file as it should be
+    let diff_paths = (
+        $result.stderr
+        | lines
+        | where { |line| ($line | str starts-with "< /") or ($line | str starts-with "> /") }
+        | each { |line| $line | str substring 2.. | split row " " | first }
+        | uniq
+        | sort
+    )
+
+    # /usr/share because mtime would've changed
+    assert ($diff_paths == ["/usr/share", "/usr/share/new-file"]) $"Expected '/usr/share/new-file' to be the only diff, got ($diff_paths)"
 
     tap ok
 }

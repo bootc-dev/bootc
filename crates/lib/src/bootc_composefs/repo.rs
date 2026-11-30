@@ -345,6 +345,7 @@ pub(crate) fn prepare_boot_image(
         &composefs_oci::OciTransformOptions::default(),
     )
     .context("Creating composefs filesystem for boot entry discovery")?;
+
     let entries =
         get_boot_resources(&fs, &**repo).context("Extracting boot entries from OCI image")?;
     let oci_img =
