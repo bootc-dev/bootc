@@ -97,6 +97,7 @@ use composefs_ctl::composefs_oci;
 use fn_error_context::context;
 use linux_kernel_cmdline::utf8::{Cmdline, Parameter, ParameterKey};
 use ostree_ext::composefs::dumpfile;
+use ostree_ext::composefs_boot::BootOps;
 use ostree_ext::composefs_boot::bootloader::Type2Entry;
 use rustix::{mount::MountFlags, path::Arg};
 use schemars::JsonSchema;
@@ -229,6 +230,14 @@ pub(crate) fn print_uki_dumpfile_diff(
         return;
     };
 
+    // We don't wanna mutate the original fs in case some other method wants more
+    // info from /boot
+    let mut bootable_fs = fs.clone();
+    if let Err(e) = bootable_fs.transform_for_boot(repo) {
+        tracing::debug!("Transforming filesystem for boot failed: {e}");
+        return;
+    }
+
     let Ok(tempdir) = tempfile::tempdir() else {
         tracing::debug!("Creating tempdir failed");
         return;
@@ -252,7 +261,7 @@ pub(crate) fn print_uki_dumpfile_diff(
         tracing::debug!("Creating 'current' tmpfile failed");
         return;
     };
-    if let Err(e) = dumpfile::write_dumpfile(&mut current_file, fs) {
+    if let Err(e) = dumpfile::write_dumpfile(&mut current_file, &bootable_fs) {
         tracing::debug!("Writing dumpfile failed: {e}");
         return;
     }
