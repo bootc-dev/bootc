@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result};
 use canon_json::CanonJsonSerialize as _;
 use cap_std_ext::{cap_std::fs::Dir, dirext::CapStdExtDirExt as _};
 use fn_error_context::context;
-use ostree_ext::container as ostree_container;
+use ostree_ext::{container as ostree_container, oci_spec};
 use serde::Serialize;
 
 use super::SELinuxFinalState;
@@ -44,33 +44,31 @@ pub(crate) struct InstallAleph {
 }
 
 impl InstallAleph {
+    /// Create aleph data from an image's references, manifest digest,
+    /// manifest and config, without depending on how the image was stored.
+    ///
+    /// Pass `None` for `src_imageref` to leave the source image out.
     #[context("Creating aleph data")]
     pub(crate) fn new(
-        src_imageref: &ostree_container::OstreeImageReference,
+        src_imageref: Option<&ostree_container::OstreeImageReference>,
         target_imgref: &ostree_container::OstreeImageReference,
-        imgstate: &ostree_container::store::LayeredImageState,
+        digest: &oci_spec::image::Digest,
+        manifest: &oci_spec::image::ImageManifest,
+        config: &oci_spec::image::ImageConfiguration,
         selinux_state: &SELinuxFinalState,
     ) -> Result<Self> {
         let uname = rustix::system::uname();
-        let oci_labels = crate::status::labels_of_config(&imgstate.configuration);
-        let timestamp = crate::status::image_created(&imgstate.manifest, &imgstate.configuration);
+        let oci_labels = crate::status::labels_of_config(config);
+        let timestamp = crate::status::image_created(manifest, config);
         let labels: BTreeMap<String, String> = oci_labels
             .map(|l| l.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default();
-        // When installing via osbuild, the source image is usually a
-        // temporary local container storage path (e.g. `/tmp/...`) which is not useful.
-        let image = if src_imageref.imgref.name.starts_with("/tmp") {
-            tracing::debug!("Not serializing the source imageref as it's a local temporary image.");
-            None
-        } else {
-            Some(src_imageref.imgref.name.clone())
-        };
         let r = InstallAleph {
-            image,
+            image: src_imageref.map(|r| r.imgref.name.clone()),
             target_image: target_imgref.imgref.name.clone(),
-            digest: imgstate.manifest_digest.to_string(),
+            digest: digest.to_string(),
             labels,
-            version: imgstate.version().as_ref().map(|s| s.to_string()),
+            version: ostree_container::version_for_config(config).map(ToOwned::to_owned),
             timestamp,
             kernel: uname.release().to_str()?.to_string(),
             selinux: selinux_state.to_aleph().to_string(),
