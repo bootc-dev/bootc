@@ -16,6 +16,8 @@ concurrency:
 
 jobs:
   build:
+    # Only upstream deploys the docs site; `deploy` is skipped with this job.
+    if: github.repository == 'bootc-dev/bootc'
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
