@@ -978,6 +978,12 @@ impl SourceInfo {
         composefs_fetch_reference(&self.imageref, self.host_image_id.as_deref())
     }
 
+    /// Whether the source is a temporary local copy of an image, as when
+    /// installing via osbuild. Its path (e.g. `/tmp/...`) is not worth recording.
+    pub(crate) fn is_temporary(&self) -> bool {
+        self.imageref.name.starts_with("/tmp")
+    }
+
     // Inspect container information and convert it to an ostree image reference
     // that pulls from containers-storage.
     #[context("Gathering source info from container env")]
@@ -1426,9 +1432,11 @@ async fn install_container(
     }
 
     let aleph = InstallAleph::new(
-        &src_imageref,
+        (!state.source.is_temporary()).then_some(&src_imageref),
         &state.target_imgref,
-        &imgstate,
+        &imgstate.manifest_digest,
+        &imgstate.manifest,
+        &imgstate.configuration,
         &state.selinux_state,
     )?;
     Ok((deployment, aleph))
