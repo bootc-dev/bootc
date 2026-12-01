@@ -698,7 +698,7 @@ filesystem (`.bootc-aleph.json`) containing installation provenance information:
 - The source image reference and digest
 - The target image reference (if provided)
 - The OCI image labels from the installed image
-- Installation timestamp
+- The image creation timestamp
 - bootc version
 - Kernel version
 - SELinux state

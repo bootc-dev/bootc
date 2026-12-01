@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result};
 use canon_json::CanonJsonSerialize as _;
 use cap_std_ext::{cap_std::fs::Dir, dirext::CapStdExtDirExt as _};
 use fn_error_context::context;
-use ostree_ext::{container as ostree_container, oci_spec};
+use ostree_ext::container as ostree_container;
 use serde::Serialize;
 
 use super::SELinuxFinalState;
@@ -33,7 +33,8 @@ pub(crate) struct InstallAleph {
     /// The version number
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) version: Option<String>,
-    /// The timestamp
+    /// When the image was created: its manifest's `created` annotation, else
+    /// the `created` field of its config
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) timestamp: Option<chrono::DateTime<chrono::Utc>>,
     /// The `uname -r` of the kernel doing the installation
@@ -52,12 +53,7 @@ impl InstallAleph {
     ) -> Result<Self> {
         let uname = rustix::system::uname();
         let oci_labels = crate::status::labels_of_config(&imgstate.configuration);
-        let timestamp = oci_labels
-            .and_then(|l| {
-                l.get(oci_spec::image::ANNOTATION_CREATED)
-                    .map(|s| s.as_str())
-            })
-            .and_then(bootc_utils::try_deserialize_timestamp);
+        let timestamp = crate::status::image_created(&imgstate.manifest, &imgstate.configuration);
         let labels: BTreeMap<String, String> = oci_labels
             .map(|l| l.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default();
