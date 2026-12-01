@@ -618,19 +618,26 @@ pub(crate) fn get_imginfo(
 
 /// Version and created timestamp for a composefs deployment image.
 ///
-/// The version prefers the manifest annotation. When that annotation is
-/// absent, configuration labels are used (the OCI version label, then the
-/// legacy `version` label), matching ostree status. The timestamp comes from
-/// [`crate::status::image_created`].
+/// The version comes from the configuration labels (the OCI version label,
+/// then the legacy `version` label), matching ostree status. The manifest
+/// annotation is only a fallback. Image builders such as buildah copy a base
+/// image's labels and manifest annotations into a derived image, so whichever
+/// of the two the derived image doesn't set names the base image's version.
+/// Preferring the label serves a Containerfile `LABEL`. An image that sets its
+/// version only with `--annotation` reports the inherited label instead, as it
+/// does on ostree. The timestamp comes from [`crate::status::image_created`].
 fn image_version_and_created(
     manifest: &ImageManifest,
     config: &ImageConfiguration,
 ) -> (Option<String>, Option<chrono::DateTime<chrono::Utc>>) {
-    let version = manifest
-        .annotations()
-        .as_ref()
-        .and_then(|a| a.get(oci_spec::image::ANNOTATION_VERSION).cloned())
-        .or_else(|| ostree_container::version_for_config(config).map(ToOwned::to_owned));
+    let version = ostree_container::version_for_config(config)
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            manifest
+                .annotations()
+                .as_ref()
+                .and_then(|a| a.get(oci_spec::image::ANNOTATION_VERSION).cloned())
+        });
 
     (version, crate::status::image_created(manifest, config))
 }
@@ -1503,15 +1510,21 @@ mod tests {
                 expect_timestamp: Some(CREATED),
             },
             Case {
-                desc: "annotation precedes configuration labels",
-                annotation_version: Some("ann-wins"),
+                desc: "configuration label precedes an inherited annotation",
+                annotation_version: Some("base-image-version"),
                 annotation_created: None,
-                labels: &[
-                    (LABEL_OCI_VERSION, "label-loses"),
-                    (LABEL_VERSION, "legacy-loses"),
-                ],
+                labels: &[(LABEL_OCI_VERSION, "label-wins")],
                 created: Some(CREATED),
-                expect_version: Some("ann-wins"),
+                expect_version: Some("label-wins"),
+                expect_timestamp: Some(CREATED),
+            },
+            Case {
+                desc: "legacy label precedes an inherited annotation",
+                annotation_version: Some("base-image-version"),
+                annotation_created: None,
+                labels: &[(LABEL_VERSION, "legacy-wins")],
+                created: Some(CREATED),
+                expect_version: Some("legacy-wins"),
                 expect_timestamp: Some(CREATED),
             },
             Case {
