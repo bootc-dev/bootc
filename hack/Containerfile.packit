@@ -1,7 +1,7 @@
 # Build image for system-reinstall-bootc test
 
 # Use centos-bootc:stream10 as default
-FROM quay.io/centos-bootc/centos-bootc:stream10
+FROM quay.io/centos-bootc/centos-bootc:stream10 AS prepared
 
 WORKDIR /bootc-test
 
@@ -37,6 +37,30 @@ rm -rf /var/share/test-artifacts /etc/yum.repos.d/test-artifacts.repo
 dnf -y clean all
 rm -rf /var/cache /var/lib/dnf
 
+# TODO: drop once https://src.fedoraproject.org/rpms/filesystem/pull-request/44 or equivalent
+# is widely available. For now, manually ensure that /usr has the correct permissions.
+# The COPY in the fetch stage below is the layer which creates /usr in the
+# final image, so its mode here is applied at directory creation and
+# survives the ostree union checkout, which only applies the metadata of
+# directories it creates.
+chmod 0555 /usr
+
 # Finally, test our own linting
 # bootc container lint --fatal-warnings
 EORUN
+
+# Mirror of the root Dockerfile's fetch stage: a single FROM scratch layer
+# that creates /usr itself (see the chmod comment above). FROM scratch drops
+# the base image config, so restore the bootc image markers here. The version
+# label matters: bootupd fails to parse the install-time aleph file when the
+# image carries no version.
+FROM scratch AS fetch
+ARG image_version="devel"
+COPY --from=prepared / /
+LABEL bootc.testimage="1"
+LABEL containers.bootc 1
+LABEL ostree.bootable 1
+LABEL org.opencontainers.image.version="${image_version}"
+ENV container=oci
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]
