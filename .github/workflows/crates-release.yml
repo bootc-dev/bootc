@@ -6,6 +6,8 @@ on:
   workflow_dispatch: {}
 jobs:
   publish:
+    # Trusted publishing only accepts this repository; skip forks.
+    if: github.repository == 'bootc-dev/bootc'
     runs-on: ubuntu-26.04
     permissions:
       id-token: write     # Required for OIDC token exchange

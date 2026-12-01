@@ -16,6 +16,8 @@ env:
 jobs:
   # Build and publish container images to ghcr.io
   publish-images:
+    # The images go to bootc-dev's registry; don't build them on forks.
+    if: github.repository == 'bootc-dev/bootc'
     strategy:
       matrix:
         test_os: [fedora-43, fedora-44, fedora-45, fedora-46, centos-9, centos-10]
