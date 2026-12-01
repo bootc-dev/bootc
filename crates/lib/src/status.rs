@@ -193,21 +193,38 @@ pub(crate) fn labels_of_config(
     config.config().as_ref().and_then(|c| c.labels().as_ref())
 }
 
+/// Return when the image was created.
+///
+/// The manifest's `org.opencontainers.image.created` annotation comes first,
+/// then the `created` field of the config. ostree-ext uses the same order for
+/// the timestamp of the image's commit. The key is not looked up in the
+/// config labels, where a derived image carries its base image's value. A
+/// missing or unparseable value falls through to the next source.
+pub(crate) fn image_created(
+    manifest: &oci_spec::image::ImageManifest,
+    config: &oci_spec::image::ImageConfiguration,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    manifest
+        .annotations()
+        .as_ref()
+        .and_then(|a| a.get(oci_spec::image::ANNOTATION_CREATED))
+        .and_then(|t| bootc_utils::try_deserialize_timestamp(t))
+        .or_else(|| {
+            config
+                .created()
+                .as_deref()
+                .and_then(bootc_utils::try_deserialize_timestamp)
+        })
+}
+
 /// Convert between a subset of ostree-ext metadata and the exposed spec API.
 fn create_imagestatus(
     image: ImageReference,
     manifest_digest: &Digest,
+    manifest: &oci_spec::image::ImageManifest,
     config: &ImageConfiguration,
 ) -> ImageStatus {
-    let labels = labels_of_config(config);
-    let timestamp = labels
-        .and_then(|l| {
-            l.get(oci_spec::image::ANNOTATION_CREATED)
-                .map(|s| s.as_str())
-        })
-        .or_else(|| config.created().as_deref())
-        .and_then(bootc_utils::try_deserialize_timestamp);
-
+    let timestamp = image_created(manifest, config);
     let version = ostree_container::version_for_config(config).map(ToOwned::to_owned);
     let architecture = config.architecture().to_string();
     ImageStatus {
@@ -227,10 +244,20 @@ fn imagestatus(
     let repo = &sysroot.repo();
     let imgstate = ostree_container::store::query_image_commit(repo, &deployment.csum())?;
     let image = ImageReference::from(image);
-    let cached = imgstate
-        .cached_update
-        .map(|cached| create_imagestatus(image.clone(), &cached.manifest_digest, &cached.config));
-    let imagestatus = create_imagestatus(image, &imgstate.manifest_digest, &imgstate.configuration);
+    let cached = imgstate.cached_update.map(|cached| {
+        create_imagestatus(
+            image.clone(),
+            &cached.manifest_digest,
+            &cached.manifest,
+            &cached.config,
+        )
+    });
+    let imagestatus = create_imagestatus(
+        image,
+        &imgstate.manifest_digest,
+        &imgstate.manifest,
+        &imgstate.configuration,
+    );
 
     Ok(CachedImageStatus {
         image: Some(imagestatus),
@@ -1044,6 +1071,110 @@ pub(crate) fn container_inspect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_image_created() {
+        use std::collections::HashMap;
+        use std::str::FromStr;
+
+        use oci_spec::image::{
+            ANNOTATION_CREATED, ConfigBuilder, Descriptor, ImageConfigurationBuilder,
+            ImageManifestBuilder, MediaType, SCHEMA_VERSION,
+        };
+
+        const CONFIG_CREATED: &str = "2026-11-30T12:00:00Z";
+        const MANIFEST_CREATED: &str = "2026-11-30T12:00:05Z";
+        const LABEL_CREATED: &str = "1999-01-01T00:00:00Z";
+
+        struct Case {
+            name: &'static str,
+            annotation: Option<&'static str>,
+            label: Option<&'static str>,
+            created: Option<&'static str>,
+            expected: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                name: "config created only",
+                annotation: None,
+                label: None,
+                created: Some(CONFIG_CREATED),
+                expected: Some(CONFIG_CREATED),
+            },
+            Case {
+                name: "manifest annotation precedes config created",
+                annotation: Some(MANIFEST_CREATED),
+                label: None,
+                created: Some(CONFIG_CREATED),
+                expected: Some(MANIFEST_CREATED),
+            },
+            Case {
+                name: "label is not the creation time",
+                annotation: None,
+                label: Some(LABEL_CREATED),
+                created: Some(CONFIG_CREATED),
+                expected: Some(CONFIG_CREATED),
+            },
+            Case {
+                name: "label alone is ignored",
+                annotation: None,
+                label: Some(LABEL_CREATED),
+                created: None,
+                expected: None,
+            },
+            Case {
+                name: "invalid annotation falls back to config created",
+                annotation: Some("yesterday"),
+                label: None,
+                created: Some(CONFIG_CREATED),
+                expected: Some(CONFIG_CREATED),
+            },
+            Case {
+                name: "invalid config created",
+                annotation: None,
+                label: None,
+                created: Some("yesterday"),
+                expected: None,
+            },
+        ];
+        for case in cases {
+            let mut manifest = ImageManifestBuilder::default()
+                .schema_version(SCHEMA_VERSION)
+                .config(Descriptor::new(
+                    MediaType::ImageConfig,
+                    0,
+                    Digest::from_str(
+                        "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                    )
+                    .unwrap(),
+                ))
+                .layers(Vec::<Descriptor>::new());
+            if let Some(annotation) = case.annotation {
+                manifest = manifest.annotations(HashMap::from([(
+                    ANNOTATION_CREATED.to_owned(),
+                    annotation.to_owned(),
+                )]));
+            }
+            let manifest = manifest.build().unwrap();
+
+            let mut config = ImageConfigurationBuilder::default();
+            if let Some(label) = case.label {
+                let labels = HashMap::from([(ANNOTATION_CREATED.to_owned(), label.to_owned())]);
+                config = config.config(ConfigBuilder::default().labels(labels).build().unwrap());
+            }
+            if let Some(created) = case.created {
+                config = config.created(created);
+            }
+            let config = config.build().unwrap();
+
+            assert_eq!(
+                image_created(&manifest, &config),
+                case.expected.map(|t| t.parse().unwrap()),
+                "{}",
+                case.name
+            );
+        }
+    }
 
     #[test]
     fn test_format_timestamp() {

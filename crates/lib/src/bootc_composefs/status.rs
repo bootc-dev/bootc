@@ -38,7 +38,6 @@ use crate::{
 
 use std::str::FromStr;
 
-use bootc_utils::try_deserialize_timestamp;
 use cap_std_ext::{cap_std::fs::Dir, dirext::CapStdExtDirExt};
 use ostree_container::OstreeImageReference;
 use ostree_ext::container::{self as ostree_container};
@@ -621,8 +620,8 @@ pub(crate) fn get_imginfo(
 ///
 /// The version prefers the manifest annotation. When that annotation is
 /// absent, configuration labels are used (the OCI version label, then the
-/// legacy `version` label), matching ostree status. The timestamp is parsed
-/// from `config.created()`; an invalid value yields no timestamp.
+/// legacy `version` label), matching ostree status. The timestamp comes from
+/// [`crate::status::image_created`].
 fn image_version_and_created(
     manifest: &ImageManifest,
     config: &ImageConfiguration,
@@ -633,9 +632,7 @@ fn image_version_and_created(
         .and_then(|a| a.get(oci_spec::image::ANNOTATION_VERSION).cloned())
         .or_else(|| ostree_container::version_for_config(config).map(ToOwned::to_owned));
 
-    let created_at = config.created().clone();
-    let timestamp = created_at.and_then(|x| try_deserialize_timestamp(&x));
-    (version, timestamp)
+    (version, crate::status::image_created(manifest, config))
 }
 
 /// Image metadata for a composefs deployment, from its origin file and the
@@ -1465,12 +1462,13 @@ mod tests {
         };
 
         const CREATED: &str = "2024-06-01T12:00:00Z";
-        const ANNOTATION_CREATED_DECOY: &str = "1999-01-01T00:00:00Z";
+        const MANIFEST_CREATED: &str = "2024-06-01T12:00:05Z";
         const LABEL_CREATED_DECOY: &str = "1980-01-01T00:00:00Z";
 
         struct Case {
             desc: &'static str,
             annotation_version: Option<&'static str>,
+            annotation_created: Option<&'static str>,
             labels: &'static [(&'static str, &'static str)],
             created: Option<&'static str>,
             expect_version: Option<&'static str>,
@@ -1480,6 +1478,7 @@ mod tests {
             Case {
                 desc: "annotation only",
                 annotation_version: Some("ann-1"),
+                annotation_created: None,
                 labels: &[(ANNOTATION_CREATED, LABEL_CREATED_DECOY)],
                 created: Some(CREATED),
                 expect_version: Some("ann-1"),
@@ -1488,6 +1487,7 @@ mod tests {
             Case {
                 desc: "configuration label only",
                 annotation_version: None,
+                annotation_created: None,
                 labels: &[(LABEL_OCI_VERSION, "label-1")],
                 created: Some(CREATED),
                 expect_version: Some("label-1"),
@@ -1496,6 +1496,7 @@ mod tests {
             Case {
                 desc: "legacy version label only",
                 annotation_version: None,
+                annotation_created: None,
                 labels: &[(LABEL_VERSION, "legacy-1")],
                 created: Some(CREATED),
                 expect_version: Some("legacy-1"),
@@ -1504,6 +1505,7 @@ mod tests {
             Case {
                 desc: "annotation precedes configuration labels",
                 annotation_version: Some("ann-wins"),
+                annotation_created: None,
                 labels: &[
                     (LABEL_OCI_VERSION, "label-loses"),
                     (LABEL_VERSION, "legacy-loses"),
@@ -1515,6 +1517,7 @@ mod tests {
             Case {
                 desc: "missing version keeps a config created timestamp",
                 annotation_version: None,
+                annotation_created: None,
                 labels: &[],
                 created: Some(CREATED),
                 expect_version: None,
@@ -1523,10 +1526,20 @@ mod tests {
             Case {
                 desc: "invalid config created timestamp",
                 annotation_version: None,
+                annotation_created: None,
                 labels: &[],
                 created: Some("not-a-timestamp"),
                 expect_version: None,
                 expect_timestamp: None,
+            },
+            Case {
+                desc: "manifest created annotation precedes config created",
+                annotation_version: None,
+                annotation_created: Some(MANIFEST_CREATED),
+                labels: &[],
+                created: Some(CREATED),
+                expect_version: None,
+                expect_timestamp: Some(MANIFEST_CREATED),
             },
         ];
 
@@ -1535,10 +1548,9 @@ mod tests {
             if let Some(version) = case.annotation_version {
                 annotations.insert(ANNOTATION_VERSION.to_owned(), version.to_owned());
             }
-            annotations.insert(
-                ANNOTATION_CREATED.to_owned(),
-                ANNOTATION_CREATED_DECOY.to_owned(),
-            );
+            if let Some(created) = case.annotation_created {
+                annotations.insert(ANNOTATION_CREATED.to_owned(), created.to_owned());
+            }
             let config_desc = Descriptor::new(
                 MediaType::ImageConfig,
                 0,
@@ -1574,7 +1586,8 @@ mod tests {
             assert_eq!(version.as_deref(), case.expect_version, "{}", case.desc);
             assert_eq!(
                 timestamp,
-                case.expect_timestamp.and_then(try_deserialize_timestamp),
+                case.expect_timestamp
+                    .and_then(bootc_utils::try_deserialize_timestamp),
                 "{}",
                 case.desc
             );
