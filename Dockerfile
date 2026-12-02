@@ -130,8 +130,12 @@ ARG bootloader
 # Separated so `just build-fetch --target=fetch` can be retried independently on
 # transient network failures without re-running the configuration phase.
 RUN --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
-    --mount=type=bind,from=src,src=/src/hack,target=/run/hack <<-EOF
+    --mount=type=bind,from=src,src=/src/hack,target=/run/hack \
+    --mount=type=bind,from=packaging,src=/,target=/run/packaging <<-EOF
     set -ex
+
+    # Install at target-base's versions, or systemd-ukify downgrades systemd.
+    /run/packaging/enable-compose-repos
 
     cd /run/hack/ && SKIP_CONFIGS="${SKIP_CONFIGS}" ./provision-fetch.sh
 
@@ -167,6 +171,8 @@ RUN --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
     if [ -s /etc/machine-id ]; then
         truncate -s 0 /etc/machine-id
     fi
+
+    rm -f /etc/yum.repos.d/centos-compose.repo
 EOF
 
 # Note we don't do any customization here yet
@@ -189,7 +195,7 @@ CMD ["/sbin/init"]
 FROM fetch as tools
 RUN --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
     --mount=type=bind,from=packaging,src=/,target=/run/packaging \
-    /run/packaging/initialize-sealing-tools
+    sh -c '/run/packaging/enable-compose-repos && /run/packaging/initialize-sealing-tools'
 
 # -------------
 # external dependency cutoff point:
