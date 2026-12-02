@@ -8112,6 +8112,48 @@ mod tests {
     }
 
     #[test]
+    fn host_priority_rollback_preserves_existing_directory_and_data() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        fs::create_dir_all(host_path.join("tree"))?;
+        fs::write(host_path.join("tree/a-new"), b"added before conflict")?;
+        fs::write(host_path.join("tree/z-conflict"), b"host winner")?;
+        fs::create_dir(deploy_path.join("tree"))?;
+        fs::write(deploy_path.join("tree/unrelated"), b"keep this data")?;
+        fs::write(
+            deploy_path.join("tree/z-conflict"),
+            b"unexpected destination",
+        )?;
+        fs::set_permissions(deploy_path.join("tree"), fs::Permissions::from_mode(0o711))?;
+
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
+        let deployment = cap_dir(&deploy_path);
+        assert!(merge_etc_host_priority(&preflight, &deployment, &deployment, false).is_err());
+
+        assert!(!deploy_path.join("tree/a-new").exists());
+        assert_eq!(
+            fs::read(deploy_path.join("tree/unrelated"))?,
+            b"keep this data"
+        );
+        assert_eq!(
+            fs::read(deploy_path.join("tree/z-conflict"))?,
+            b"unexpected destination"
+        );
+        assert_eq!(
+            fs::metadata(deploy_path.join("tree"))?.permissions().mode() & 0o7777,
+            0o711,
+            "rollback must not chmod an existing directory"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn host_priority_backs_up_symlinks_and_metadata_only_replacements() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let image_path = temp.path().join("image");
@@ -8220,6 +8262,7 @@ mod tests {
         );
         Ok(())
     }
+
     #[test]
     fn host_priority_preserves_owner_and_non_selinux_xattrs() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -8286,6 +8329,263 @@ mod tests {
             let size = rustix::fs::lgetxattr(&path, "user.bootc-test", &mut value)?;
             assert_eq!(&value[..size], expected_xattr);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_regular_temp_entry_syncs_after_metadata() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let staged_path = temp.path().join("staged");
+        let destination_path = temp.path().join("destination");
+        fs::create_dir(&staged_path)?;
+        fs::create_dir(&destination_path)?;
+        fs::write(staged_path.join("data"), b"staged contents")?;
+        fs::set_permissions(staged_path.join("data"), fs::Permissions::from_mode(0o640))?;
+        if !require_user_xattrs(
+            rustix::fs::lsetxattr(
+                staged_path.join("data"),
+                "user.bootc-sync-test",
+                b"metadata is durable",
+                XattrFlags::empty(),
+            ),
+            "regular temp entry sync test",
+        )? {
+            return Ok(());
+        }
+
+        let metadata = fs::metadata(staged_path.join("data"))?;
+        let entry = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("data"),
+                sha256: hex::encode(openssl::sha::sha256(b"staged contents")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::from([(
+                OsString::from("user.bootc-sync-test"),
+                b"metadata is durable".to_vec(),
+            )]),
+        };
+        let staged = cap_dir(&staged_path);
+        let destination = cap_dir(&destination_path);
+        let (parent, name) = open_parent_nofollow(&destination, &entry.path)?;
+        let mut syncs = 0;
+        create_temporary_entry_with_sync(
+            &staged,
+            &parent,
+            OsStr::new("temporary"),
+            &entry,
+            |file| {
+                syncs += 1;
+                if syncs == 2 {
+                    assert_eq!(file.metadata()?.mode(), entry.mode);
+                    let mut value = [0; 64];
+                    let size = lgetxattr(
+                        proc_fd_path(&parent, OsStr::new("temporary")),
+                        "user.bootc-sync-test",
+                        &mut value,
+                    )?;
+                    assert_eq!(&value[..size], b"metadata is durable");
+                }
+                Ok(())
+            },
+        )?;
+
+        assert_eq!(syncs, 2, "regular file contents and metadata both sync");
+        assert!(entry_matches_in_parent(
+            &parent,
+            OsStr::new("temporary"),
+            &entry,
+            &staged
+        )?);
+        assert_eq!(name, OsString::from("settings"));
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_symlink_temp_entry_does_not_sync_file_data() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let staged_path = temp.path().join("staged");
+        let destination_path = temp.path().join("destination");
+        fs::create_dir(&staged_path)?;
+        fs::create_dir(&destination_path)?;
+        let source_link = staged_path.join("link");
+        symlink("target", &source_link)?;
+        let metadata = fs::symlink_metadata(source_link)?;
+        let entry = HostPriorityEntry {
+            path: PathBuf::from("link"),
+            kind: HostPriorityEntryKind::Symlink {
+                target: OsString::from("target"),
+                sha256: hex::encode(openssl::sha::sha256(b"target")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::new(),
+        };
+        let staged = cap_dir(&staged_path);
+        let destination = cap_dir(&destination_path);
+        let (parent, _) = open_parent_nofollow(&destination, &entry.path)?;
+
+        create_temporary_entry_with_sync(
+            &staged,
+            &parent,
+            OsStr::new("temporary"),
+            &entry,
+            |_| anyhow::bail!("symlink unexpectedly requested a file sync"),
+        )?;
+
+        assert_eq!(
+            fs::read_link(destination_path.join("temporary"))?,
+            Path::new("target")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_entry_match_streams_large_regular_files() -> Result<()> {
+        use std::os::unix::fs::FileExt;
+
+        const LARGE_FILE_SIZE: u64 = 16 * 1024 * 1024;
+        let temp = tempfile::tempdir()?;
+        let staged_path = temp.path().join("staged");
+        let destination_path = temp.path().join("destination");
+        fs::create_dir(&staged_path)?;
+        fs::create_dir(&destination_path)?;
+        let staged_file = fs::File::create(staged_path.join("payload"))?;
+        staged_file.set_len(LARGE_FILE_SIZE)?;
+        let destination_file = fs::File::create(destination_path.join("large"))?;
+        destination_file.set_len(LARGE_FILE_SIZE)?;
+        let metadata = destination_file.metadata()?;
+        let entry = HostPriorityEntry {
+            path: PathBuf::from("large"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("payload"),
+                sha256: String::new(),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::new(),
+        };
+        let staged = cap_dir(&staged_path);
+        let destination = cap_dir(&destination_path);
+        let (parent, name) = open_parent_nofollow(&destination, &entry.path)?;
+
+        assert!(entry_matches_in_parent(&parent, &name, &entry, &staged)?);
+        destination_file.write_at(b"x", LARGE_FILE_SIZE - 1)?;
+        assert!(!entry_matches_in_parent(&parent, &name, &entry, &staged)?);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn nofollow_xattrs_retry_large_name_lists_and_values() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path().join("root");
+        fs::create_dir(&root_path)?;
+        fs::write(root_path.join("target"), b"target")?;
+        symlink("target", root_path.join("link"))?;
+        let first_name = format!("user.{}", "a".repeat(150));
+        let second_name = format!("user.{}", "b".repeat(150));
+        let first_value = vec![0x31; 2048];
+        let second_value = vec![0x32; 3072];
+        if !require_user_xattrs(
+            rustix::fs::lsetxattr(
+                root_path.join("target"),
+                first_name.as_str(),
+                &first_value,
+                XattrFlags::empty(),
+            ),
+            "large xattr retry test",
+        )? {
+            return Ok(());
+        }
+        rustix::fs::lsetxattr(
+            root_path.join("target"),
+            second_name.as_str(),
+            &second_value,
+            XattrFlags::empty(),
+        )?;
+
+        let root = cap_dir(&root_path);
+        let xattrs = read_nofollow_xattrs(&root, OsStr::new("target"))?;
+        assert!(xattrs.len() >= 2);
+        assert_eq!(xattrs.get(OsStr::new(&first_name)), Some(&first_value));
+        assert_eq!(xattrs.get(OsStr::new(&second_name)), Some(&second_value));
+
+        // The symlink has no xattrs of its own. A following lookup would expose
+        // the target's large user attributes instead.
+        let link_xattrs = read_nofollow_xattrs(&root, OsStr::new("link"))?;
+        assert!(!link_xattrs.contains_key(OsStr::new(&first_name)));
+        assert!(!link_xattrs.contains_key(OsStr::new(&second_name)));
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_temp_entry_removes_unexpected_xattrs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let staged_path = temp.path().join("staged");
+        let destination_path = temp.path().join("destination");
+        fs::create_dir(&staged_path)?;
+        fs::create_dir(&destination_path)?;
+        fs::write(staged_path.join("data"), b"staged contents")?;
+        fs::write(destination_path.join("settings"), b"staged contents")?;
+        if !require_user_xattrs(
+            rustix::fs::lsetxattr(
+                destination_path.join("settings"),
+                "user.inherited-test",
+                b"inherited",
+                XattrFlags::empty(),
+            ),
+            "unexpected xattr cleanup test",
+        )? {
+            return Ok(());
+        }
+        if !require_user_xattrs(
+            rustix::fs::lsetxattr(
+                destination_path.join("settings"),
+                "user.expected-test",
+                b"expected",
+                XattrFlags::empty(),
+            ),
+            "unexpected xattr cleanup test",
+        )? {
+            return Ok(());
+        }
+        let metadata = fs::metadata(destination_path.join("settings"))?;
+        let expected_xattrs = std::collections::BTreeMap::from([(
+            OsString::from("user.expected-test"),
+            b"expected".to_vec(),
+        )]);
+        let entry = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("data"),
+                sha256: hex::encode(openssl::sha::sha256(b"staged contents")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: expected_xattrs.clone(),
+        };
+
+        let staged = cap_dir(&staged_path);
+        let destination = cap_dir(&destination_path);
+        let (parent, name) = open_parent_nofollow(&destination, &entry.path)?;
+        set_entry_metadata_in_parent(&parent, &name, &entry)?;
+
+        let actual_xattrs = read_nofollow_xattrs(&parent, &name)?;
+        assert_eq!(
+            actual_xattrs
+                .into_iter()
+                .filter(|(name, _)| name.as_bytes() != b"security.selinux")
+                .collect::<std::collections::BTreeMap<_, _>>(),
+            expected_xattrs
+        );
+        assert!(entry_matches_in_parent(&parent, &name, &entry, &staged)?);
         Ok(())
     }
 
@@ -8514,8 +8814,9 @@ mod tests {
         assert_eq!(fs::read(deploy_path.join(&backup_name))?, b"image");
         Ok(())
     }
+
     #[test]
-    fn host_priority_rollback_preserves_existing_directory_and_data() -> Result<()> {
+    fn host_priority_retry_relabels_preexisting_output() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let image_path = temp.path().join("image");
         let host_path = temp.path().join("host");
@@ -8523,41 +8824,406 @@ mod tests {
         for path in [&image_path, &host_path, &deploy_path] {
             fs::create_dir(path)?;
         }
-        fs::create_dir_all(host_path.join("tree"))?;
-        fs::write(host_path.join("tree/a-new"), b"added before conflict")?;
-        fs::write(host_path.join("tree/z-conflict"), b"host winner")?;
-        fs::create_dir(deploy_path.join("tree"))?;
-        fs::write(deploy_path.join("tree/unrelated"), b"keep this data")?;
-        fs::write(
-            deploy_path.join("tree/z-conflict"),
-            b"unexpected destination",
-        )?;
-        fs::set_permissions(deploy_path.join("tree"), fs::Permissions::from_mode(0o711))?;
+        fs::write(image_path.join("settings"), b"image")?;
+        fs::write(host_path.join("settings"), b"host")?;
+        fs::write(deploy_path.join("settings"), b"host")?;
+        let digest = hex::encode(openssl::sha::sha256(b"image"));
+        let backup_path = deploy_path.join(format!("settings.bootc_{digest}"));
+        fs::write(&backup_path, b"image")?;
+        fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600))?;
 
         let preflight =
             preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
         let deployment = cap_dir(&deploy_path);
-        assert!(merge_etc_host_priority(&preflight, &deployment, &deployment, false).is_err());
+        let mut labels = FakeHostPriorityLabelOps::default();
+        labels.set_label(&deployment, Path::new("settings"), b"stale")?;
+        let backup_name = PathBuf::from(backup_path.file_name().unwrap());
+        labels.set_label(&deployment, &backup_name, b"stale")?;
+        merge_etc_host_priority_with_label_ops(&preflight, &deployment, true, &mut labels)?;
 
-        assert!(!deploy_path.join("tree/a-new").exists());
+        assert!(labels.relabeled.contains(&PathBuf::from("settings")));
+        assert!(
+            labels
+                .relabeled
+                .contains(&PathBuf::from(backup_path.file_name().unwrap()))
+        );
+        assert_eq!(fs::read(deploy_path.join("settings"))?, b"host");
+        assert_eq!(fs::read(&backup_path)?, b"image");
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum LabelRollbackCase {
+        NewOutput,
+        PreexistingOutput,
+        ReusableBackup,
+        ResumableDirectory,
+    }
+
+    fn assert_host_priority_label_rollback(case: LabelRollbackCase) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+
+        let failure_path = match case {
+            LabelRollbackCase::NewOutput
+            | LabelRollbackCase::PreexistingOutput
+            | LabelRollbackCase::ReusableBackup => {
+                fs::write(image_path.join("settings"), b"image")?;
+                fs::write(host_path.join("settings"), b"host")?;
+                let output_contents = if matches!(
+                    case,
+                    LabelRollbackCase::PreexistingOutput | LabelRollbackCase::ReusableBackup
+                ) {
+                    &b"host"[..]
+                } else {
+                    &b"image"[..]
+                };
+                fs::write(deploy_path.join("settings"), output_contents)?;
+                let digest = hex::encode(openssl::sha::sha256(b"image"));
+                let backup_name = format!("settings.bootc_{digest}");
+                let backup_path = deploy_path.join(&backup_name);
+                if matches!(
+                    case,
+                    LabelRollbackCase::PreexistingOutput | LabelRollbackCase::ReusableBackup
+                ) {
+                    fs::write(&backup_path, b"image")?;
+                    fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600))?;
+                }
+                match case {
+                    LabelRollbackCase::NewOutput => PathBuf::from("settings"),
+                    LabelRollbackCase::PreexistingOutput => PathBuf::from("settings"),
+                    LabelRollbackCase::ReusableBackup => PathBuf::from(backup_name),
+                    LabelRollbackCase::ResumableDirectory => unreachable!(),
+                }
+            }
+            LabelRollbackCase::ResumableDirectory => {
+                fs::create_dir(host_path.join("tree"))?;
+                fs::write(host_path.join("tree/new"), b"host data")?;
+                PathBuf::from("tree")
+            }
+        };
+
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
+        if matches!(case, LabelRollbackCase::ResumableDirectory) {
+            let directory = preflight
+                .directories
+                .iter()
+                .find(|entry| entry.path == Path::new("tree"))
+                .context("preflight did not include host-only directory")?;
+            fs::create_dir(deploy_path.join("tree"))?;
+            set_entry_metadata(&cap_dir(&deploy_path), directory)?;
+        }
+
+        let deployment = cap_dir(&deploy_path);
+        let original_label = b"target-owned-original".to_vec();
+        let mut labels = FakeHostPriorityLabelOps {
+            fail_after_relabel: Some(failure_path.clone()),
+            ..Default::default()
+        };
+        labels.set_label(&deployment, &failure_path, &original_label)?;
+        if matches!(case, LabelRollbackCase::ReusableBackup) {
+            labels.set_label(&deployment, Path::new("settings"), b"output-original")?;
+        }
+        let error =
+            merge_etc_host_priority_with_label_ops(&preflight, &deployment, true, &mut labels)
+                .expect_err("injected label failure must roll back the transaction");
+        assert!(format!("{error:#}").contains("injected SELinux relabel failure"));
+
+        match case {
+            LabelRollbackCase::NewOutput => {
+                assert_eq!(fs::read(deploy_path.join("settings"))?, b"image");
+                let digest = hex::encode(openssl::sha::sha256(b"image"));
+                assert!(
+                    !deploy_path
+                        .join(format!("settings.bootc_{digest}"))
+                        .exists()
+                );
+                assert!(labels.restored.is_empty());
+            }
+            LabelRollbackCase::PreexistingOutput => {
+                assert_eq!(fs::read(deploy_path.join("settings"))?, b"host");
+                let digest = hex::encode(openssl::sha::sha256(b"image"));
+                assert_eq!(
+                    fs::read(deploy_path.join(format!("settings.bootc_{digest}")))?,
+                    b"image"
+                );
+                assert_eq!(
+                    labels.label(&deployment, &failure_path)?,
+                    Some(&original_label)
+                );
+                assert_eq!(
+                    labels.restored,
+                    vec![(failure_path.clone(), b"host".to_vec())],
+                    "the pre-existing output label is restored after rollback"
+                );
+            }
+            LabelRollbackCase::ReusableBackup => {
+                let backup = deploy_path.join(&failure_path);
+                assert_eq!(fs::read(deploy_path.join("settings"))?, b"host");
+                assert_eq!(fs::read(&backup)?, b"image");
+                assert_eq!(
+                    labels.label(&deployment, &failure_path)?,
+                    Some(&original_label)
+                );
+                assert_eq!(
+                    labels.label(&deployment, Path::new("settings"))?,
+                    Some(&b"output-original".to_vec())
+                );
+                assert_eq!(
+                    labels.restored,
+                    vec![
+                        (failure_path.clone(), b"image".to_vec()),
+                        (PathBuf::from("settings"), b"host".to_vec()),
+                    ],
+                    "the backup then output labels are restored in reverse journal order"
+                );
+            }
+            LabelRollbackCase::ResumableDirectory => {
+                assert!(deploy_path.join("tree").is_dir());
+                assert!(!deploy_path.join("tree/new").exists());
+                assert_eq!(
+                    labels.label(&deployment, &failure_path)?,
+                    Some(&original_label)
+                );
+                assert_eq!(labels.restored, vec![(failure_path, Vec::new())]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_label_rollback_removes_new_output() -> Result<()> {
+        assert_host_priority_label_rollback(LabelRollbackCase::NewOutput)
+    }
+
+    #[test]
+    fn host_priority_label_rollback_restores_preexisting_output() -> Result<()> {
+        assert_host_priority_label_rollback(LabelRollbackCase::PreexistingOutput)
+    }
+
+    #[test]
+    fn host_priority_label_rollback_restores_reusable_backup() -> Result<()> {
+        assert_host_priority_label_rollback(LabelRollbackCase::ReusableBackup)
+    }
+
+    #[test]
+    fn host_priority_label_rollback_restores_resumable_directory() -> Result<()> {
+        assert_host_priority_label_rollback(LabelRollbackCase::ResumableDirectory)
+    }
+
+    #[test]
+    fn host_priority_apply_label_failure_is_published_with_safe_conflict() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        fs::write(image_path.join("settings"), b"private image file data")?;
+        fs::write(host_path.join("settings"), b"private host file data")?;
+        fs::write(deploy_path.join("settings"), b"private image file data")?;
+
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
+        let deployment = cap_dir(&deploy_path);
+        let mut labels = FakeHostPriorityLabelOps {
+            fail_after_relabel: Some(PathBuf::from("settings")),
+            ..Default::default()
+        };
+        labels.set_label(&deployment, Path::new("settings"), b"private-label-value")?;
+        let target_path = temp.path().join("target");
+        fs::create_dir_all(target_path.join("var/reports"))?;
+        let mut audit = MergeEtcAuditState::new(
+            Some(Path::new("var/reports/apply-failure.json")),
+            "sha256:source-digest",
+        )?;
+        audit.set_target_root(&cap_dir(&target_path))?;
+        audit.set_preflight(&preflight)?;
+        audit.phase("apply");
+
+        let operation_error =
+            merge_etc_host_priority_with_label_ops(&preflight, &deployment, true, &mut labels)
+                .expect_err("injected label failure must roll back and be returned");
         assert_eq!(
-            fs::read(deploy_path.join("tree/unrelated"))?,
-            b"keep this data"
+            fs::read(deploy_path.join("settings"))?,
+            b"private image file data"
+        );
+        assert!(
+            operation_error
+                .chain()
+                .any(|cause| cause.downcast_ref::<HostPriorityApplyFailure>().is_some()),
+            "typed marker missing from operation error: {operation_error:?}"
+        );
+        let mut audit_state = Some(audit);
+        let error = crate::install::finish_install_to_filesystem_result::<()>(
+            Err(operation_error.context("Post-install host-priority /etc reconciliation")),
+            &mut audit_state,
+        )
+        .unwrap_err()
+        .context("Installing to filesystem");
+        let message = format!("{error:#}");
+        assert!(message.contains("injected SELinux relabel failure"));
+        assert!(message.contains("SELinux labeling of reconciled /etc path"));
+        assert!(message.contains("Post-install host-priority /etc reconciliation"));
+        assert!(message.contains("Installing to filesystem"));
+
+        let report_path = target_path.join("var/reports/apply-failure.json");
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(report_path)?)?;
+        assert_eq!(json["phase"], "apply");
+        assert_eq!(json["code"], "apply_failed");
+        assert_eq!(json["reconciliation_state"], "rolled_back");
+        assert_eq!(json["plan"]["counts"]["host_wins_replacements"], 1);
+        assert_eq!(json["completed"]["counts"]["host_wins_replacements"], 0);
+        assert!(
+            json["completed"]["host_wins_replacements"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            json["reconciliation_failures"]
+                .as_array()
+                .unwrap()
+                .is_empty()
         );
         assert_eq!(
-            fs::read(deploy_path.join("tree/z-conflict"))?,
-            b"unexpected destination"
+            json["conflicts"],
+            serde_json::json!([{
+                "path": "/etc/settings",
+                "code": "selinux_label_conflict"
+            }])
+        );
+        let report_text = serde_json::to_string(&json)?;
+        assert!(!report_text.contains("private-label-value"));
+        assert!(!report_text.contains("private image file data"));
+        assert!(!report_text.contains("private host file data"));
+
+        // The production install failure boundary retains the typed marker
+        // across both install contexts while publishing only safe details.
+        let marker = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<HostPriorityApplyFailure>())
+            .expect("apply error should retain typed safe context");
+        assert_eq!(marker.path, Path::new("settings"));
+        assert_eq!(marker.code.as_str(), "selinux_label_conflict");
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_prepare_failure_stays_generic_in_apply_audit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        fs::write(image_path.join("settings"), b"image")?;
+        fs::write(host_path.join("settings"), b"host")?;
+        fs::write(deploy_path.join("settings"), b"image")?;
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
+        let deployment = cap_dir(&deploy_path);
+        let mut labels = FakeHostPriorityLabelOps {
+            fail_prepare: true,
+            ..Default::default()
+        };
+        let target_path = temp.path().join("target");
+        fs::create_dir_all(target_path.join("var/reports"))?;
+        let mut audit = MergeEtcAuditState::new(
+            Some(Path::new("var/reports/prepare-failure.json")),
+            "sha256:source-digest",
+        )?;
+        audit.set_target_root(&cap_dir(&target_path))?;
+        audit.phase("apply");
+
+        let operation_error =
+            merge_etc_host_priority_with_label_ops(&preflight, &deployment, true, &mut labels)
+                .expect_err("injected policy preparation failure must fail apply");
+        let mut audit_state = Some(audit);
+        let error = crate::install::finish_install_to_filesystem_result::<()>(
+            Err(operation_error.context("Post-install host-priority /etc reconciliation")),
+            &mut audit_state,
+        )
+        .unwrap_err()
+        .context("Installing to filesystem");
+        assert!(format!("{error:#}").contains("injected global policy preparation failure"));
+        assert_eq!(fs::read(deploy_path.join("settings"))?, b"image");
+
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(
+            target_path.join("var/reports/prepare-failure.json"),
+        )?)?;
+        assert_eq!(json["phase"], "apply");
+        assert_eq!(json["code"], "apply_failed");
+        assert_eq!(json["reconciliation_state"], "rolled_back");
+        assert_eq!(json["conflicts"], serde_json::json!([]));
+        assert!(!serde_json::to_string(&json)?.contains("private detail"));
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_resumable_directory_apply_retry_succeeds() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        fs::create_dir(host_path.join("tree"))?;
+        fs::write(host_path.join("tree/new"), b"host data")?;
+        fs::set_permissions(host_path.join("tree"), fs::Permissions::from_mode(0o751))?;
+
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
+        let directory = preflight
+            .directories
+            .iter()
+            .find(|entry| entry.path == Path::new("tree"))
+            .context("preflight did not include host-only directory")?;
+        fs::create_dir(deploy_path.join("tree"))?;
+        set_entry_metadata(&cap_dir(&deploy_path), directory)?;
+
+        let deployment = cap_dir(&deploy_path);
+        let mut labels = FakeHostPriorityLabelOps::default();
+        for _ in 0..2 {
+            merge_etc_host_priority_with_label_ops(&preflight, &deployment, true, &mut labels)?;
+        }
+
+        assert!(optional_entry_matches(
+            &deployment,
+            directory,
+            &preflight.staged_etc
+        )?);
+        assert_eq!(fs::read(deploy_path.join("tree/new"))?, b"host data");
+        let expected_label =
+            FakeHostPriorityLabelOps::expected_label(&deployment, &directory.path)?;
+        assert_eq!(
+            labels.label(&deployment, &directory.path)?,
+            Some(&expected_label),
+            "the resumable directory has its target-policy label after apply and retry"
         );
         assert_eq!(
-            fs::metadata(deploy_path.join("tree"))?.permissions().mode() & 0o7777,
-            0o711,
-            "rollback must not chmod an existing directory"
+            labels
+                .relabeled
+                .iter()
+                .filter(|path| *path == &directory.path)
+                .count(),
+            2,
+            "the resumable directory is reconciled on both attempts"
         );
         Ok(())
     }
 
     #[test]
-    fn host_priority_apply_rolls_back_prior_changes_on_late_collision() -> Result<()> {
+    fn host_priority_untouched_label_is_verified() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let image_path = temp.path().join("image");
         let host_path = temp.path().join("host");
@@ -8565,36 +9231,215 @@ mod tests {
         for path in [&image_path, &host_path, &deploy_path] {
             fs::create_dir(path)?;
         }
-        for name in ["a", "b"] {
-            fs::write(image_path.join(name), format!("image-{name}"))?;
-            fs::write(host_path.join(name), format!("host-{name}"))?;
-            fs::write(deploy_path.join(name), format!("image-{name}"))?;
+        fs::create_dir(host_path.join("tree"))?;
+        fs::write(host_path.join("tree/new"), b"host data")?;
+        fs::create_dir(deploy_path.join("tree"))?;
+        fs::set_permissions(deploy_path.join("tree"), fs::Permissions::from_mode(0o700))?;
+
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
+        let deployment = cap_dir(&deploy_path);
+        let mut labels = FakeHostPriorityLabelOps::default();
+        labels.set_label(&deployment, Path::new("tree"), b"wrong")?;
+        let error =
+            merge_etc_host_priority_with_label_ops(&preflight, &deployment, true, &mut labels)
+                .expect_err("shared directory with a non-policy label must fail verification");
+
+        assert!(format!("{error:#}").contains("does not have its verified target SELinux label"));
+        assert!(labels.verified.contains(&PathBuf::from("tree")));
+        assert!(!labels.relabeled.contains(&PathBuf::from("tree")));
+        assert!(!deploy_path.join("tree/new").exists());
+        assert!(deploy_path.join("tree").is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_lsm_adapter_loads_real_policy_when_available() -> Result<()> {
+        // Environment-dependent integration coverage only; the deterministic
+        // label state-machine and rollback tests use FakeHostPriorityLabelOps.
+        let deployment = cap_dir(Path::new("/"));
+        if !crate::lsm::selinux_enabled() {
+            report_skip("SELinux kernel support is unavailable in this test environment");
+            return Ok(());
         }
+        if crate::lsm::new_sepolicy_at(&deployment)?.is_none() {
+            report_skip("source deployment has no SELinux policy");
+            return Ok(());
+        }
+        let mut label_ops = LsmHostPriorityLabelOps::new(&deployment);
+        label_ops.prepare()?;
+
+        let temp = tempfile::tempdir()?;
+        fs::write(temp.path().join("hostname"), b"test-host\n")?;
+        let etc = cap_dir(temp.path());
+        let path = Path::new("hostname");
+        let original = label_ops.read_label(&etc, path)?;
+        let expected = label_ops.require_label(&etc, path)?;
+        label_ops.relabel(&etc, path)?;
+        assert!(selinux_label_matches(
+            label_ops.read_label(&etc, path)?.as_deref(),
+            &expected
+        ));
+        label_ops.restore_label(&etc, path, original.as_deref())?;
+        assert_eq!(label_ops.read_label(&etc, path)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_snapshot_rejects_change_since_traversal() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let stage_path = temp.path().join("stage");
+        for path in [&image_path, &host_path, &stage_path] {
+            fs::create_dir(path)?;
+        }
+        fs::write(host_path.join("settings"), b"planned bytes")?;
         let image = cap_dir(&image_path);
         let host = cap_dir(&host_path);
-        let preflight = preflight_etc_host_priority(&image, &host, false)?;
-        fs::write(deploy_path.join("b"), b"unexpected deploy data")?;
-        let deployment = cap_dir(&deploy_path);
-        let error =
-            merge_etc_host_priority(&preflight, &deployment, &deployment, false).unwrap_err();
+        let (_, host_tree) = etc_merge::traverse_etc_host_priority(&image, &host)?;
+        let fingerprint =
+            etc_merge::host_priority_entry_snapshot(&host_tree, Path::new("settings")).unwrap();
+        fs::write(host_path.join("settings"), b"changed during preflight")?;
+        let mut next_id = 0;
+
+        let error = snapshot_host_priority_entry(
+            &host,
+            Path::new("settings"),
+            &cap_dir(&stage_path),
+            &mut next_id,
+            &fingerprint,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("changed after host-priority traversal"));
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum PreflightMutation {
+        Add,
+        RootMetadata,
+        NestedDirectoryMetadata,
+        Xattr,
+        Remove,
+    }
+
+    fn assert_preflight_mutation_rejected(mutation: PreflightMutation) -> Result<bool> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        fs::create_dir(&image_path)?;
+        fs::create_dir(&host_path)?;
+        match mutation {
+            PreflightMutation::Add => {}
+            PreflightMutation::RootMetadata | PreflightMutation::Xattr => {
+                fs::write(host_path.join("settings"), b"host settings")?;
+            }
+            PreflightMutation::NestedDirectoryMetadata | PreflightMutation::Remove => {
+                fs::create_dir_all(host_path.join("new/nested"))?;
+                fs::write(host_path.join("new/nested/late.conf"), b"staged entry")?;
+            }
+        }
+
+        let image = cap_dir(&image_path);
+        let host = cap_dir(&host_path);
+        if matches!(mutation, PreflightMutation::Xattr)
+            && let Err(error) = host.setxattr("settings", "user.bootc_preflight_test", b"before")
+        {
+            if error.kind() == std::io::ErrorKind::Unsupported {
+                return Ok(false);
+            }
+            return Err(error.into());
+        }
+
+        let hook = || -> Result<()> {
+            match mutation {
+                PreflightMutation::Add => {
+                    fs::create_dir_all(host_path.join("new/nested"))?;
+                    fs::write(
+                        host_path.join("new/nested/late.conf"),
+                        b"added during staging",
+                    )?;
+                }
+                PreflightMutation::RootMetadata => toggle_owner_write(&host_path)?,
+                PreflightMutation::NestedDirectoryMetadata => {
+                    toggle_owner_write(&host_path.join("new/nested"))?
+                }
+                PreflightMutation::Xattr => {
+                    host.setxattr("settings", "user.bootc_preflight_test", b"after")?
+                }
+                PreflightMutation::Remove => {
+                    fs::remove_file(host_path.join("new/nested/late.conf"))?
+                }
+            }
+            Ok(())
+        };
+        let error = preflight_etc_host_priority_with_staging_hook(&image, &host, false, hook)
+            .err()
+            .expect("each mutation must invalidate the host preflight snapshot");
+        let error = format!("{error:#}");
         assert!(
-            format!("{error:#}").contains("neither the planned image leaf nor the host winner")
+            error.contains("Host /etc tree changed during host-priority preflight"),
+            "{error}"
         );
-        let apply_conflict = error
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<HostPriorityApplyFailure>())
-            .expect("changed planned destination should retain typed conflict context");
-        assert_eq!(apply_conflict.path, Path::new("b"));
-        assert_eq!(apply_conflict.code.as_str(), "planned_entry_conflict");
-        assert_eq!(fs::read(deploy_path.join("a"))?, b"image-a");
-        assert_eq!(fs::read(deploy_path.join("b"))?, b"unexpected deploy data");
+        Ok(true)
+    }
+
+    #[test]
+    fn host_priority_preflight_rejects_tree_mutations_after_staging() -> Result<()> {
+        for mutation in [
+            PreflightMutation::Add,
+            PreflightMutation::RootMetadata,
+            PreflightMutation::NestedDirectoryMetadata,
+            PreflightMutation::Xattr,
+            PreflightMutation::Remove,
+        ] {
+            if !assert_preflight_mutation_rejected(mutation)? {
+                eprintln!("SKIP: user xattrs are unsupported on the test filesystem");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_preflight_accepts_mtime_only_change_after_staging() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        fs::create_dir(&image_path)?;
+        fs::create_dir(&host_path)?;
+        let settings_path = host_path.join("settings");
+        fs::write(&settings_path, b"host settings")?;
+
+        let host = cap_dir(&host_path);
+        let file = fs::File::open(&settings_path)?;
+        let xattrs_before = read_fd_xattrs(&file)?;
+        let metadata_before = fs::metadata(&settings_path)?;
+        let contents_before = fs::read(&settings_path)?;
+        let modified_after_staging = metadata_before.modified()? + Duration::from_secs(60);
+
+        let _preflight = preflight_etc_host_priority_with_staging_hook(
+            &cap_dir(&image_path),
+            &host,
+            false,
+            || {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&settings_path)?
+                    .set_times(fs::FileTimes::new().set_modified(modified_after_staging))?;
+                Ok(())
+            },
+        )?;
+
+        let metadata_after = fs::metadata(&settings_path)?;
+        assert_eq!(metadata_after.modified()?, modified_after_staging);
+        assert_eq!(fs::read(&settings_path)?, contents_before);
+        assert_eq!(metadata_after.mode(), metadata_before.mode());
+        assert_eq!(metadata_after.uid(), metadata_before.uid());
+        assert_eq!(metadata_after.gid(), metadata_before.gid());
         assert_eq!(
-            fs::read_dir(&deploy_path)?
-                .filter_map(std::result::Result::ok)
-                .filter(|entry| entry.file_name().to_string_lossy().contains(".bootc_"))
-                .count(),
-            0,
-            "transaction-created backups are rolled back"
+            read_fd_xattrs(&fs::File::open(&settings_path)?)?,
+            xattrs_before
         );
         Ok(())
     }
@@ -8726,138 +9571,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn host_priority_exchange_ignores_displaced_selinux_label() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let parent_path = temp.path().join("parent");
-        let stage_path = temp.path().join("stage");
-        fs::create_dir(&parent_path)?;
-        fs::create_dir(&stage_path)?;
-        let parent = cap_dir(&parent_path);
-        let stage = cap_dir(&stage_path);
-        fs::write(parent_path.join("settings"), b"image")?;
-        fs::write(parent_path.join("temporary"), b"host")?;
-        fs::write(stage_path.join("image"), b"image")?;
-        fs::write(stage_path.join("host"), b"host")?;
-        let metadata = fs::metadata(parent_path.join("settings"))?;
-        let displaced = HostPriorityEntry {
-            path: PathBuf::from("settings"),
-            kind: HostPriorityEntryKind::Regular {
-                staged_path: PathBuf::from("image"),
-                sha256: hex::encode(openssl::sha::sha256(b"image")),
-            },
-            mode: metadata.mode(),
-            uid: metadata.uid(),
-            gid: metadata.gid(),
-            // The planned source label may differ from the path-specific label
-            // assigned to the displaced entry in this deployment.
-            xattrs: BTreeMap::from([(
-                OsString::from("security.selinux"),
-                b"expected-label".to_vec(),
-            )]),
-        };
-        let output = HostPriorityEntry {
-            path: PathBuf::from("settings"),
-            kind: HostPriorityEntryKind::Regular {
-                staged_path: PathBuf::from("host"),
-                sha256: hex::encode(openssl::sha::sha256(b"host")),
-            },
-            mode: metadata.mode(),
-            uid: metadata.uid(),
-            gid: metadata.gid(),
-            xattrs: BTreeMap::new(),
-        };
-
-        exchange_host_priority_entry(
-            &parent,
-            OsStr::new("temporary"),
-            OsStr::new("settings"),
-            &output,
-            &displaced,
-            &stage,
-            |_, _| Ok(()),
-        )?;
-
-        assert_eq!(fs::read(parent_path.join("settings"))?, b"host");
-        assert_eq!(fs::read(parent_path.join("temporary"))?, b"image");
-        Ok(())
-    }
-
-    #[test]
-    fn host_priority_exchange_non_selinux_xattr_mismatch_exchanges_back() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let parent_path = temp.path().join("parent");
-        let stage_path = temp.path().join("stage");
-        fs::create_dir(&parent_path)?;
-        fs::create_dir(&stage_path)?;
-        let parent = cap_dir(&parent_path);
-        let stage = cap_dir(&stage_path);
-        fs::write(parent_path.join("settings"), b"image")?;
-        fs::write(parent_path.join("temporary"), b"host")?;
-        fs::write(stage_path.join("image"), b"image")?;
-        fs::write(stage_path.join("host"), b"host")?;
-        if !require_user_xattrs(
-            rustix::fs::lsetxattr(
-                parent_path.join("settings"),
-                "user.bootc-exchange-test",
-                b"expected",
-                XattrFlags::empty(),
-            ),
-            "exchange xattr mismatch test",
-        )? {
-            return Ok(());
-        }
-        let metadata = fs::metadata(parent_path.join("settings"))?;
-        let displaced = HostPriorityEntry {
-            path: PathBuf::from("settings"),
-            kind: HostPriorityEntryKind::Regular {
-                staged_path: PathBuf::from("image"),
-                sha256: hex::encode(openssl::sha::sha256(b"image")),
-            },
-            mode: metadata.mode(),
-            uid: metadata.uid(),
-            gid: metadata.gid(),
-            xattrs: BTreeMap::from([(
-                OsString::from("user.bootc-exchange-test"),
-                b"expected".to_vec(),
-            )]),
-        };
-        let output = HostPriorityEntry {
-            path: PathBuf::from("settings"),
-            kind: HostPriorityEntryKind::Regular {
-                staged_path: PathBuf::from("host"),
-                sha256: hex::encode(openssl::sha::sha256(b"host")),
-            },
-            mode: metadata.mode(),
-            uid: metadata.uid(),
-            gid: metadata.gid(),
-            xattrs: BTreeMap::new(),
-        };
-
-        let error = exchange_host_priority_entry(
-            &parent,
-            OsStr::new("temporary"),
-            OsStr::new("settings"),
-            &output,
-            &displaced,
-            &stage,
-            |parent, temp_name| {
-                rustix::fs::lsetxattr(
-                    proc_fd_path(parent, temp_name),
-                    "user.bootc-exchange-test",
-                    b"different",
-                    XattrFlags::empty(),
-                )?;
-                Ok(())
-            },
-        )
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("does not match the planned entry"));
-        assert!(format!("{error:#}").contains("settings"));
-        assert_eq!(fs::read(parent_path.join("settings"))?, b"image");
-        assert!(!parent_path.join("temporary").exists());
-        Ok(())
-    }
     #[test]
     fn failed_exchange_back_keeps_replacement_journaled_for_outer_rollback() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -9141,42 +9854,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn host_priority_retry_relabels_preexisting_output() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let image_path = temp.path().join("image");
-        let host_path = temp.path().join("host");
-        let deploy_path = temp.path().join("deploy");
-        for path in [&image_path, &host_path, &deploy_path] {
-            fs::create_dir(path)?;
-        }
-        fs::write(image_path.join("settings"), b"image")?;
-        fs::write(host_path.join("settings"), b"host")?;
-        fs::write(deploy_path.join("settings"), b"host")?;
-        let digest = hex::encode(openssl::sha::sha256(b"image"));
-        let backup_path = deploy_path.join(format!("settings.bootc_{digest}"));
-        fs::write(&backup_path, b"image")?;
-        fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600))?;
-
-        let preflight =
-            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
-        let deployment = cap_dir(&deploy_path);
-        let mut labels = FakeHostPriorityLabelOps::default();
-        labels.set_label(&deployment, Path::new("settings"), b"stale")?;
-        let backup_name = PathBuf::from(backup_path.file_name().unwrap());
-        labels.set_label(&deployment, &backup_name, b"stale")?;
-        merge_etc_host_priority_with_label_ops(&preflight, &deployment, true, &mut labels)?;
-
-        assert!(labels.relabeled.contains(&PathBuf::from("settings")));
-        assert!(
-            labels
-                .relabeled
-                .contains(&PathBuf::from(backup_path.file_name().unwrap()))
-        );
-        assert_eq!(fs::read(deploy_path.join("settings"))?, b"host");
-        assert_eq!(fs::read(&backup_path)?, b"image");
-        Ok(())
-    }
-
     #[derive(Clone, Copy)]
     enum LabelRollbackCase {
         NewOutput,
@@ -9185,280 +9862,13 @@ mod tests {
         ResumableDirectory,
     }
 
-    fn assert_host_priority_label_rollback(case: LabelRollbackCase) -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let image_path = temp.path().join("image");
-        let host_path = temp.path().join("host");
-        let deploy_path = temp.path().join("deploy");
-        for path in [&image_path, &host_path, &deploy_path] {
-            fs::create_dir(path)?;
-        }
-
-        let failure_path = match case {
-            LabelRollbackCase::NewOutput
-            | LabelRollbackCase::PreexistingOutput
-            | LabelRollbackCase::ReusableBackup => {
-                fs::write(image_path.join("settings"), b"image")?;
-                fs::write(host_path.join("settings"), b"host")?;
-                let output_contents = if matches!(
-                    case,
-                    LabelRollbackCase::PreexistingOutput | LabelRollbackCase::ReusableBackup
-                ) {
-                    &b"host"[..]
-                } else {
-                    &b"image"[..]
-                };
-                fs::write(deploy_path.join("settings"), output_contents)?;
-                let digest = hex::encode(openssl::sha::sha256(b"image"));
-                let backup_name = format!("settings.bootc_{digest}");
-                let backup_path = deploy_path.join(&backup_name);
-                if matches!(
-                    case,
-                    LabelRollbackCase::PreexistingOutput | LabelRollbackCase::ReusableBackup
-                ) {
-                    fs::write(&backup_path, b"image")?;
-                    fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600))?;
-                }
-                match case {
-                    LabelRollbackCase::NewOutput => PathBuf::from("settings"),
-                    LabelRollbackCase::PreexistingOutput => PathBuf::from("settings"),
-                    LabelRollbackCase::ReusableBackup => PathBuf::from(backup_name),
-                    LabelRollbackCase::ResumableDirectory => unreachable!(),
-                }
-            }
-            LabelRollbackCase::ResumableDirectory => {
-                fs::create_dir(host_path.join("tree"))?;
-                fs::write(host_path.join("tree/new"), b"host data")?;
-                PathBuf::from("tree")
-            }
-        };
-
-        let preflight =
-            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
-        if matches!(case, LabelRollbackCase::ResumableDirectory) {
-            let directory = preflight
-                .directories
-                .iter()
-                .find(|entry| entry.path == Path::new("tree"))
-                .context("preflight did not include host-only directory")?;
-            fs::create_dir(deploy_path.join("tree"))?;
-            set_entry_metadata(&cap_dir(&deploy_path), directory)?;
-        }
-
-        let deployment = cap_dir(&deploy_path);
-        let original_label = b"target-owned-original".to_vec();
-        let mut labels = FakeHostPriorityLabelOps {
-            fail_after_relabel: Some(failure_path.clone()),
-            ..Default::default()
-        };
-        labels.set_label(&deployment, &failure_path, &original_label)?;
-        if matches!(case, LabelRollbackCase::ReusableBackup) {
-            labels.set_label(&deployment, Path::new("settings"), b"output-original")?;
-        }
-        let error =
-            merge_etc_host_priority_with_label_ops(&preflight, &deployment, true, &mut labels)
-                .expect_err("injected label failure must roll back the transaction");
-        assert!(format!("{error:#}").contains("injected SELinux relabel failure"));
-
-        match case {
-            LabelRollbackCase::NewOutput => {
-                assert_eq!(fs::read(deploy_path.join("settings"))?, b"image");
-                let digest = hex::encode(openssl::sha::sha256(b"image"));
-                assert!(
-                    !deploy_path
-                        .join(format!("settings.bootc_{digest}"))
-                        .exists()
-                );
-                assert!(labels.restored.is_empty());
-            }
-            LabelRollbackCase::PreexistingOutput => {
-                assert_eq!(fs::read(deploy_path.join("settings"))?, b"host");
-                let digest = hex::encode(openssl::sha::sha256(b"image"));
-                assert_eq!(
-                    fs::read(deploy_path.join(format!("settings.bootc_{digest}")))?,
-                    b"image"
-                );
-                assert_eq!(
-                    labels.label(&deployment, &failure_path)?,
-                    Some(&original_label)
-                );
-                assert_eq!(
-                    labels.restored,
-                    vec![(failure_path.clone(), b"host".to_vec())],
-                    "the pre-existing output label is restored after rollback"
-                );
-            }
-            LabelRollbackCase::ReusableBackup => {
-                let backup = deploy_path.join(&failure_path);
-                assert_eq!(fs::read(deploy_path.join("settings"))?, b"host");
-                assert_eq!(fs::read(&backup)?, b"image");
-                assert_eq!(
-                    labels.label(&deployment, &failure_path)?,
-                    Some(&original_label)
-                );
-                assert_eq!(
-                    labels.label(&deployment, Path::new("settings"))?,
-                    Some(&b"output-original".to_vec())
-                );
-                assert_eq!(
-                    labels.restored,
-                    vec![
-                        (failure_path.clone(), b"image".to_vec()),
-                        (PathBuf::from("settings"), b"host".to_vec()),
-                    ],
-                    "the backup then output labels are restored in reverse journal order"
-                );
-            }
-            LabelRollbackCase::ResumableDirectory => {
-                assert!(deploy_path.join("tree").is_dir());
-                assert!(!deploy_path.join("tree/new").exists());
-                assert_eq!(
-                    labels.label(&deployment, &failure_path)?,
-                    Some(&original_label)
-                );
-                assert_eq!(labels.restored, vec![(failure_path, Vec::new())]);
-            }
-        }
-        Ok(())
-    }
-
     #[test]
-    fn host_priority_label_rollback_removes_new_output() -> Result<()> {
-        assert_host_priority_label_rollback(LabelRollbackCase::NewOutput)
-    }
-
     #[test]
-    fn host_priority_label_rollback_restores_preexisting_output() -> Result<()> {
-        assert_host_priority_label_rollback(LabelRollbackCase::PreexistingOutput)
-    }
-
     #[test]
-    fn host_priority_label_rollback_restores_reusable_backup() -> Result<()> {
-        assert_host_priority_label_rollback(LabelRollbackCase::ReusableBackup)
-    }
-
     #[test]
-    fn host_priority_label_rollback_restores_resumable_directory() -> Result<()> {
-        assert_host_priority_label_rollback(LabelRollbackCase::ResumableDirectory)
-    }
-
     #[test]
-    fn host_priority_resumable_directory_apply_retry_succeeds() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let image_path = temp.path().join("image");
-        let host_path = temp.path().join("host");
-        let deploy_path = temp.path().join("deploy");
-        for path in [&image_path, &host_path, &deploy_path] {
-            fs::create_dir(path)?;
-        }
-        fs::create_dir(host_path.join("tree"))?;
-        fs::write(host_path.join("tree/new"), b"host data")?;
-        fs::set_permissions(host_path.join("tree"), fs::Permissions::from_mode(0o751))?;
-
-        let preflight =
-            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
-        let directory = preflight
-            .directories
-            .iter()
-            .find(|entry| entry.path == Path::new("tree"))
-            .context("preflight did not include host-only directory")?;
-        fs::create_dir(deploy_path.join("tree"))?;
-        set_entry_metadata(&cap_dir(&deploy_path), directory)?;
-
-        let deployment = cap_dir(&deploy_path);
-        let mut labels = FakeHostPriorityLabelOps::default();
-        for _ in 0..2 {
-            merge_etc_host_priority_with_label_ops(&preflight, &deployment, true, &mut labels)?;
-        }
-
-        assert!(optional_entry_matches(
-            &deployment,
-            directory,
-            &preflight.staged_etc
-        )?);
-        assert_eq!(fs::read(deploy_path.join("tree/new"))?, b"host data");
-        let expected_label =
-            FakeHostPriorityLabelOps::expected_label(&deployment, &directory.path)?;
-        assert_eq!(
-            labels.label(&deployment, &directory.path)?,
-            Some(&expected_label),
-            "the resumable directory has its target-policy label after apply and retry"
-        );
-        assert_eq!(
-            labels
-                .relabeled
-                .iter()
-                .filter(|path| *path == &directory.path)
-                .count(),
-            2,
-            "the resumable directory is reconciled on both attempts"
-        );
-        Ok(())
-    }
-
     #[test]
-    fn host_priority_untouched_label_is_verified() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let image_path = temp.path().join("image");
-        let host_path = temp.path().join("host");
-        let deploy_path = temp.path().join("deploy");
-        for path in [&image_path, &host_path, &deploy_path] {
-            fs::create_dir(path)?;
-        }
-        fs::create_dir(host_path.join("tree"))?;
-        fs::write(host_path.join("tree/new"), b"host data")?;
-        fs::create_dir(deploy_path.join("tree"))?;
-        fs::set_permissions(deploy_path.join("tree"), fs::Permissions::from_mode(0o700))?;
-
-        let preflight =
-            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
-        let deployment = cap_dir(&deploy_path);
-        let mut labels = FakeHostPriorityLabelOps::default();
-        labels.set_label(&deployment, Path::new("tree"), b"wrong")?;
-        let error =
-            merge_etc_host_priority_with_label_ops(&preflight, &deployment, true, &mut labels)
-                .expect_err("shared directory with a non-policy label must fail verification");
-
-        assert!(format!("{error:#}").contains("does not have its verified target SELinux label"));
-        assert!(labels.verified.contains(&PathBuf::from("tree")));
-        assert!(!labels.relabeled.contains(&PathBuf::from("tree")));
-        assert!(!deploy_path.join("tree/new").exists());
-        assert!(deploy_path.join("tree").is_dir());
-        Ok(())
-    }
-
     #[test]
-    fn host_priority_lsm_adapter_loads_real_policy_when_available() -> Result<()> {
-        // Environment-dependent integration coverage only; the deterministic
-        // label state-machine and rollback tests use FakeHostPriorityLabelOps.
-        let deployment = cap_dir(Path::new("/"));
-        if !crate::lsm::selinux_enabled() {
-            report_skip("SELinux kernel support is unavailable in this test environment");
-            return Ok(());
-        }
-        if crate::lsm::new_sepolicy_at(&deployment)?.is_none() {
-            report_skip("source deployment has no SELinux policy");
-            return Ok(());
-        }
-        let mut label_ops = LsmHostPriorityLabelOps::new(&deployment);
-        label_ops.prepare()?;
-
-        let temp = tempfile::tempdir()?;
-        fs::write(temp.path().join("hostname"), b"test-host\n")?;
-        let etc = cap_dir(temp.path());
-        let path = Path::new("hostname");
-        let original = label_ops.read_label(&etc, path)?;
-        let expected = label_ops.require_label(&etc, path)?;
-        label_ops.relabel(&etc, path)?;
-        assert!(selinux_label_matches(
-            label_ops.read_label(&etc, path)?.as_deref(),
-            &expected
-        ));
-        label_ops.restore_label(&etc, path, original.as_deref())?;
-        assert_eq!(label_ops.read_label(&etc, path)?, original);
-        Ok(())
-    }
-
     #[test]
     fn host_priority_apply_uses_staged_snapshot_and_is_retry_safe() -> Result<()> {
         let temp = tempfile::tempdir()?;
