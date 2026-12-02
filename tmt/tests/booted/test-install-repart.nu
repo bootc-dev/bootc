@@ -84,7 +84,10 @@ EOF
     truncate -s 10G /var/disk.img
     setenforce 0
 
-    run_install_to_disk localhost/bootc-repart []
+    # The sfdisk path needs an explicit root filesystem type: it comes
+    # from --filesystem or the image's install config, and the fedora
+    # base images ship no root-fs-type config (centos ones do).
+    run_install_to_disk localhost/bootc-repart ["--filesystem", "ext4"]
 
     # since `--no-repart` wasn't passed in, sfdisk should've been used
     let loop = (losetup -f --show /var/disk.img | str trim)
