@@ -1670,6 +1670,11 @@ pub(crate) fn validate_exclusions(exclusions: &[String]) -> Result<Vec<String>> 
         .collect()
 }
 
+
+
+
+
+
 const AUDIT_SCHEMA_VERSION: u32 = 3;
 const AUDIT_DEFAULT_RELATIVE_PATH: &str = "var/lib/bootc/install-merge-etc";
 const XATTR_INITIAL_BUFFER_SIZE: usize = 256;
@@ -1927,6 +1932,7 @@ impl MergeEtcAuditActions {
         };
     }
 }
+
 /// Keeps report publication state across the install and post-install migration.
 pub(crate) struct MergeEtcAuditState {
     report: MergeEtcAuditReport,
@@ -2521,6 +2527,10 @@ fn publish_noclobber_with_sync(
     Ok(())
 }
 
+// ── Top-level entry points ────────────────────────────────────────────────────
+
+// ── Internal helpers ──────────────────────────────────────────────────────────
+
 /// A leaf or directory copied into preflight staging. `data` is always an
 /// immutable snapshot; applying a plan never reopens the host's `/etc`.
 #[derive(Debug, Clone)]
@@ -3111,6 +3121,537 @@ fn ensure_staging_space(
     Ok(())
 }
 
+fn read_account_files(
+    root: &CapStdDir,
+    expected: &std::collections::BTreeMap<PathBuf, Option<etc_merge::HostPriorityEntrySnapshot>>,
+) -> Result<AccountFiles> {
+    let read = |name: &str| -> Result<Option<String>> {
+        let path = Path::new(name);
+        let Some(metadata) = root.symlink_metadata_optional(path)? else {
+            anyhow::ensure!(
+                expected.get(path).is_none() || expected.get(path).is_some_and(Option::is_none),
+                "/etc/{name} disappeared after host-priority traversal"
+            );
+            return Ok(None);
+        };
+        anyhow::ensure!(metadata.is_file(), "/etc/{name} is not a regular file");
+        let bytes = read_regular_bytes(root, path)?;
+        let fingerprint = expected
+            .get(path)
+            .and_then(Option::as_ref)
+            .with_context(|| format!("/etc/{name} appeared after host-priority traversal"))?;
+        let sha256 = hex::encode(openssl::sha::sha256(&bytes));
+        anyhow::ensure!(
+            fingerprint.content_sha256.as_deref() == Some(sha256.as_str()),
+            "/etc/{name} data changed after host-priority traversal"
+        );
+        Ok(Some(
+            String::from_utf8(bytes).with_context(|| format!("/etc/{name} is not UTF-8"))?,
+        ))
+    };
+    let passwd = read("passwd")?.unwrap_or_default();
+    let group = read("group")?.unwrap_or_default();
+    let shadow = read("shadow")?;
+    let gshadow = read("gshadow")?;
+    Ok(AccountFiles {
+        passwd,
+        group,
+        shadow,
+        gshadow,
+    })
+}
+
+fn read_layered_account_files(
+    root_etc: &CapStdDir,
+    usr_etc: &CapStdDir,
+    image: &etc_merge::LayeredHostPriorityTree,
+    expected: &std::collections::BTreeMap<PathBuf, Option<etc_merge::HostPriorityEntrySnapshot>>,
+) -> Result<AccountFiles> {
+    let read = |name: &str| -> Result<Option<String>> {
+        let path = Path::new(name);
+        let Some(layer) = image.layer(path) else {
+            anyhow::ensure!(
+                expected.get(path).is_none() || expected.get(path).is_some_and(Option::is_none),
+                "/etc/{name} disappeared after host-priority traversal"
+            );
+            return Ok(None);
+        };
+        let root = match layer {
+            etc_merge::ImageEtcLayer::RootEtc => root_etc,
+            etc_merge::ImageEtcLayer::UsrEtc => usr_etc,
+        };
+        let metadata = root
+            .symlink_metadata_optional(path)?
+            .with_context(|| format!("Image /etc/{name} disappeared after traversal"))?;
+        anyhow::ensure!(metadata.is_file(), "/etc/{name} is not a regular file");
+        let bytes = read_regular_bytes(root, path)?;
+        let fingerprint = expected
+            .get(path)
+            .and_then(Option::as_ref)
+            .with_context(|| format!("Image /etc/{name} appeared after traversal"))?;
+        let sha256 = hex::encode(openssl::sha::sha256(&bytes));
+        anyhow::ensure!(
+            fingerprint.content_sha256.as_deref() == Some(sha256.as_str()),
+            "Image /etc/{name} data changed after host-priority traversal"
+        );
+        Ok(Some(String::from_utf8(bytes).with_context(|| {
+            format!("Image /etc/{name} is not UTF-8")
+        })?))
+    };
+    let passwd = read("passwd")?.unwrap_or_default();
+    let group = read("group")?.unwrap_or_default();
+    let shadow = read("shadow")?;
+    let gshadow = read("gshadow")?;
+    Ok(AccountFiles {
+        passwd,
+        group,
+        shadow,
+        gshadow,
+    })
+}
+
+fn traverse_preflight_trees(
+    root_etc: &CapStdDir,
+    usr_etc: &CapStdDir,
+    host_etc: &CapStdDir,
+    context: &'static str,
+) -> Result<(
+    etc_merge::LayeredHostPriorityTree,
+    composefs_ctl::composefs::generic_tree::FileSystem<etc_merge::CustomMetadata>,
+)> {
+    etc_merge::traverse_etc_host_priority_layered(root_etc, usr_etc, host_etc).map_err(|error| {
+        let unsupported_path = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<etc_merge::UnsupportedInodeType>())
+            .map(|unsupported| unsupported.path.clone());
+        let error = error.context(context);
+        match unsupported_path {
+            Some(path) => preflight_conflict_error(error, [path], "unsupported_inode_type"),
+            None => error,
+        }
+    })
+}
+
+fn effective_nsswitch_altfiles(
+    root_etc: &CapStdDir,
+    usr_etc: &CapStdDir,
+    host_etc: &CapStdDir,
+    image: &etc_merge::LayeredHostPriorityTree,
+    host_tree: &composefs_ctl::composefs::generic_tree::FileSystem<etc_merge::CustomMetadata>,
+) -> Result<(bool, bool)> {
+    let path = Path::new("nsswitch.conf");
+    if etc_merge::host_priority_entry_snapshot(host_tree, path).is_none()
+        && image.layer(path).is_none()
+    {
+        return Ok((false, false));
+    }
+    let config = read_nsswitch_config(
+        root_etc,
+        usr_etc,
+        host_etc,
+        image,
+        host_tree,
+        "effective /etc/nsswitch.conf",
+    )
+    .map_err(|error| {
+        let parse_failure = error
+            .chain()
+            .any(|cause| cause.downcast_ref::<NsswitchParseFailure>().is_some());
+        if parse_failure {
+            preflight_conflict_error(error, [path.to_path_buf()], "nsswitch_parse_error")
+        } else {
+            error
+        }
+    })?;
+    parse_nsswitch_altfiles(&config).map_err(|source| {
+        let source = anyhow::Error::new(NsswitchParseFailure { source });
+        preflight_conflict_error(source, [path.to_path_buf()], "nsswitch_parse_error")
+    })
+}
+
+fn read_nsswitch_config(
+    root_etc: &CapStdDir,
+    usr_etc: &CapStdDir,
+    host_etc: &CapStdDir,
+    image: &etc_merge::LayeredHostPriorityTree,
+    host_tree: &composefs_ctl::composefs::generic_tree::FileSystem<etc_merge::CustomMetadata>,
+    description: &str,
+) -> Result<String> {
+    const MAX_SYMLINKS: usize = 40;
+
+    enum PendingComponent {
+        Path(OsString),
+        FinishSymlink(PathBuf),
+    }
+
+    let mut pending =
+        std::collections::VecDeque::from([PendingComponent::Path(OsString::from("nsswitch.conf"))]);
+    let mut resolved = Vec::<OsString>::new();
+    let mut active_symlinks = BTreeSet::new();
+    let mut symlink_count = 0usize;
+
+    while let Some(next) = pending.pop_front() {
+        let component = match next {
+            PendingComponent::Path(component) => component,
+            PendingComponent::FinishSymlink(path) => {
+                active_symlinks.remove(&path);
+                continue;
+            }
+        };
+        if component == OsStr::new(".") {
+            continue;
+        }
+        if component == OsStr::new("..") {
+            anyhow::ensure!(
+                resolved.pop().is_some(),
+                "{description} symlink escapes the selected /etc capability"
+            );
+            continue;
+        }
+        anyhow::ensure!(
+            !component.is_empty() && !component.as_bytes().contains(&b'/'),
+            "{description} has an invalid path component"
+        );
+        resolved.push(component);
+        let path = resolved.iter().collect::<PathBuf>();
+
+        // Resolve every component against the immutable traversal snapshots,
+        // preferring the host tree exactly as reconciliation does. In
+        // particular, never let open_parent_nofollow implicitly follow a
+        // symlink in an ancestor directory.
+        let (source, expected, parent, name, metadata) = select_nsswitch_entry(
+            root_etc,
+            usr_etc,
+            host_etc,
+            image,
+            host_tree,
+            &path,
+            description,
+        )?;
+        if metadata.is_symlink() {
+            symlink_count += 1;
+            anyhow::ensure!(
+                symlink_count <= MAX_SYMLINKS,
+                "{description} has an excessively deep symlink chain"
+            );
+            anyhow::ensure!(
+                active_symlinks.insert(path.clone()),
+                "{description} contains a symlink cycle at /etc/{path:?}"
+            );
+            let target =
+                OsString::from_vec(rustix::fs::readlinkat(&parent, &name, vec![])?.into_bytes());
+            anyhow::ensure!(
+                expected.symlink_target.as_ref() == Some(&target),
+                "Symlink /etc/{path:?} changed after traversal"
+            );
+            let (base, target_components) =
+                normalize_nsswitch_symlink_target(&target, &resolved, description)?;
+            resolved = base;
+            pending.push_front(PendingComponent::FinishSymlink(path));
+            for part in target_components.into_iter().rev() {
+                pending.push_front(PendingComponent::Path(part));
+            }
+            continue;
+        }
+
+        let is_final = !pending
+            .iter()
+            .any(|component| matches!(component, PendingComponent::Path(_)));
+        if is_final {
+            anyhow::ensure!(metadata.is_file(), "{description} is not a regular file");
+            anyhow::ensure!(
+                expected.symlink_target.is_none(),
+                "Entry /etc/{path:?} changed type after traversal"
+            );
+            let expected_digest = expected
+                .content_sha256
+                .as_deref()
+                .context("Final nsswitch.conf target has no content fingerprint")?;
+            let bytes = read_regular_bytes(&source, &path)?;
+            let digest = hex::encode(openssl::sha::sha256(&bytes));
+            anyhow::ensure!(
+                expected_digest == digest,
+                "{description} target /etc/{path:?} changed after traversal"
+            );
+            return String::from_utf8(bytes)
+                .map_err(|source| {
+                    anyhow::Error::new(NsswitchParseFailure {
+                        source: source.into(),
+                    })
+                })
+                .with_context(|| format!("{description} is not UTF-8"));
+        }
+
+        anyhow::ensure!(
+            metadata.is_dir(),
+            "{description} has a non-directory parent at /etc/{path:?}"
+        );
+        anyhow::ensure!(
+            expected.content_sha256.is_none() && expected.symlink_target.is_none(),
+            "Entry /etc/{path:?} changed type after traversal"
+        );
+    }
+
+    anyhow::bail!("{description} symlink target does not resolve to a regular file")
+}
+
+/// Normalize target components without touching the filesystem. Absolute links
+/// are accepted only within `/etc`; relative links start in the containing dir.
+fn normalize_nsswitch_symlink_target(
+    target: &OsStr,
+    resolved: &[OsString],
+    description: &str,
+) -> Result<(Vec<OsString>, Vec<OsString>)> {
+    let target_bytes = target.as_bytes();
+    anyhow::ensure!(
+        !target_bytes.is_empty(),
+        "{description} has an empty symlink target"
+    );
+
+    let absolute = target_bytes.first() == Some(&b'/');
+    let target_bytes = if absolute {
+        target_bytes
+            .strip_prefix(b"/etc/")
+            .with_context(|| format!("{description} has an unsupported absolute symlink target"))?
+    } else {
+        target_bytes
+    };
+    anyhow::ensure!(
+        !target_bytes.is_empty(),
+        "{description} has an empty or invalid symlink target"
+    );
+
+    let mut components = Vec::new();
+    for part in target_bytes.split(|byte| *byte == b'/') {
+        anyhow::ensure!(
+            !part.is_empty(),
+            "{description} has an invalid empty symlink path component"
+        );
+        components.push(OsString::from_vec(part.to_vec()));
+    }
+
+    let mut base = resolved.to_vec();
+    if absolute {
+        base.clear();
+    } else {
+        // A relative symlink is interpreted from its containing directory.
+        base.pop();
+    }
+    Ok((base, components))
+}
+
+/// Select and inspect one path component using the immutable traversal
+/// snapshots. Host entries win at each hop, just as they do during planning.
+fn select_nsswitch_entry(
+    root_etc: &CapStdDir,
+    usr_etc: &CapStdDir,
+    host_etc: &CapStdDir,
+    image: &etc_merge::LayeredHostPriorityTree,
+    host_tree: &composefs_ctl::composefs::generic_tree::FileSystem<etc_merge::CustomMetadata>,
+    path: &Path,
+    description: &str,
+) -> Result<(
+    CapStdDir,
+    etc_merge::HostPriorityEntrySnapshot,
+    CapStdDir,
+    OsString,
+    cap_std_ext::cap_std::fs::Metadata,
+)> {
+    let host_expected = etc_merge::host_priority_entry_snapshot(host_tree, path);
+    let (source, expected) = if let Some(expected) = host_expected {
+        (host_etc, expected)
+    } else if let Some(layer) = image.layer(path) {
+        let expected = etc_merge::host_priority_entry_snapshot(image.tree(), path)
+            .with_context(|| format!("Image /etc/{path:?} disappeared after traversal"))?;
+        (image_layer_dir(Some(layer), root_etc, usr_etc)?, expected)
+    } else {
+        anyhow::bail!("{description} symlink target /etc/{path:?} is dangling");
+    };
+    let (parent, name) = open_parent_nofollow(source, path)
+        .with_context(|| format!("Opening selected /etc/{path:?} without following parents"))?;
+    let metadata = parent
+        .symlink_metadata_optional(&name)?
+        .with_context(|| format!("Selected /etc/{path:?} disappeared after traversal"))?;
+    Ok((source.try_clone()?, expected, parent, name, metadata))
+}
+
+fn parse_nsswitch_altfiles(config: &str) -> Result<(bool, bool)> {
+    let mut passwd = None;
+    let mut group = None;
+    for (index, raw) in config.lines().enumerate() {
+        let line = raw.split_once('#').map_or(raw, |(before, _)| before).trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((database, sources)) = line.split_once(':') else {
+            let first = line.split_ascii_whitespace().next().unwrap_or_default();
+            if matches!(first, "passwd" | "group") {
+                anyhow::bail!("Malformed nsswitch.conf database line {}", index + 1);
+            }
+            continue;
+        };
+        let database = database.trim();
+        let relevant = match database {
+            "passwd" => Some(&mut passwd),
+            "group" => Some(&mut group),
+            _ => {
+                let first = database.split_ascii_whitespace().next().unwrap_or_default();
+                anyhow::ensure!(
+                    !matches!(first, "passwd" | "group"),
+                    "Malformed nsswitch.conf database line {}",
+                    index + 1
+                );
+                continue;
+            }
+        };
+        anyhow::ensure!(
+            !sources.contains(':'),
+            "Malformed nsswitch.conf database line {}",
+            index + 1
+        );
+        let uses_altfiles = parse_nsswitch_sources(sources)
+            .with_context(|| format!("Malformed nsswitch.conf database line {}", index + 1))?;
+        let slot = relevant.expect("relevant NSS database");
+        anyhow::ensure!(
+            slot.replace(uses_altfiles).is_none(),
+            "Duplicate nsswitch.conf database line {}",
+            index + 1
+        );
+    }
+    Ok((passwd.unwrap_or(false), group.unwrap_or(false)))
+}
+
+fn parse_nsswitch_sources(sources: &str) -> Result<bool> {
+    let mut source_count = 0usize;
+    let mut uses_altfiles = false;
+    let mut token = String::new();
+    let mut in_action = false;
+    let mut action = String::new();
+
+    let finish_source = |token: &mut String, source_count: &mut usize, uses_altfiles: &mut bool| {
+        if !token.is_empty() {
+            *source_count += 1;
+            *uses_altfiles |= token == "altfiles";
+            token.clear();
+        }
+    };
+
+    for character in sources.chars() {
+        if in_action {
+            match character {
+                '[' => anyhow::bail!("nested NSS action clause"),
+                ']' => {
+                    validate_nss_action(&action)?;
+                    in_action = false;
+                }
+                value if value.is_whitespace() => action.push(' '),
+                value => action.push(value),
+            }
+            continue;
+        }
+        match character {
+            '[' => {
+                finish_source(&mut token, &mut source_count, &mut uses_altfiles);
+                in_action = true;
+                action.clear();
+            }
+            ']' | ':' => anyhow::bail!("unexpected delimiter in NSS source list"),
+            value if value.is_whitespace() => {
+                finish_source(&mut token, &mut source_count, &mut uses_altfiles)
+            }
+            value => token.push(value),
+        }
+    }
+    anyhow::ensure!(!in_action, "unterminated NSS action clause");
+    finish_source(&mut token, &mut source_count, &mut uses_altfiles);
+    anyhow::ensure!(source_count > 0, "empty NSS source list");
+    Ok(uses_altfiles)
+}
+
+fn validate_nss_action(action: &str) -> Result<()> {
+    let directives = action.split_ascii_whitespace().collect::<Vec<_>>();
+    anyhow::ensure!(!directives.is_empty(), "empty NSS action clause");
+    for directive in directives {
+        let Some((status, action)) = directive.split_once('=') else {
+            anyhow::bail!("malformed NSS action directive");
+        };
+        let status = status.strip_prefix('!').unwrap_or(status);
+        anyhow::ensure!(
+            ["SUCCESS", "NOTFOUND", "UNAVAIL", "TRYAGAIN"]
+                .iter()
+                .any(|valid| status.eq_ignore_ascii_case(valid)),
+            "unknown NSS action status"
+        );
+        anyhow::ensure!(
+            ["return", "continue", "merge"]
+                .iter()
+                .any(|valid| action.eq_ignore_ascii_case(valid)),
+            "unknown NSS action"
+        );
+    }
+    Ok(())
+}
+
+fn read_optional_nofollow_utf8(
+    root: &CapStdDir,
+    path: &Path,
+    description: &str,
+    account_path: &'static str,
+) -> Result<Option<String>> {
+    if !path_exists_nofollow(root, path)? {
+        return Ok(None);
+    }
+    let (parent, name) = open_parent_nofollow(root, path)?;
+    let fd = openat(
+        parent.as_filelike_view::<std::fs::File>().as_fd(),
+        &name,
+        OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::RDONLY,
+        Mode::empty(),
+    )?;
+    let mut file = std::fs::File::from(fd);
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "{description} is not a regular file"
+    );
+    let metadata = file.metadata()?;
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(MAX_ACCOUNT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    let after_read = file.metadata()?;
+    anyhow::ensure!(
+        metadata.dev() == after_read.dev()
+            && metadata.ino() == after_read.ino()
+            && metadata.len() == after_read.len()
+            && metadata.mtime() == after_read.mtime()
+            && metadata.mtime_nsec() == after_read.mtime_nsec(),
+        "{description} changed while being read"
+    );
+    let current_path_metadata = parent.symlink_metadata_optional(&name)?;
+    anyhow::ensure!(
+        current_path_metadata
+            .as_ref()
+            .is_some_and(|current| current.is_file()
+                && current.dev() == metadata.dev()
+                && current.ino() == metadata.ino()),
+        "{description} changed while being read"
+    );
+    if metadata.len() > MAX_ACCOUNT_FILE_BYTES || bytes.len() as u64 > MAX_ACCOUNT_FILE_BYTES {
+        return Err(AltfilesAccountDataFailure {
+            account_path,
+            reason: "exceeds the in-memory parsing limit",
+        }
+        .into());
+    }
+    String::from_utf8(bytes).map(Some).map_err(|_| {
+        AltfilesAccountDataFailure {
+            account_path,
+            reason: "is not UTF-8",
+        }
+        .into()
+    })
+}
+
 fn image_layer_dir<'a>(
     layer: Option<etc_merge::ImageEtcLayer>,
     root_etc: &'a CapStdDir,
@@ -3119,159 +3660,6 @@ fn image_layer_dir<'a>(
     match layer.unwrap_or(etc_merge::ImageEtcLayer::RootEtc) {
         etc_merge::ImageEtcLayer::RootEtc => Ok(root_etc),
         etc_merge::ImageEtcLayer::UsrEtc => Ok(usr_etc),
-    }
-}
-
-fn open_parent_nofollow(root: &CapStdDir, path: &Path) -> Result<(CapStdDir, OsString)> {
-    let name = path
-        .file_name()
-        .context("Reconciliation path has no final component")?
-        .to_os_string();
-    let mut parent = root.try_clone()?;
-    if let Some(parent_path) = path.parent() {
-        for component in parent_path.components() {
-            let std::path::Component::Normal(component) = component else {
-                anyhow::bail!("Non-canonical reconciliation path {path:?}");
-            };
-            parent = open_child_dir_nofollow(&parent, component)
-                .with_context(|| format!("Opening /etc parent in {path:?}"))?;
-        }
-    }
-    Ok((parent, name))
-}
-
-fn is_not_found(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-    })
-}
-
-fn same_inode(left_dev: u64, left_ino: u64, right_dev: u64, right_ino: u64) -> bool {
-    left_dev == right_dev && left_ino == right_ino
-}
-
-fn read_fd_xattrs(fd: impl AsFd) -> Result<std::collections::BTreeMap<OsString, Vec<u8>>> {
-    let fd = fd.as_fd();
-    read_fd_xattrs_with(
-        |buffer| rustix::fs::flistxattr(fd, buffer),
-        |name, buffer| rustix::fs::fgetxattr(fd, name, buffer),
-    )
-}
-
-fn read_fd_xattrs_with(
-    mut list: impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
-    mut get: impl FnMut(&OsStr, &mut [u8]) -> rustix::io::Result<usize>,
-) -> Result<std::collections::BTreeMap<OsString, Vec<u8>>> {
-    for _ in 0..XATTR_MAX_COLLECTION_ATTEMPTS {
-        let names = match read_xattr_name_list(&mut list) {
-            Ok(names) => names,
-            Err(error) if is_xattr_missing(&error) => continue,
-            Err(error) => return Err(xattr_collection_error(error)),
-        };
-        let mut result = std::collections::BTreeMap::new();
-        let mut retry_collection = false;
-        for name in names
-            .split(|byte| *byte == 0)
-            .filter(|name| !name.is_empty())
-        {
-            let name = OsStr::from_bytes(name);
-            match read_xattr_buffer(|buffer| get(name, buffer), "Xattr value") {
-                Ok(value) => {
-                    result.insert(name.to_os_string(), value);
-                }
-                Err(error) if is_xattr_missing(&error) => {
-                    retry_collection = true;
-                    break;
-                }
-                Err(error) => return Err(xattr_collection_error(error)),
-            }
-        }
-        if !retry_collection {
-            return Ok(result);
-        }
-    }
-    anyhow::bail!("Xattrs changed repeatedly during collection")
-}
-
-fn read_xattr_name_list(
-    list: &mut impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
-) -> Result<Vec<u8>> {
-    read_xattr_buffer(list, "Xattr name list")
-}
-
-fn read_xattr_buffer(
-    mut read: impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
-    description: &str,
-) -> Result<Vec<u8>> {
-    anyhow::ensure!(
-        XATTR_INITIAL_BUFFER_SIZE <= XATTR_MAX_BUFFER_SIZE,
-        "{description} exceeds Linux's 64 KiB limit"
-    );
-    let mut buffer = vec![0; XATTR_INITIAL_BUFFER_SIZE];
-    let mut retries = 0;
-    loop {
-        match read(&mut buffer) {
-            Ok(size) => {
-                anyhow::ensure!(size <= buffer.len(), "{description} changed during read");
-                buffer.truncate(size);
-                return Ok(buffer);
-            }
-            Err(rustix::io::Errno::RANGE) => {
-                retries += 1;
-                anyhow::ensure!(
-                    retries <= XATTR_MAX_READ_RETRIES,
-                    "{description} changed repeatedly"
-                );
-                let mut empty = [];
-                let queried_size = match read(&mut empty) {
-                    Ok(size) => size,
-                    Err(rustix::io::Errno::RANGE) => buffer.len(),
-                    Err(error) => return Err(error.into()),
-                };
-                let next_size = next_xattr_buffer_size(buffer.len(), queried_size, description)?;
-                buffer.resize(next_size, 0);
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-}
-
-fn next_xattr_buffer_size(
-    current_size: usize,
-    queried_size: usize,
-    description: &str,
-) -> Result<usize> {
-    anyhow::ensure!(
-        queried_size <= XATTR_MAX_BUFFER_SIZE,
-        "{description} exceeds Linux's 64 KiB limit"
-    );
-    let geometric_size = current_size
-        .checked_mul(2)
-        .with_context(|| format!("{description} buffer size overflow"))?;
-    let next_size = queried_size.max(geometric_size);
-    anyhow::ensure!(
-        next_size <= XATTR_MAX_BUFFER_SIZE,
-        "{description} exceeds Linux's 64 KiB limit"
-    );
-    anyhow::ensure!(next_size > current_size, "{description} is too large");
-    Ok(next_size)
-}
-
-fn is_xattr_missing(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NODATA)
-}
-
-fn xattr_collection_error(error: anyhow::Error) -> anyhow::Error {
-    if error.chain().any(|cause| {
-        cause.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::OPNOTSUPP)
-    }) {
-        error.context(
-            "Filesystem does not support xattrs; xattrs are required for /etc reconciliation",
-        )
-    } else {
-        error
     }
 }
 
@@ -3466,534 +3854,197 @@ fn snapshot_host_priority_entry(
     })
 }
 
-fn path_exists_nofollow(root: &CapStdDir, path: &Path) -> Result<bool> {
-    let (parent, name) = match open_parent_nofollow(root, path) {
-        Ok(parent) => parent,
-        Err(error) if is_not_found(&error) => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    Ok(parent.symlink_metadata_optional(name)?.is_some())
+fn same_inode(left_dev: u64, left_ino: u64, right_dev: u64, right_ino: u64) -> bool {
+    left_dev == right_dev && left_ino == right_ino
 }
-fn read_nofollow_xattrs(
-    parent: &CapStdDir,
-    name: &OsStr,
-) -> Result<std::collections::BTreeMap<OsString, Vec<u8>>> {
-    let path = proc_fd_path(parent, name);
+
+fn read_fd_xattrs(fd: impl AsFd) -> Result<std::collections::BTreeMap<OsString, Vec<u8>>> {
+    let fd = fd.as_fd();
     read_fd_xattrs_with(
-        |buffer| llistxattr(&path, buffer),
-        |attr_name, buffer| lgetxattr(&path, attr_name, buffer),
+        |buffer| rustix::fs::flistxattr(fd, buffer),
+        |name, buffer| rustix::fs::fgetxattr(fd, name, buffer),
     )
 }
 
-fn create_staged_regular(stage: &CapStdDir, path: &Path) -> Result<std::fs::File> {
-    let fd = openat(
-        stage.as_fd(),
-        path,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-        Mode::from_raw_mode(0o600),
-    )?;
-    Ok(std::fs::File::from(fd))
+fn read_fd_xattrs_with(
+    mut list: impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
+    mut get: impl FnMut(&OsStr, &mut [u8]) -> rustix::io::Result<usize>,
+) -> Result<std::collections::BTreeMap<OsString, Vec<u8>>> {
+    for _ in 0..XATTR_MAX_COLLECTION_ATTEMPTS {
+        let names = match read_xattr_name_list(&mut list) {
+            Ok(names) => names,
+            Err(error) if is_xattr_missing(&error) => continue,
+            Err(error) => return Err(xattr_collection_error(error)),
+        };
+        let mut result = std::collections::BTreeMap::new();
+        let mut retry_collection = false;
+        for name in names
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty())
+        {
+            let name = OsStr::from_bytes(name);
+            match read_xattr_buffer(|buffer| get(name, buffer), "Xattr value") {
+                Ok(value) => {
+                    result.insert(name.to_os_string(), value);
+                }
+                Err(error) if is_xattr_missing(&error) => {
+                    retry_collection = true;
+                    break;
+                }
+                Err(error) => return Err(xattr_collection_error(error)),
+            }
+        }
+        if !retry_collection {
+            return Ok(result);
+        }
+    }
+    anyhow::bail!("Xattrs changed repeatedly during collection")
 }
 
-fn copy_and_hash(reader: &mut impl Read, writer: &mut impl Write) -> Result<String> {
-    let mut hasher = openssl::sha::Sha256::new();
-    let mut buffer = [0; STAGING_IO_BUFFER_SIZE];
+fn read_xattr_name_list(
+    list: &mut impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
+) -> Result<Vec<u8>> {
+    read_xattr_buffer(list, "Xattr name list")
+}
+
+fn read_xattr_buffer(
+    mut read: impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
+    description: &str,
+) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        XATTR_INITIAL_BUFFER_SIZE <= XATTR_MAX_BUFFER_SIZE,
+        "{description} exceeds Linux's 64 KiB limit"
+    );
+    let mut buffer = vec![0; XATTR_INITIAL_BUFFER_SIZE];
+    let mut retries = 0;
     loop {
-        let size = reader.read(&mut buffer)?;
-        if size == 0 {
-            break;
+        match read(&mut buffer) {
+            Ok(size) => {
+                anyhow::ensure!(size <= buffer.len(), "{description} changed during read");
+                buffer.truncate(size);
+                return Ok(buffer);
+            }
+            Err(rustix::io::Errno::RANGE) => {
+                retries += 1;
+                anyhow::ensure!(
+                    retries <= XATTR_MAX_READ_RETRIES,
+                    "{description} changed repeatedly"
+                );
+                let mut empty = [];
+                let queried_size = match read(&mut empty) {
+                    Ok(size) => size,
+                    Err(rustix::io::Errno::RANGE) => buffer.len(),
+                    Err(error) => return Err(error.into()),
+                };
+                let next_size = next_xattr_buffer_size(buffer.len(), queried_size, description)?;
+                buffer.resize(next_size, 0);
+            }
+            Err(error) => return Err(error.into()),
         }
-        hasher.update(&buffer[..size]);
-        writer.write_all(&buffer[..size])?;
     }
-    Ok(hex::encode(hasher.finish()))
 }
 
-fn fsync_directory(directory: &CapStdDir) -> Result<()> {
-    // Sync the containing directory after namespace changes. This does not
-    // make the multi-path transaction crash-atomic; regular file data and
-    // metadata are synced separately, while symlink metadata has no fd to sync.
-    // Capability directory handles may be O_PATH handles, which are not
-    // accepted by fsync(2), so reopen the same directory as a readable fd.
-    let fd = openat(
-        directory.as_fd(),
-        ".",
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    fsync(fd)?;
+fn next_xattr_buffer_size(
+    current_size: usize,
+    queried_size: usize,
+    description: &str,
+) -> Result<usize> {
+    anyhow::ensure!(
+        queried_size <= XATTR_MAX_BUFFER_SIZE,
+        "{description} exceeds Linux's 64 KiB limit"
+    );
+    let geometric_size = current_size
+        .checked_mul(2)
+        .with_context(|| format!("{description} buffer size overflow"))?;
+    let next_size = queried_size.max(geometric_size);
+    anyhow::ensure!(
+        next_size <= XATTR_MAX_BUFFER_SIZE,
+        "{description} exceeds Linux's 64 KiB limit"
+    );
+    anyhow::ensure!(next_size > current_size, "{description} is too large");
+    Ok(next_size)
+}
+
+fn is_xattr_missing(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NODATA)
+}
+
+fn xattr_collection_error(error: anyhow::Error) -> anyhow::Error {
+    if error.chain().any(|cause| {
+        cause.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::OPNOTSUPP)
+    }) {
+        error.context(
+            "Filesystem does not support xattrs; xattrs are required for /etc reconciliation",
+        )
+    } else {
+        error
+    }
+}
+
+fn check_host_priority_backup_collision(
+    root_etc: &CapStdDir,
+    usr_etc: &CapStdDir,
+    host_etc: &CapStdDir,
+    expected: &HostPriorityEntry,
+    staged: &CapStdDir,
+    names: &mut BTreeSet<PathBuf>,
+) -> Result<bool> {
+    let path = &expected.path;
+    if !names.insert(path.to_path_buf()) {
+        return Err(preflight_conflict_error(
+            anyhow::anyhow!("Multiple displaced /etc entries map to backup path {path:?}"),
+            [path.to_path_buf()],
+            "backup_collision",
+        ));
+    }
+    let mut existed = false;
+    for (origin, tree) in [
+        (BackupSidecarOrigin::RootImage, root_etc),
+        (BackupSidecarOrigin::UsrImage, usr_etc),
+        (BackupSidecarOrigin::Host, host_etc),
+    ] {
+        if path_exists_nofollow(tree, path)? {
+            existed = true;
+            if !optional_entry_matches(tree, expected, staged)? {
+                return Err(preflight_conflict_error(
+                    BackupSidecarCollision {
+                        sidecar: path.to_path_buf(),
+                        origin,
+                    }
+                    .into(),
+                    [path.to_path_buf()],
+                    "backup_collision",
+                ));
+            }
+        }
+    }
+    Ok(existed)
+}
+
+fn check_backup_output_aliases(
+    operations: &[HostPriorityOperation],
+    directories: &[HostPriorityEntry],
+) -> Result<()> {
+    let output_paths = operations
+        .iter()
+        .map(|operation| operation.output.path.clone())
+        .chain(directories.iter().map(|entry| entry.path.clone()))
+        .collect::<BTreeSet<_>>();
+    for operation in operations {
+        if let Some(backup) = &operation.backup
+            && output_paths.contains(&backup.path)
+        {
+            return Err(preflight_conflict_error(
+                anyhow::anyhow!(
+                    "Backup path {:?} collides with a planned /etc output",
+                    backup.path
+                ),
+                [backup.path.clone()],
+                "backup_collision",
+            ));
+        }
+    }
     Ok(())
-}
-
-fn proc_fd_path(parent: &CapStdDir, name: &OsStr) -> PathBuf {
-    Path::new(&format!(
-        "/proc/self/fd/{}",
-        parent
-            .as_filelike_view::<std::fs::File>()
-            .as_fd()
-            .as_raw_fd()
-    ))
-    .join(name)
-}
-
-fn normalize_nsswitch_symlink_target(
-    target: &OsStr,
-    resolved: &[OsString],
-    description: &str,
-) -> Result<(Vec<OsString>, Vec<OsString>)> {
-    let target_bytes = target.as_bytes();
-    anyhow::ensure!(
-        !target_bytes.is_empty(),
-        "{description} has an empty symlink target"
-    );
-
-    let absolute = target_bytes.first() == Some(&b'/');
-    let target_bytes = if absolute {
-        target_bytes
-            .strip_prefix(b"/etc/")
-            .with_context(|| format!("{description} has an unsupported absolute symlink target"))?
-    } else {
-        target_bytes
-    };
-    anyhow::ensure!(
-        !target_bytes.is_empty(),
-        "{description} has an empty or invalid symlink target"
-    );
-
-    let mut components = Vec::new();
-    for part in target_bytes.split(|byte| *byte == b'/') {
-        anyhow::ensure!(
-            !part.is_empty(),
-            "{description} has an invalid empty symlink path component"
-        );
-        components.push(OsString::from_vec(part.to_vec()));
-    }
-
-    let mut base = resolved.to_vec();
-    if absolute {
-        base.clear();
-    } else {
-        // A relative symlink is interpreted from its containing directory.
-        base.pop();
-    }
-    Ok((base, components))
-}
-
-/// Select and inspect one path component using the immutable traversal
-/// snapshots. Host entries win at each hop, just as they do during planning.
-fn select_nsswitch_entry(
-    root_etc: &CapStdDir,
-    usr_etc: &CapStdDir,
-    host_etc: &CapStdDir,
-    image: &etc_merge::LayeredHostPriorityTree,
-    host_tree: &composefs_ctl::composefs::generic_tree::FileSystem<etc_merge::CustomMetadata>,
-    path: &Path,
-    description: &str,
-) -> Result<(
-    CapStdDir,
-    etc_merge::HostPriorityEntrySnapshot,
-    CapStdDir,
-    OsString,
-    cap_std_ext::cap_std::fs::Metadata,
-)> {
-    let host_expected = etc_merge::host_priority_entry_snapshot(host_tree, path);
-    let (source, expected) = if let Some(expected) = host_expected {
-        (host_etc, expected)
-    } else if let Some(layer) = image.layer(path) {
-        let expected = etc_merge::host_priority_entry_snapshot(image.tree(), path)
-            .with_context(|| format!("Image /etc/{path:?} disappeared after traversal"))?;
-        (image_layer_dir(Some(layer), root_etc, usr_etc)?, expected)
-    } else {
-        anyhow::bail!("{description} symlink target /etc/{path:?} is dangling");
-    };
-    let (parent, name) = open_parent_nofollow(source, path)
-        .with_context(|| format!("Opening selected /etc/{path:?} without following parents"))?;
-    let metadata = parent
-        .symlink_metadata_optional(&name)?
-        .with_context(|| format!("Selected /etc/{path:?} disappeared after traversal"))?;
-    Ok((source.try_clone()?, expected, parent, name, metadata))
-}
-
-fn read_regular_bytes(root: &CapStdDir, path: &Path) -> Result<Vec<u8>> {
-    let (parent, name) = open_parent_nofollow(root, path)?;
-    let fd = openat(
-        parent.as_filelike_view::<std::fs::File>().as_fd(),
-        name,
-        OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::RDONLY,
-        Mode::empty(),
-    )?;
-    let file = std::fs::File::from(fd);
-    let metadata = file.metadata()?;
-    anyhow::ensure!(metadata.is_file(), "Expected a regular file at {path:?}");
-    anyhow::ensure!(
-        metadata.len() <= MAX_ACCOUNT_FILE_BYTES,
-        "Account file /etc/{path:?} exceeds the {MAX_ACCOUNT_FILE_BYTES}-byte in-memory parsing limit"
-    );
-    let mut bytes = Vec::new();
-    file.take(MAX_ACCOUNT_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    anyhow::ensure!(
-        bytes.len() as u64 <= MAX_ACCOUNT_FILE_BYTES,
-        "Account file /etc/{path:?} exceeds the {MAX_ACCOUNT_FILE_BYTES}-byte in-memory parsing limit"
-    );
-    Ok(bytes)
-}
-
-fn effective_nsswitch_altfiles(
-    root_etc: &CapStdDir,
-    usr_etc: &CapStdDir,
-    host_etc: &CapStdDir,
-    image: &etc_merge::LayeredHostPriorityTree,
-    host_tree: &composefs_ctl::composefs::generic_tree::FileSystem<etc_merge::CustomMetadata>,
-) -> Result<(bool, bool)> {
-    let path = Path::new("nsswitch.conf");
-    if etc_merge::host_priority_entry_snapshot(host_tree, path).is_none()
-        && image.layer(path).is_none()
-    {
-        return Ok((false, false));
-    }
-    let config = read_nsswitch_config(
-        root_etc,
-        usr_etc,
-        host_etc,
-        image,
-        host_tree,
-        "effective /etc/nsswitch.conf",
-    )
-    .map_err(|error| {
-        let parse_failure = error
-            .chain()
-            .any(|cause| cause.downcast_ref::<NsswitchParseFailure>().is_some());
-        if parse_failure {
-            preflight_conflict_error(error, [path.to_path_buf()], "nsswitch_parse_error")
-        } else {
-            error
-        }
-    })?;
-    parse_nsswitch_altfiles(&config).map_err(|source| {
-        let source = anyhow::Error::new(NsswitchParseFailure { source });
-        preflight_conflict_error(source, [path.to_path_buf()], "nsswitch_parse_error")
-    })
-}
-
-fn read_nsswitch_config(
-    root_etc: &CapStdDir,
-    usr_etc: &CapStdDir,
-    host_etc: &CapStdDir,
-    image: &etc_merge::LayeredHostPriorityTree,
-    host_tree: &composefs_ctl::composefs::generic_tree::FileSystem<etc_merge::CustomMetadata>,
-    description: &str,
-) -> Result<String> {
-    const MAX_SYMLINKS: usize = 40;
-
-    enum PendingComponent {
-        Path(OsString),
-        FinishSymlink(PathBuf),
-    }
-
-    let mut pending =
-        std::collections::VecDeque::from([PendingComponent::Path(OsString::from("nsswitch.conf"))]);
-    let mut resolved = Vec::<OsString>::new();
-    let mut active_symlinks = BTreeSet::new();
-    let mut symlink_count = 0usize;
-
-    while let Some(next) = pending.pop_front() {
-        let component = match next {
-            PendingComponent::Path(component) => component,
-            PendingComponent::FinishSymlink(path) => {
-                active_symlinks.remove(&path);
-                continue;
-            }
-        };
-        if component == OsStr::new(".") {
-            continue;
-        }
-        if component == OsStr::new("..") {
-            anyhow::ensure!(
-                resolved.pop().is_some(),
-                "{description} symlink escapes the selected /etc capability"
-            );
-            continue;
-        }
-        anyhow::ensure!(
-            !component.is_empty() && !component.as_bytes().contains(&b'/'),
-            "{description} has an invalid path component"
-        );
-        resolved.push(component);
-        let path = resolved.iter().collect::<PathBuf>();
-
-        // Resolve every component against the immutable traversal snapshots,
-        // preferring the host tree exactly as reconciliation does. In
-        // particular, never let open_parent_nofollow implicitly follow a
-        // symlink in an ancestor directory.
-        let (source, expected, parent, name, metadata) = select_nsswitch_entry(
-            root_etc,
-            usr_etc,
-            host_etc,
-            image,
-            host_tree,
-            &path,
-            description,
-        )?;
-        if metadata.is_symlink() {
-            symlink_count += 1;
-            anyhow::ensure!(
-                symlink_count <= MAX_SYMLINKS,
-                "{description} has an excessively deep symlink chain"
-            );
-            anyhow::ensure!(
-                active_symlinks.insert(path.clone()),
-                "{description} contains a symlink cycle at /etc/{path:?}"
-            );
-            let target =
-                OsString::from_vec(rustix::fs::readlinkat(&parent, &name, vec![])?.into_bytes());
-            anyhow::ensure!(
-                expected.symlink_target.as_ref() == Some(&target),
-                "Symlink /etc/{path:?} changed after traversal"
-            );
-            let (base, target_components) =
-                normalize_nsswitch_symlink_target(&target, &resolved, description)?;
-            resolved = base;
-            pending.push_front(PendingComponent::FinishSymlink(path));
-            for part in target_components.into_iter().rev() {
-                pending.push_front(PendingComponent::Path(part));
-            }
-            continue;
-        }
-
-        let is_final = !pending
-            .iter()
-            .any(|component| matches!(component, PendingComponent::Path(_)));
-        if is_final {
-            anyhow::ensure!(metadata.is_file(), "{description} is not a regular file");
-            anyhow::ensure!(
-                expected.symlink_target.is_none(),
-                "Entry /etc/{path:?} changed type after traversal"
-            );
-            let expected_digest = expected
-                .content_sha256
-                .as_deref()
-                .context("Final nsswitch.conf target has no content fingerprint")?;
-            let bytes = read_regular_bytes(&source, &path)?;
-            let digest = hex::encode(openssl::sha::sha256(&bytes));
-            anyhow::ensure!(
-                expected_digest == digest,
-                "{description} target /etc/{path:?} changed after traversal"
-            );
-            return String::from_utf8(bytes)
-                .map_err(|source| {
-                    anyhow::Error::new(NsswitchParseFailure {
-                        source: source.into(),
-                    })
-                })
-                .with_context(|| format!("{description} is not UTF-8"));
-        }
-
-        anyhow::ensure!(
-            metadata.is_dir(),
-            "{description} has a non-directory parent at /etc/{path:?}"
-        );
-        anyhow::ensure!(
-            expected.content_sha256.is_none() && expected.symlink_target.is_none(),
-            "Entry /etc/{path:?} changed type after traversal"
-        );
-    }
-
-    anyhow::bail!("{description} symlink target does not resolve to a regular file")
-}
-
-fn traverse_preflight_trees(
-    root_etc: &CapStdDir,
-    usr_etc: &CapStdDir,
-    host_etc: &CapStdDir,
-    context: &'static str,
-) -> Result<(
-    etc_merge::LayeredHostPriorityTree,
-    composefs_ctl::composefs::generic_tree::FileSystem<etc_merge::CustomMetadata>,
-)> {
-    etc_merge::traverse_etc_host_priority_layered(root_etc, usr_etc, host_etc).map_err(|error| {
-        let unsupported_path = error
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<etc_merge::UnsupportedInodeType>())
-            .map(|unsupported| unsupported.path.clone());
-        let error = error.context(context);
-        match unsupported_path {
-            Some(path) => preflight_conflict_error(error, [path], "unsupported_inode_type"),
-            None => error,
-        }
-    })
-}
-
-/// Treat an inaccessible generated path as a conflict when an ancestor cannot
-/// be traversed without following a symlink or through a non-directory. Other
-/// errors remain errors during preflight, and are not exposed in audit output.
-fn generated_path_conflict(root: &CapStdDir, path: &Path) -> Result<bool> {
-    match path_exists_nofollow(root, path) {
-        Ok(exists) => Ok(exists),
-        Err(error) if is_inaccessible_ancestor(&error) => Ok(true),
-        Err(error) => Err(error),
-    }
-}
-
-fn is_inaccessible_ancestor(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
-            io.kind() == std::io::ErrorKind::NotADirectory || io.raw_os_error() == Some(libc::ELOOP)
-        }) || cause
-            .downcast_ref::<rustix::io::Errno>()
-            .is_some_and(|errno| {
-                *errno == rustix::io::Errno::LOOP || *errno == rustix::io::Errno::NOTDIR
-            })
-    })
-}
-
-fn read_account_files(
-    root: &CapStdDir,
-    expected: &std::collections::BTreeMap<PathBuf, Option<etc_merge::HostPriorityEntrySnapshot>>,
-) -> Result<AccountFiles> {
-    let read = |name: &str| -> Result<Option<String>> {
-        let path = Path::new(name);
-        let Some(metadata) = root.symlink_metadata_optional(path)? else {
-            anyhow::ensure!(
-                expected.get(path).is_none() || expected.get(path).is_some_and(Option::is_none),
-                "/etc/{name} disappeared after host-priority traversal"
-            );
-            return Ok(None);
-        };
-        anyhow::ensure!(metadata.is_file(), "/etc/{name} is not a regular file");
-        let bytes = read_regular_bytes(root, path)?;
-        let fingerprint = expected
-            .get(path)
-            .and_then(Option::as_ref)
-            .with_context(|| format!("/etc/{name} appeared after host-priority traversal"))?;
-        let sha256 = hex::encode(openssl::sha::sha256(&bytes));
-        anyhow::ensure!(
-            fingerprint.content_sha256.as_deref() == Some(sha256.as_str()),
-            "/etc/{name} data changed after host-priority traversal"
-        );
-        Ok(Some(
-            String::from_utf8(bytes).with_context(|| format!("/etc/{name} is not UTF-8"))?,
-        ))
-    };
-    let passwd = read("passwd")?.unwrap_or_default();
-    let group = read("group")?.unwrap_or_default();
-    let shadow = read("shadow")?;
-    let gshadow = read("gshadow")?;
-    Ok(AccountFiles {
-        passwd,
-        group,
-        shadow,
-        gshadow,
-    })
-}
-
-fn read_layered_account_files(
-    root_etc: &CapStdDir,
-    usr_etc: &CapStdDir,
-    image: &etc_merge::LayeredHostPriorityTree,
-    expected: &std::collections::BTreeMap<PathBuf, Option<etc_merge::HostPriorityEntrySnapshot>>,
-) -> Result<AccountFiles> {
-    let read = |name: &str| -> Result<Option<String>> {
-        let path = Path::new(name);
-        let Some(layer) = image.layer(path) else {
-            anyhow::ensure!(
-                expected.get(path).is_none() || expected.get(path).is_some_and(Option::is_none),
-                "/etc/{name} disappeared after host-priority traversal"
-            );
-            return Ok(None);
-        };
-        let root = match layer {
-            etc_merge::ImageEtcLayer::RootEtc => root_etc,
-            etc_merge::ImageEtcLayer::UsrEtc => usr_etc,
-        };
-        let metadata = root
-            .symlink_metadata_optional(path)?
-            .with_context(|| format!("Image /etc/{name} disappeared after traversal"))?;
-        anyhow::ensure!(metadata.is_file(), "/etc/{name} is not a regular file");
-        let bytes = read_regular_bytes(root, path)?;
-        let fingerprint = expected
-            .get(path)
-            .and_then(Option::as_ref)
-            .with_context(|| format!("Image /etc/{name} appeared after traversal"))?;
-        let sha256 = hex::encode(openssl::sha::sha256(&bytes));
-        anyhow::ensure!(
-            fingerprint.content_sha256.as_deref() == Some(sha256.as_str()),
-            "Image /etc/{name} data changed after host-priority traversal"
-        );
-        Ok(Some(String::from_utf8(bytes).with_context(|| {
-            format!("Image /etc/{name} is not UTF-8")
-        })?))
-    };
-    let passwd = read("passwd")?.unwrap_or_default();
-    let group = read("group")?.unwrap_or_default();
-    let shadow = read("shadow")?;
-    let gshadow = read("gshadow")?;
-    Ok(AccountFiles {
-        passwd,
-        group,
-        shadow,
-        gshadow,
-    })
-}
-
-fn read_optional_nofollow_utf8(
-    root: &CapStdDir,
-    path: &Path,
-    description: &str,
-    account_path: &'static str,
-) -> Result<Option<String>> {
-    if !path_exists_nofollow(root, path)? {
-        return Ok(None);
-    }
-    let (parent, name) = open_parent_nofollow(root, path)?;
-    let fd = openat(
-        parent.as_filelike_view::<std::fs::File>().as_fd(),
-        &name,
-        OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::RDONLY,
-        Mode::empty(),
-    )?;
-    let mut file = std::fs::File::from(fd);
-    anyhow::ensure!(
-        file.metadata()?.is_file(),
-        "{description} is not a regular file"
-    );
-    let metadata = file.metadata()?;
-    let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(MAX_ACCOUNT_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    let after_read = file.metadata()?;
-    anyhow::ensure!(
-        metadata.dev() == after_read.dev()
-            && metadata.ino() == after_read.ino()
-            && metadata.len() == after_read.len()
-            && metadata.mtime() == after_read.mtime()
-            && metadata.mtime_nsec() == after_read.mtime_nsec(),
-        "{description} changed while being read"
-    );
-    let current_path_metadata = parent.symlink_metadata_optional(&name)?;
-    anyhow::ensure!(
-        current_path_metadata
-            .as_ref()
-            .is_some_and(|current| current.is_file()
-                && current.dev() == metadata.dev()
-                && current.ino() == metadata.ino()),
-        "{description} changed while being read"
-    );
-    if metadata.len() > MAX_ACCOUNT_FILE_BYTES || bytes.len() as u64 > MAX_ACCOUNT_FILE_BYTES {
-        return Err(AltfilesAccountDataFailure {
-            account_path,
-            reason: "exceeds the in-memory parsing limit",
-        }
-        .into());
-    }
-    String::from_utf8(bytes).map(Some).map_err(|_| {
-        AltfilesAccountDataFailure {
-            account_path,
-            reason: "is not UTF-8",
-        }
-        .into()
-    })
 }
 
 fn stage_account_output(
@@ -4075,187 +4126,141 @@ fn entry_sha256(entry: &HostPriorityEntry) -> Result<String> {
     }
 }
 
-fn parse_nsswitch_altfiles(config: &str) -> Result<(bool, bool)> {
-    let mut passwd = None;
-    let mut group = None;
-    for (index, raw) in config.lines().enumerate() {
-        let line = raw.split_once('#').map_or(raw, |(before, _)| before).trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some((database, sources)) = line.split_once(':') else {
-            let first = line.split_ascii_whitespace().next().unwrap_or_default();
-            if matches!(first, "passwd" | "group") {
-                anyhow::bail!("Malformed nsswitch.conf database line {}", index + 1);
-            }
-            continue;
-        };
-        let database = database.trim();
-        let relevant = match database {
-            "passwd" => Some(&mut passwd),
-            "group" => Some(&mut group),
-            _ => {
-                let first = database.split_ascii_whitespace().next().unwrap_or_default();
-                anyhow::ensure!(
-                    !matches!(first, "passwd" | "group"),
-                    "Malformed nsswitch.conf database line {}",
-                    index + 1
-                );
-                continue;
-            }
-        };
-        anyhow::ensure!(
-            !sources.contains(':'),
-            "Malformed nsswitch.conf database line {}",
-            index + 1
-        );
-        let uses_altfiles = parse_nsswitch_sources(sources)
-            .with_context(|| format!("Malformed nsswitch.conf database line {}", index + 1))?;
-        let slot = relevant.expect("relevant NSS database");
-        anyhow::ensure!(
-            slot.replace(uses_altfiles).is_none(),
-            "Duplicate nsswitch.conf database line {}",
-            index + 1
-        );
-    }
-    Ok((passwd.unwrap_or(false), group.unwrap_or(false)))
+fn read_regular_bytes(root: &CapStdDir, path: &Path) -> Result<Vec<u8>> {
+    let (parent, name) = open_parent_nofollow(root, path)?;
+    let fd = openat(
+        parent.as_filelike_view::<std::fs::File>().as_fd(),
+        name,
+        OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::RDONLY,
+        Mode::empty(),
+    )?;
+    let file = std::fs::File::from(fd);
+    let metadata = file.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "Expected a regular file at {path:?}");
+    anyhow::ensure!(
+        metadata.len() <= MAX_ACCOUNT_FILE_BYTES,
+        "Account file /etc/{path:?} exceeds the {MAX_ACCOUNT_FILE_BYTES}-byte in-memory parsing limit"
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_ACCOUNT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_ACCOUNT_FILE_BYTES,
+        "Account file /etc/{path:?} exceeds the {MAX_ACCOUNT_FILE_BYTES}-byte in-memory parsing limit"
+    );
+    Ok(bytes)
 }
 
-fn parse_nsswitch_sources(sources: &str) -> Result<bool> {
-    let mut source_count = 0usize;
-    let mut uses_altfiles = false;
-    let mut token = String::new();
-    let mut in_action = false;
-    let mut action = String::new();
-
-    let finish_source = |token: &mut String, source_count: &mut usize, uses_altfiles: &mut bool| {
-        if !token.is_empty() {
-            *source_count += 1;
-            *uses_altfiles |= token == "altfiles";
-            token.clear();
+fn open_parent_nofollow(root: &CapStdDir, path: &Path) -> Result<(CapStdDir, OsString)> {
+    let name = path
+        .file_name()
+        .context("Reconciliation path has no final component")?
+        .to_os_string();
+    let mut parent = root.try_clone()?;
+    if let Some(parent_path) = path.parent() {
+        for component in parent_path.components() {
+            let std::path::Component::Normal(component) = component else {
+                anyhow::bail!("Non-canonical reconciliation path {path:?}");
+            };
+            parent = open_child_dir_nofollow(&parent, component)
+                .with_context(|| format!("Opening /etc parent in {path:?}"))?;
         }
+    }
+    Ok((parent, name))
+}
+
+fn path_exists_nofollow(root: &CapStdDir, path: &Path) -> Result<bool> {
+    let (parent, name) = match open_parent_nofollow(root, path) {
+        Ok(parent) => parent,
+        Err(error) if is_not_found(&error) => return Ok(false),
+        Err(error) => return Err(error),
     };
-
-    for character in sources.chars() {
-        if in_action {
-            match character {
-                '[' => anyhow::bail!("nested NSS action clause"),
-                ']' => {
-                    validate_nss_action(&action)?;
-                    in_action = false;
-                }
-                value if value.is_whitespace() => action.push(' '),
-                value => action.push(value),
-            }
-            continue;
-        }
-        match character {
-            '[' => {
-                finish_source(&mut token, &mut source_count, &mut uses_altfiles);
-                in_action = true;
-                action.clear();
-            }
-            ']' | ':' => anyhow::bail!("unexpected delimiter in NSS source list"),
-            value if value.is_whitespace() => {
-                finish_source(&mut token, &mut source_count, &mut uses_altfiles)
-            }
-            value => token.push(value),
-        }
-    }
-    anyhow::ensure!(!in_action, "unterminated NSS action clause");
-    finish_source(&mut token, &mut source_count, &mut uses_altfiles);
-    anyhow::ensure!(source_count > 0, "empty NSS source list");
-    Ok(uses_altfiles)
+    Ok(parent.symlink_metadata_optional(name)?.is_some())
 }
 
-fn validate_nss_action(action: &str) -> Result<()> {
-    let directives = action.split_ascii_whitespace().collect::<Vec<_>>();
-    anyhow::ensure!(!directives.is_empty(), "empty NSS action clause");
-    for directive in directives {
-        let Some((status, action)) = directive.split_once('=') else {
-            anyhow::bail!("malformed NSS action directive");
-        };
-        let status = status.strip_prefix('!').unwrap_or(status);
-        anyhow::ensure!(
-            ["SUCCESS", "NOTFOUND", "UNAVAIL", "TRYAGAIN"]
-                .iter()
-                .any(|valid| status.eq_ignore_ascii_case(valid)),
-            "unknown NSS action status"
-        );
-        anyhow::ensure!(
-            ["return", "continue", "merge"]
-                .iter()
-                .any(|valid| action.eq_ignore_ascii_case(valid)),
-            "unknown NSS action"
-        );
+/// Treat an inaccessible generated path as a conflict when an ancestor cannot
+/// be traversed without following a symlink or through a non-directory. Other
+/// errors remain errors during preflight, and are not exposed in audit output.
+fn generated_path_conflict(root: &CapStdDir, path: &Path) -> Result<bool> {
+    match path_exists_nofollow(root, path) {
+        Ok(exists) => Ok(exists),
+        Err(error) if is_inaccessible_ancestor(&error) => Ok(true),
+        Err(error) => Err(error),
     }
+}
+
+fn is_inaccessible_ancestor(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            io.kind() == std::io::ErrorKind::NotADirectory || io.raw_os_error() == Some(libc::ELOOP)
+        }) || cause
+            .downcast_ref::<rustix::io::Errno>()
+            .is_some_and(|errno| {
+                *errno == rustix::io::Errno::LOOP || *errno == rustix::io::Errno::NOTDIR
+            })
+    })
+}
+
+fn read_nofollow_xattrs(
+    parent: &CapStdDir,
+    name: &OsStr,
+) -> Result<std::collections::BTreeMap<OsString, Vec<u8>>> {
+    let path = proc_fd_path(parent, name);
+    read_fd_xattrs_with(
+        |buffer| llistxattr(&path, buffer),
+        |attr_name, buffer| lgetxattr(&path, attr_name, buffer),
+    )
+}
+
+fn create_staged_regular(stage: &CapStdDir, path: &Path) -> Result<std::fs::File> {
+    let fd = openat(
+        stage.as_fd(),
+        path,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::from_raw_mode(0o600),
+    )?;
+    Ok(std::fs::File::from(fd))
+}
+
+fn copy_and_hash(reader: &mut impl Read, writer: &mut impl Write) -> Result<String> {
+    let mut hasher = openssl::sha::Sha256::new();
+    let mut buffer = [0; STAGING_IO_BUFFER_SIZE];
+    loop {
+        let size = reader.read(&mut buffer)?;
+        if size == 0 {
+            break;
+        }
+        hasher.update(&buffer[..size]);
+        writer.write_all(&buffer[..size])?;
+    }
+    Ok(hex::encode(hasher.finish()))
+}
+
+fn fsync_directory(directory: &CapStdDir) -> Result<()> {
+    // Sync the containing directory after namespace changes. This does not
+    // make the multi-path transaction crash-atomic; regular file data and
+    // metadata are synced separately, while symlink metadata has no fd to sync.
+    // Capability directory handles may be O_PATH handles, which are not
+    // accepted by fsync(2), so reopen the same directory as a readable fd.
+    let fd = openat(
+        directory.as_fd(),
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    fsync(fd)?;
     Ok(())
 }
 
-fn check_host_priority_backup_collision(
-    root_etc: &CapStdDir,
-    usr_etc: &CapStdDir,
-    host_etc: &CapStdDir,
-    expected: &HostPriorityEntry,
-    staged: &CapStdDir,
-    names: &mut BTreeSet<PathBuf>,
-) -> Result<bool> {
-    let path = &expected.path;
-    if !names.insert(path.to_path_buf()) {
-        return Err(preflight_conflict_error(
-            anyhow::anyhow!("Multiple displaced /etc entries map to backup path {path:?}"),
-            [path.to_path_buf()],
-            "backup_collision",
-        ));
-    }
-    let mut existed = false;
-    for (origin, tree) in [
-        (BackupSidecarOrigin::RootImage, root_etc),
-        (BackupSidecarOrigin::UsrImage, usr_etc),
-        (BackupSidecarOrigin::Host, host_etc),
-    ] {
-        if path_exists_nofollow(tree, path)? {
-            existed = true;
-            if !optional_entry_matches(tree, expected, staged)? {
-                return Err(preflight_conflict_error(
-                    BackupSidecarCollision {
-                        sidecar: path.to_path_buf(),
-                        origin,
-                    }
-                    .into(),
-                    [path.to_path_buf()],
-                    "backup_collision",
-                ));
-            }
-        }
-    }
-    Ok(existed)
-}
-
-fn check_backup_output_aliases(
-    operations: &[HostPriorityOperation],
-    directories: &[HostPriorityEntry],
-) -> Result<()> {
-    let output_paths = operations
-        .iter()
-        .map(|operation| operation.output.path.clone())
-        .chain(directories.iter().map(|entry| entry.path.clone()))
-        .collect::<BTreeSet<_>>();
-    for operation in operations {
-        if let Some(backup) = &operation.backup
-            && output_paths.contains(&backup.path)
-        {
-            return Err(preflight_conflict_error(
-                anyhow::anyhow!(
-                    "Backup path {:?} collides with a planned /etc output",
-                    backup.path
-                ),
-                [backup.path.clone()],
-                "backup_collision",
-            ));
-        }
-    }
-    Ok(())
+fn proc_fd_path(parent: &CapStdDir, name: &OsStr) -> PathBuf {
+    Path::new(&format!(
+        "/proc/self/fd/{}",
+        parent
+            .as_filelike_view::<std::fs::File>()
+            .as_fd()
+            .as_raw_fd()
+    ))
+    .join(name)
 }
 
 fn entry_payload_eq(
@@ -4315,143 +4320,544 @@ fn entry_metadata_eq_all(left: &HostPriorityEntry, right: &HostPriorityEntry) ->
         && left.xattrs == right.xattrs
 }
 
-#[cfg(test)]
-fn set_entry_metadata(root: &CapStdDir, entry: &HostPriorityEntry) -> Result<()> {
-    let (parent, name) = open_parent_nofollow(root, &entry.path)?;
-    set_entry_metadata_in_parent(&parent, &name, entry)
+/// Apply a staged host-priority reconciliation. Each leaf is published by
+/// same-directory rename; if any write, metadata operation, or SELinux label
+/// fails, only paths changed by this reconciliation are rolled back.
+pub(crate) fn merge_etc_host_priority(
+    preflight: &EtcHostPriorityPreflight,
+    deployment: &CapStdDir,
+    deploy_etc: &CapStdDir,
+    selinux_enabled: bool,
+) -> Result<()> {
+    let mut label_ops = LsmHostPriorityLabelOps::new(deployment);
+    merge_etc_host_priority_with_label_ops(preflight, deploy_etc, selinux_enabled, &mut label_ops)
 }
 
-fn set_entry_metadata_in_parent(
-    parent: &CapStdDir,
-    name: &OsStr,
-    entry: &HostPriorityEntry,
-) -> Result<()> {
-    chownat(
-        parent,
-        name,
-        Some(Uid::from_raw(entry.uid)),
-        Some(Gid::from_raw(entry.gid)),
-        AtFlags::SYMLINK_NOFOLLOW,
-    )?;
-    let xattr_path = proc_fd_path(parent, name);
-    if !matches!(&entry.kind, HostPriorityEntryKind::Symlink { .. }) {
-        parent.set_permissions(name, Permissions::from_mode(entry.mode))?;
-    }
-    let actual_xattrs = read_nofollow_xattrs(parent, name)?;
-    for attr in actual_xattrs
-        .keys()
-        .filter(|attr| attr.as_bytes() != b"security.selinux" && !entry.xattrs.contains_key(*attr))
-    {
-        lremovexattr(&xattr_path, attr).with_context(|| {
-            format!("Removing inherited xattr {attr:?} on /etc/{:?}", entry.path)
-        })?;
-    }
-    for (attr, value) in &entry.xattrs {
-        if attr.as_bytes() == b"security.selinux" {
-            continue;
+/// Label operations are isolated from transaction orchestration so tests can
+/// exercise the exact production decision and rollback paths without relying
+/// on the host's SELinux policy or labels.
+trait HostPriorityLabelOps {
+    fn prepare(&mut self) -> Result<()>;
+    fn require_label(&mut self, root: &CapStdDir, path: &Path) -> Result<Vec<u8>>;
+    fn relabel(&mut self, root: &CapStdDir, path: &Path) -> Result<()>;
+    fn read_label(&mut self, root: &CapStdDir, path: &Path) -> Result<Option<Vec<u8>>>;
+    fn restore_label(&mut self, root: &CapStdDir, path: &Path, label: Option<&[u8]>) -> Result<()>;
+}
+
+/// The policy is loaded lazily at the same point the apply transaction has
+/// published outputs and preserved labels, matching production's prior timing.
+struct LsmHostPriorityLabelOps<'a> {
+    deployment: &'a CapStdDir,
+    policy: Option<ostree_ext::ostree::SePolicy>,
+}
+
+impl<'a> LsmHostPriorityLabelOps<'a> {
+    fn new(deployment: &'a CapStdDir) -> Self {
+        Self {
+            deployment,
+            policy: None,
         }
-        lsetxattr(&xattr_path, attr, value, XattrFlags::empty())
-            .with_context(|| format!("Setting xattr {attr:?} on /etc/{:?}", entry.path))?;
     }
-    anyhow::ensure!(
-        xattrs_equal_ignoring_selinux(&read_nofollow_xattrs(parent, name)?, &entry.xattrs),
-        "/etc entry {:?} has unexpected non-SELinux xattrs after normalization",
-        entry.path
-    );
+
+    fn policy(&mut self) -> Result<&ostree_ext::ostree::SePolicy> {
+        if self.policy.is_none() {
+            self.policy = Some(
+                crate::lsm::new_sepolicy_at(self.deployment)?.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "SELinux is enabled, but the new deployment has no SELinux policy"
+                    )
+                })?,
+            );
+        }
+        Ok(self.policy.as_ref().expect("policy initialized"))
+    }
+}
+
+impl HostPriorityLabelOps for LsmHostPriorityLabelOps<'_> {
+    fn prepare(&mut self) -> Result<()> {
+        self.policy().map(|_| ())
+    }
+
+    fn require_label(&mut self, root: &CapStdDir, path: &Path) -> Result<Vec<u8>> {
+        let relpath = camino::Utf8Path::from_path(path)
+            .ok_or_else(|| anyhow::anyhow!("Non-UTF-8 planned /etc path: {path:?}"))?;
+        let (parent, name) = open_parent_nofollow(root, path)?;
+        let metadata = parent
+            .symlink_metadata(&name)
+            .with_context(|| format!("Reading reconciled /etc path {path:?}"))?;
+        let policy_path = camino::Utf8Path::new("/etc").join(relpath);
+        Ok(
+            crate::lsm::require_label(self.policy()?, &policy_path, metadata.mode())?
+                .as_bytes()
+                .to_vec(),
+        )
+    }
+
+    fn relabel(&mut self, root: &CapStdDir, path: &Path) -> Result<()> {
+        let relpath = camino::Utf8Path::from_path(path)
+            .ok_or_else(|| anyhow::anyhow!("Non-UTF-8 planned /etc path: {path:?}"))?;
+        let (parent, name) = open_parent_nofollow(root, path)?;
+        let metadata = parent
+            .symlink_metadata(&name)
+            .with_context(|| format!("Reading reconciled /etc path {path:?}"))?;
+        let policy_path = camino::Utf8Path::new("/etc").join(relpath);
+        let label = crate::lsm::require_label(self.policy()?, &policy_path, metadata.mode())?;
+        // SELinux labeling has no fd-based operation for symlinks. Keep the
+        // path-based lsetxattr nofollow operation anchored to the already-opened
+        // and validated parent, so replacing an ancestor cannot redirect it.
+        lsetxattr(
+            proc_fd_path(&parent, &name),
+            "security.selinux",
+            label.as_bytes(),
+            XattrFlags::empty(),
+        )?;
+        Ok(())
+    }
+
+    fn read_label(&mut self, root: &CapStdDir, path: &Path) -> Result<Option<Vec<u8>>> {
+        let (parent, name) = open_parent_nofollow(root, path)?;
+        Ok(read_nofollow_xattrs(&parent, &name)?.remove(OsStr::new("security.selinux")))
+    }
+
+    fn restore_label(&mut self, root: &CapStdDir, path: &Path, label: Option<&[u8]>) -> Result<()> {
+        let (parent, name) = open_parent_nofollow(root, path)?;
+        let path = proc_fd_path(&parent, &name);
+        match label {
+            Some(label) => lsetxattr(&path, "security.selinux", label, XattrFlags::empty())?,
+            None => match lremovexattr(&path, "security.selinux") {
+                Ok(()) | Err(rustix::io::Errno::NODATA) => {}
+                Err(error) => return Err(error.into()),
+            },
+        }
+        Ok(())
+    }
+}
+
+fn merge_etc_host_priority_with_label_ops(
+    preflight: &EtcHostPriorityPreflight,
+    deploy_etc: &CapStdDir,
+    selinux_enabled: bool,
+    label_ops: &mut dyn HostPriorityLabelOps,
+) -> Result<()> {
+    // Transaction journal: `applied` records published winner content and the
+    // displaced leaves retained under undo names; `created_backups` records new
+    // digest sidecars. `CreatedNow` directories are owned by this attempt,
+    // `Resumable` directories match a prior interrupted attempt, and `Shared`
+    // directories remain untouched. `touched_labels` are relabeled, while
+    // `preserved_labels` hold target-owned labels that must survive rollback.
+    // Rollback restores contents and removes attempt-owned paths first, then
+    // restores preserved labels against the restored entries.
+    let mut created_directories = Vec::<HostPriorityEntry>::new();
+    let mut resumable_directories = Vec::<HostPriorityEntry>::new();
+    let mut applied = Vec::<AppliedHostPriorityPath>::new();
+    let mut created_backups = Vec::<HostPriorityEntry>::new();
+    let mut preserved_labels = Vec::<(HostPriorityEntry, Option<Vec<u8>>)>::new();
+    let mut touched_labels = BTreeSet::new();
+    let result = (|| {
+        // Publish planned directories only after their metadata is normalized,
+        // so a crash cannot leave an ambiguous temporary-permission directory.
+        for directory in &preflight.directories {
+            match ensure_host_priority_directory(deploy_etc, directory, &mut created_directories)? {
+                HostPriorityDirectoryState::CreatedNow => {
+                    touched_labels.insert(directory.path.clone());
+                }
+                HostPriorityDirectoryState::Resumable => {
+                    resumable_directories.push(directory.clone());
+                    touched_labels.insert(directory.path.clone());
+                }
+                HostPriorityDirectoryState::Shared => {}
+            }
+        }
+
+        for operation in &preflight.operations {
+            apply_host_priority_operation(
+                &preflight.staged_etc,
+                deploy_etc,
+                operation,
+                &mut applied,
+                &mut created_backups,
+            )?;
+            if let Some(backup) = &operation.backup {
+                // A reusable sidecar's SELinux label belongs to the target
+                // policy, not to the displaced image leaf. Reconcile it even
+                // when the winner was already published by an earlier attempt.
+                touched_labels.insert(backup.path.clone());
+            }
+            // Outputs are always reconciled against the target policy, including
+            // entries already published by an interrupted earlier attempt.
+            touched_labels.insert(operation.output.path.clone());
+        }
+
+        if selinux_enabled && !preflight.labels.is_empty() {
+            // Relabeling a verified pre-existing output or reusable backup can
+            // mutate its target-owned label. Save those labels so a later failure
+            // can restore them after content rollback.
+            let mut preserved_paths = BTreeSet::new();
+            for operation in &preflight.operations {
+                let output_was_created = applied.iter().any(|applied_path| match applied_path {
+                    AppliedHostPriorityPath::Added(output)
+                    | AppliedHostPriorityPath::Replaced { output, .. } => {
+                        output.path == operation.output.path
+                    }
+                });
+                let mut entries = Vec::new();
+                if !output_was_created {
+                    entries.push(&operation.output);
+                }
+                if let Some(backup) = &operation.backup {
+                    let backup_was_created = created_backups
+                        .iter()
+                        .any(|created| created.path == backup.path);
+                    if !backup_was_created {
+                        entries.push(backup);
+                    }
+                }
+                for entry in entries {
+                    if !touched_labels.contains(&entry.path)
+                        || !preserved_paths.insert(entry.path.clone())
+                    {
+                        continue;
+                    }
+                    let label = label_ops
+                        .read_label(deploy_etc, &entry.path)
+                        .map_err(|error| {
+                            classify_host_priority_apply_failure(
+                                error,
+                                &entry.path,
+                                HostPriorityApplyFailureCode::SelinuxLabelConflict,
+                            )
+                        })?;
+                    preserved_labels.push((entry.clone(), label));
+                }
+            }
+
+            // A published directory with matching planned metadata can be a
+            // previous attempt's work. Its existing SELinux label must be
+            // restored if relabeling fails.
+            for directory in &resumable_directories {
+                if !touched_labels.contains(&directory.path)
+                    || !preserved_paths.insert(directory.path.clone())
+                {
+                    continue;
+                }
+                if !optional_entry_matches(deploy_etc, directory, &preflight.staged_etc)? {
+                    let error = anyhow::anyhow!(
+                        "Resumable directory {:?} changed before SELinux relabeling",
+                        directory.path
+                    );
+                    return Err(classify_host_priority_apply_failure(
+                        error,
+                        &directory.path,
+                        HostPriorityApplyFailureCode::PlannedEntryConflict,
+                    ));
+                }
+                let label = label_ops
+                    .read_label(deploy_etc, &directory.path)
+                    .map_err(|error| {
+                        classify_host_priority_apply_failure(
+                            error,
+                            &directory.path,
+                            HostPriorityApplyFailureCode::SelinuxLabelConflict,
+                        )
+                    })?;
+                preserved_labels.push((directory.clone(), label));
+            }
+
+            label_ops.prepare()?;
+            for (path, _) in &preflight.labels {
+                let expected = label_ops.require_label(deploy_etc, path).map_err(|error| {
+                    classify_host_priority_apply_failure(
+                        error,
+                        path,
+                        HostPriorityApplyFailureCode::SelinuxLabelConflict,
+                    )
+                })?;
+                if touched_labels.contains(path) {
+                    label_ops
+                        .relabel(deploy_etc, path)
+                        .with_context(|| {
+                            format!("SELinux labeling of reconciled /etc path {path:?}")
+                        })
+                        .map_err(|error| {
+                            classify_host_priority_apply_failure(
+                                error,
+                                path,
+                                HostPriorityApplyFailureCode::SelinuxLabelConflict,
+                            )
+                        })?;
+                } else {
+                    let label = label_ops.read_label(deploy_etc, path).map_err(|error| {
+                        classify_host_priority_apply_failure(
+                            error,
+                            path,
+                            HostPriorityApplyFailureCode::SelinuxLabelConflict,
+                        )
+                    })?;
+                    if !selinux_label_matches(label.as_deref(), &expected) {
+                        let error = anyhow::anyhow!(
+                            "Existing reconciled /etc path {path:?} does not have its verified target SELinux label"
+                        );
+                        return Err(classify_host_priority_apply_failure(
+                            error,
+                            path,
+                            HostPriorityApplyFailureCode::SelinuxLabelConflict,
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        let mut cleanup_failures = rollback_host_priority_paths(
+            deploy_etc,
+            &preflight.staged_etc,
+            &applied,
+            &created_backups,
+            &created_directories,
+        );
+        cleanup_failures.extend(restore_host_priority_labels(
+            label_ops,
+            deploy_etc,
+            &preflight.staged_etc,
+            &preserved_labels,
+        ));
+        let diagnostic = if cleanup_failures.is_empty() {
+            "all changes were rolled back".to_owned()
+        } else {
+            format!(
+                "rollback/label restoration incomplete: {}",
+                cleanup_failures
+                    .iter()
+                    .map(|failure| format!("{:?}: {}", failure.path, failure.diagnostic))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
+        return Err(anyhow::Error::new(HostPriorityApplyTransactionFailure {
+            cleanup_failures,
+            diagnostic,
+            source: error,
+        }));
+    }
+
+    // The undo names are retained until every operation and label has
+    // succeeded, then removed. Once committed, a stale undo entry is safer than
+    // reporting failure after some originals have already been discarded.
+    for applied_path in &applied {
+        if let AppliedHostPriorityPath::Replaced {
+            output,
+            displaced,
+            undo_name,
+        } = applied_path
+        {
+            let cleanup = (|| -> Result<()> {
+                let (parent, _) = open_parent_nofollow(deploy_etc, &output.path)?;
+                let undo_name = undo_name
+                    .file_name()
+                    .context("Rollback path has no filename")?;
+                anyhow::ensure!(
+                    entry_matches_in_parent(&parent, undo_name, displaced, &preflight.staged_etc)?,
+                    "Undo entry for {:?} changed before commit cleanup",
+                    output.path
+                );
+                parent.remove_file(undo_name)?;
+                Ok(())
+            })();
+            if let Err(error) = cleanup {
+                tracing::warn!(
+                    "Unable to remove committed /etc undo entry for {:?}: {error:#}",
+                    output.path
+                );
+            }
+        }
+    }
+    println!("  /etc host-priority reconciliation complete.");
     Ok(())
 }
 
-fn create_temporary_entry(
-    staged: &CapStdDir,
-    parent: &CapStdDir,
-    temp_name: &OsStr,
-    entry: &HostPriorityEntry,
-) -> Result<()> {
-    create_temporary_entry_with_sync(staged, parent, temp_name, entry, |file| {
-        file.sync_all()?;
-        Ok(())
+fn selinux_label_matches(actual: Option<&[u8]>, expected: &[u8]) -> bool {
+    actual.is_some_and(|actual| {
+        // The kernel may expose the security context with its terminating NUL,
+        // while ostree's policy API returns the same context without it.
+        actual == expected || actual.strip_suffix(&[0]) == Some(expected)
     })
 }
 
-fn create_temporary_entry_with_sync(
+fn restore_host_priority_labels(
+    label_ops: &mut dyn HostPriorityLabelOps,
+    destination: &CapStdDir,
     staged: &CapStdDir,
-    parent: &CapStdDir,
-    temp_name: &OsStr,
-    entry: &HostPriorityEntry,
-    mut sync_file: impl FnMut(&std::fs::File) -> Result<()>,
-) -> Result<()> {
-    let result = (|| {
-        let mut regular_file = None;
-        match &entry.kind {
-            HostPriorityEntryKind::Directory => {
-                anyhow::bail!("Cannot publish a directory as a leaf")
-            }
-            HostPriorityEntryKind::Regular { staged_path, .. } => {
-                let mut source = staged.open(staged_path)?;
-                let fd = openat(
-                    parent.as_fd(),
-                    temp_name,
-                    OFlags::WRONLY
-                        | OFlags::CREATE
-                        | OFlags::EXCL
-                        | OFlags::CLOEXEC
-                        | OFlags::NOFOLLOW,
-                    Mode::from_raw_mode(0o600),
-                )?;
-                let mut target = std::fs::File::from(fd);
-                std::io::copy(&mut source, &mut target)?;
-                sync_file(&target)?;
-                regular_file = Some(target);
-            }
-            HostPriorityEntryKind::Symlink { target, .. } => {
-                symlinkat(target, parent, temp_name)?;
-            }
-        }
-        set_entry_metadata_in_parent(parent, temp_name, entry).and_then(|()| {
+    labels: &[(HostPriorityEntry, Option<Vec<u8>>)],
+) -> Vec<HostPriorityCleanupFailure> {
+    let mut failures = Vec::new();
+    for (entry, original_label) in labels.iter().rev() {
+        let result = (|| -> Result<()> {
+            let (parent, name) = open_parent_nofollow(destination, &entry.path)?;
             anyhow::ensure!(
-                entry_matches_in_parent(parent, temp_name, entry, staged)?,
-                "Temporary /etc entry {:?} does not match its staged metadata or content",
+                entry_matches_in_parent(&parent, &name, entry, staged)?,
+                "Pre-existing path {:?} changed before label restoration",
                 entry.path
             );
-            if let Some(file) = regular_file.as_ref() {
-                // Sync normalized regular-file metadata before publication.
-                // Symlink metadata has no equivalent file descriptor to sync,
-                // so this does not make symlink metadata durable.
-                sync_file(file).context("Synchronizing temporary /etc entry metadata")?;
+            let current_label = label_ops.read_label(destination, &entry.path)?;
+            if current_label.as_deref() == original_label.as_deref() {
+                return Ok(());
             }
-            Ok(())
-        })
-    })();
-    if let Err(error) = result {
-        let _ = remove_entry(parent, temp_name, entry);
-        return Err(error);
+            label_ops.restore_label(destination, &entry.path, original_label.as_deref())
+        })();
+        if let Err(error) = result {
+            failures.push(HostPriorityCleanupFailure {
+                path: entry.path.clone(),
+                code: "label_restoration_failed",
+                diagnostic: format!("SELinux label restoration failed: {error:#}"),
+            });
+        }
     }
-    Ok(())
+    failures
+}
+
+#[derive(Debug)]
+enum AppliedHostPriorityPath {
+    Added(HostPriorityEntry),
+    Replaced {
+        output: HostPriorityEntry,
+        displaced: HostPriorityEntry,
+        undo_name: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostPriorityDirectoryState {
+    CreatedNow,
+    Resumable,
+    Shared,
 }
 
 static NEXT_HOST_PRIORITY_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
-fn unique_host_priority_name(basename: &OsStr, purpose: &str) -> Result<OsString> {
-    for _ in 0..100 {
-        let id = NEXT_HOST_PRIORITY_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let name = OsString::from(format!(
-            ".bootc-etc-{purpose}.{}.{}.{}",
-            std::process::id(),
-            Uuid::new_v4(),
-            id
-        ));
-        if &name != basename {
-            return Ok(name);
+fn apply_host_priority_operation(
+    staged: &CapStdDir,
+    destination: &CapStdDir,
+    operation: &HostPriorityOperation,
+    applied: &mut Vec<AppliedHostPriorityPath>,
+    created_backups: &mut Vec<HostPriorityEntry>,
+) -> Result<()> {
+    let output = &operation.output;
+    let current = optional_entry_matches(destination, output, staged)?;
+    if current {
+        if let Some(backup) = &operation.backup {
+            if !optional_entry_matches(destination, backup, staged)? {
+                let error = anyhow::anyhow!(
+                    "Completed output {:?} has no identical verified backup {:?}",
+                    output.path,
+                    backup.path
+                );
+                return Err(classify_host_priority_apply_failure(
+                    error,
+                    &backup.path,
+                    HostPriorityApplyFailureCode::PlannedEntryConflict,
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    let original_matches = match &operation.displaced {
+        Some(original) => optional_entry_matches(destination, original, staged)?,
+        None => false,
+    };
+    match (&operation.displaced, original_matches) {
+        (None, _) => {}
+        (Some(_), true) => {}
+        (Some(_), false) => {
+            let error = anyhow::anyhow!(
+                "Existing /etc path {:?} is neither the planned image leaf nor the host winner",
+                output.path
+            );
+            return Err(classify_host_priority_apply_failure(
+                error,
+                &output.path,
+                HostPriorityApplyFailureCode::PlannedEntryConflict,
+            ));
         }
     }
-    anyhow::bail!("Unable to allocate a unique /etc staging name")
-}
 
-fn remove_entry(parent: &CapStdDir, name: &OsStr, entry: &HostPriorityEntry) -> Result<()> {
-    if matches!(&entry.kind, HostPriorityEntryKind::Directory) {
-        parent.remove_dir(name)?;
+    if let Some(backup) = &operation.backup {
+        if !optional_entry_matches(destination, backup, staged)? {
+            ensure_entry_absent(destination, &backup.path)?;
+            publish_new_entry(staged, destination, backup, created_backups)?;
+        }
+    }
+
+    let (parent, name) = open_parent_nofollow(destination, &output.path)?;
+    let temp_name = unique_host_priority_name(&name, "stage")?;
+    create_temporary_entry(staged, &parent, &temp_name, output)?;
+
+    if let Some(original) = &operation.displaced {
+        match entry_matches_in_parent(&parent, &name, original, staged) {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = remove_entry(&parent, &temp_name, output);
+                let error =
+                    anyhow::anyhow!("Image leaf {:?} changed before replacement", output.path);
+                return Err(classify_host_priority_apply_failure(
+                    error,
+                    &output.path,
+                    HostPriorityApplyFailureCode::PlannedEntryConflict,
+                ));
+            }
+            Err(error) => {
+                let _ = remove_entry(&parent, &temp_name, output);
+                return Err(error).context("Verifying displaced image leaf before replacement");
+            }
+        }
+        let undo_name = output
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(""))
+            .join(&temp_name);
+        exchange_host_priority_entry_journaled(
+            &parent,
+            &temp_name,
+            &name,
+            output,
+            original,
+            staged,
+            |parent, temp_name, name| {
+                renameat_with(parent, temp_name, parent, name, RenameFlags::EXCHANGE)?;
+                Ok(())
+            },
+            |_, _| Ok(()),
+            |exchanged| {
+                if exchanged {
+                    applied.push(AppliedHostPriorityPath::Replaced {
+                        output: output.clone(),
+                        displaced: original.clone(),
+                        undo_name: undo_name.clone(),
+                    });
+                } else {
+                    let removed = applied.pop();
+                    debug_assert!(matches!(
+                        removed,
+                        Some(AppliedHostPriorityPath::Replaced { ref output, .. })
+                            if output.path == operation.output.path
+                    ));
+                }
+            },
+        )?;
     } else {
-        parent.remove_file(name)?;
+        if let Err(error) =
+            renameat_with(&parent, &temp_name, &parent, &name, RenameFlags::NOREPLACE)
+        {
+            let _ = remove_entry(&parent, &temp_name, output);
+            return Err(error).with_context(|| {
+                format!("Publishing host-priority /etc addition {:?}", output.path)
+            });
+        }
+        applied.push(AppliedHostPriorityPath::Added(output.clone()));
+        fsync_directory(&parent).context("Synchronizing published host-priority /etc addition")?;
     }
     Ok(())
 }
@@ -4620,193 +5026,6 @@ fn exchange_host_priority_entry_journaled_with_sync_and_cleanup(
     Ok(())
 }
 
-/// Label operations are isolated from transaction orchestration so tests can
-/// exercise the exact production decision and rollback paths without relying
-/// on the host's SELinux policy or labels.
-trait HostPriorityLabelOps {
-    fn prepare(&mut self) -> Result<()>;
-    fn require_label(&mut self, root: &CapStdDir, path: &Path) -> Result<Vec<u8>>;
-    fn relabel(&mut self, root: &CapStdDir, path: &Path) -> Result<()>;
-    fn read_label(&mut self, root: &CapStdDir, path: &Path) -> Result<Option<Vec<u8>>>;
-    fn restore_label(&mut self, root: &CapStdDir, path: &Path, label: Option<&[u8]>) -> Result<()>;
-}
-
-#[derive(Debug)]
-enum AppliedHostPriorityPath {
-    Added(HostPriorityEntry),
-    Replaced {
-        output: HostPriorityEntry,
-        displaced: HostPriorityEntry,
-        undo_name: PathBuf,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HostPriorityDirectoryState {
-    CreatedNow,
-    Resumable,
-    Shared,
-}
-
-fn selinux_label_matches(actual: Option<&[u8]>, expected: &[u8]) -> bool {
-    actual.is_some_and(|actual| {
-        // The kernel may expose the security context with its terminating NUL,
-        // while ostree's policy API returns the same context without it.
-        actual == expected || actual.strip_suffix(&[0]) == Some(expected)
-    })
-}
-
-fn restore_host_priority_labels(
-    label_ops: &mut dyn HostPriorityLabelOps,
-    destination: &CapStdDir,
-    staged: &CapStdDir,
-    labels: &[(HostPriorityEntry, Option<Vec<u8>>)],
-) -> Vec<HostPriorityCleanupFailure> {
-    let mut failures = Vec::new();
-    for (entry, original_label) in labels.iter().rev() {
-        let result = (|| -> Result<()> {
-            let (parent, name) = open_parent_nofollow(destination, &entry.path)?;
-            anyhow::ensure!(
-                entry_matches_in_parent(&parent, &name, entry, staged)?,
-                "Pre-existing path {:?} changed before label restoration",
-                entry.path
-            );
-            let current_label = label_ops.read_label(destination, &entry.path)?;
-            if current_label.as_deref() == original_label.as_deref() {
-                return Ok(());
-            }
-            label_ops.restore_label(destination, &entry.path, original_label.as_deref())
-        })();
-        if let Err(error) = result {
-            failures.push(HostPriorityCleanupFailure {
-                path: entry.path.clone(),
-                code: "label_restoration_failed",
-                diagnostic: format!("SELinux label restoration failed: {error:#}"),
-            });
-        }
-    }
-    failures
-}
-
-fn rollback_host_priority_paths(
-    destination: &CapStdDir,
-    staged: &CapStdDir,
-    applied: &[AppliedHostPriorityPath],
-    backups: &[HostPriorityEntry],
-    directories: &[HostPriorityEntry],
-) -> Vec<HostPriorityCleanupFailure> {
-    let mut failures = Vec::new();
-    for path in applied.iter().rev() {
-        let result = (|| -> Result<()> {
-            match path {
-                AppliedHostPriorityPath::Added(output) => {
-                    anyhow::ensure!(
-                        optional_entry_matches(destination, output, staged)?,
-                        "Added output {:?} changed before rollback",
-                        output.path
-                    );
-                    let (parent, name) = open_parent_nofollow(destination, &output.path)?;
-                    parent.remove_file(name)?;
-                    fsync_directory(&parent)?;
-                }
-                AppliedHostPriorityPath::Replaced {
-                    output,
-                    displaced,
-                    undo_name,
-                } => {
-                    let (parent, name) = open_parent_nofollow(destination, &output.path)?;
-                    let undo = undo_name
-                        .file_name()
-                        .context("Rollback path has no filename")?;
-                    anyhow::ensure!(
-                        entry_matches_in_parent(&parent, &name, output, staged)?
-                            && entry_matches_in_parent(&parent, undo, displaced, staged)?,
-                        "Replacement or undo entry for {:?} changed before rollback",
-                        output.path
-                    );
-                    renameat_with(&parent, undo, &parent, &name, RenameFlags::EXCHANGE)?;
-                    fsync_directory(&parent)?;
-                    parent.remove_file(undo)?;
-                    fsync_directory(&parent)?;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let output = match path {
-                AppliedHostPriorityPath::Added(output)
-                | AppliedHostPriorityPath::Replaced { output, .. } => output,
-            };
-            failures.push(HostPriorityCleanupFailure {
-                path: output.path.clone(),
-                code: "rollback_failed",
-                diagnostic: format!("content rollback failed: {error:#}"),
-            });
-        }
-    }
-    for backup in backups.iter().rev() {
-        match open_parent_nofollow(destination, &backup.path) {
-            Ok((parent, name)) => match entry_matches_in_parent(&parent, &name, backup, staged) {
-                Ok(true) => {
-                    if let Err(error) = parent.remove_file(name) {
-                        failures.push(HostPriorityCleanupFailure {
-                            path: backup.path.clone(),
-                            code: "rollback_failed",
-                            diagnostic: format!("removing created backup failed: {error:#}"),
-                        });
-                    } else if let Err(error) = fsync_directory(&parent) {
-                        failures.push(HostPriorityCleanupFailure {
-                            path: backup.path.clone(),
-                            code: "rollback_failed",
-                            diagnostic: format!("syncing created backup removal failed: {error:#}"),
-                        });
-                    }
-                }
-                Ok(false) => failures.push(HostPriorityCleanupFailure {
-                    path: backup.path.clone(),
-                    code: "rollback_failed",
-                    diagnostic: "created backup changed before rollback".to_owned(),
-                }),
-                Err(error) => failures.push(HostPriorityCleanupFailure {
-                    path: backup.path.clone(),
-                    code: "rollback_failed",
-                    diagnostic: format!("checking created backup failed: {error:#}"),
-                }),
-            },
-            Err(error) => failures.push(HostPriorityCleanupFailure {
-                path: backup.path.clone(),
-                code: "rollback_failed",
-                diagnostic: format!("opening created backup parent failed: {error:#}"),
-            }),
-        }
-    }
-    for directory in directories.iter().rev() {
-        match open_parent_nofollow(destination, &directory.path) {
-            Ok((parent, name)) => {
-                if let Err(error) = parent.remove_dir(name) {
-                    failures.push(HostPriorityCleanupFailure {
-                        path: directory.path.clone(),
-                        code: "rollback_failed",
-                        diagnostic: format!("removing created directory failed: {error:#}"),
-                    });
-                } else if let Err(error) = fsync_directory(&parent) {
-                    failures.push(HostPriorityCleanupFailure {
-                        path: directory.path.clone(),
-                        code: "rollback_failed",
-                        diagnostic: format!("syncing created directory removal failed: {error:#}"),
-                    });
-                }
-            }
-            Err(error) => failures.push(HostPriorityCleanupFailure {
-                path: directory.path.clone(),
-                code: "rollback_failed",
-                diagnostic: format!("opening created directory parent failed: {error:#}"),
-            }),
-        }
-    }
-    failures
-}
-
 fn ensure_host_priority_directory(
     root: &CapStdDir,
     entry: &HostPriorityEntry,
@@ -4957,8 +5176,6 @@ fn ensure_entry_absent(root: &CapStdDir, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn apply_host_priority_operation(
-    staged: &CapStdDir,
     destination: &CapStdDir,
     operation: &HostPriorityOperation,
     applied: &mut Vec<AppliedHostPriorityPath>,
@@ -5083,8 +5300,6 @@ fn apply_host_priority_operation(
     Ok(())
 }
 
-fn merge_etc_host_priority_with_label_ops(
-    preflight: &EtcHostPriorityPreflight,
     deploy_etc: &CapStdDir,
     selinux_enabled: bool,
     label_ops: &mut dyn HostPriorityLabelOps,
@@ -5335,92 +5550,14 @@ struct LsmHostPriorityLabelOps<'a> {
 }
 
 impl<'a> LsmHostPriorityLabelOps<'a> {
-    fn new(deployment: &'a CapStdDir) -> Self {
-        Self {
-            deployment,
-            policy: None,
-        }
-    }
-
-    fn policy(&mut self) -> Result<&ostree_ext::ostree::SePolicy> {
-        if self.policy.is_none() {
-            self.policy = Some(
-                crate::lsm::new_sepolicy_at(self.deployment)?.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "SELinux is enabled, but the new deployment has no SELinux policy"
-                    )
-                })?,
-            );
-        }
-        Ok(self.policy.as_ref().expect("policy initialized"))
-    }
 }
 
 impl HostPriorityLabelOps for LsmHostPriorityLabelOps<'_> {
-    fn prepare(&mut self) -> Result<()> {
-        self.policy().map(|_| ())
-    }
-
-    fn require_label(&mut self, root: &CapStdDir, path: &Path) -> Result<Vec<u8>> {
-        let relpath = camino::Utf8Path::from_path(path)
-            .ok_or_else(|| anyhow::anyhow!("Non-UTF-8 planned /etc path: {path:?}"))?;
-        let (parent, name) = open_parent_nofollow(root, path)?;
-        let metadata = parent
-            .symlink_metadata(&name)
-            .with_context(|| format!("Reading reconciled /etc path {path:?}"))?;
-        let policy_path = camino::Utf8Path::new("/etc").join(relpath);
-        Ok(
-            crate::lsm::require_label(self.policy()?, &policy_path, metadata.mode())?
-                .as_bytes()
-                .to_vec(),
-        )
-    }
-
-    fn relabel(&mut self, root: &CapStdDir, path: &Path) -> Result<()> {
-        let relpath = camino::Utf8Path::from_path(path)
-            .ok_or_else(|| anyhow::anyhow!("Non-UTF-8 planned /etc path: {path:?}"))?;
-        let (parent, name) = open_parent_nofollow(root, path)?;
-        let metadata = parent
-            .symlink_metadata(&name)
-            .with_context(|| format!("Reading reconciled /etc path {path:?}"))?;
-        let policy_path = camino::Utf8Path::new("/etc").join(relpath);
-        let label = crate::lsm::require_label(self.policy()?, &policy_path, metadata.mode())?;
-        // SELinux labeling has no fd-based operation for symlinks. Keep the
-        // path-based lsetxattr nofollow operation anchored to the already-opened
-        // and validated parent, so replacing an ancestor cannot redirect it.
-        lsetxattr(
-            proc_fd_path(&parent, &name),
-            "security.selinux",
-            label.as_bytes(),
-            XattrFlags::empty(),
-        )?;
-        Ok(())
-    }
-
-    fn read_label(&mut self, root: &CapStdDir, path: &Path) -> Result<Option<Vec<u8>>> {
-        let (parent, name) = open_parent_nofollow(root, path)?;
-        Ok(read_nofollow_xattrs(&parent, &name)?.remove(OsStr::new("security.selinux")))
-    }
-
-    fn restore_label(&mut self, root: &CapStdDir, path: &Path, label: Option<&[u8]>) -> Result<()> {
-        let (parent, name) = open_parent_nofollow(root, path)?;
-        let path = proc_fd_path(&parent, &name);
-        match label {
-            Some(label) => lsetxattr(&path, "security.selinux", label, XattrFlags::empty())?,
-            None => match lremovexattr(&path, "security.selinux") {
-                Ok(()) | Err(rustix::io::Errno::NODATA) => {}
-                Err(error) => return Err(error.into()),
-            },
-        }
-        Ok(())
-    }
 }
 
 /// Apply a staged host-priority reconciliation. Each leaf is published by
 /// same-directory rename; if any write, metadata operation, or SELinux label
 /// fails, only paths changed by this reconciliation are rolled back.
-pub(crate) fn merge_etc_host_priority(
-    preflight: &EtcHostPriorityPreflight,
     deployment: &CapStdDir,
     deploy_etc: &CapStdDir,
     selinux_enabled: bool,
@@ -5499,6 +5636,161 @@ fn xattrs_equal_ignoring_selinux(
             .iter()
             .filter(|(name, _)| name.as_bytes() != b"security.selinux"))
 }
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+fn unique_host_priority_name(basename: &OsStr, purpose: &str) -> Result<OsString> {
+    for _ in 0..100 {
+        let id = NEXT_HOST_PRIORITY_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let name = OsString::from(format!(
+            ".bootc-etc-{purpose}.{}.{}.{}",
+            std::process::id(),
+            Uuid::new_v4(),
+            id
+        ));
+        if &name != basename {
+            return Ok(name);
+        }
+    }
+    anyhow::bail!("Unable to allocate a unique /etc staging name")
+}
+
+fn remove_entry(parent: &CapStdDir, name: &OsStr, entry: &HostPriorityEntry) -> Result<()> {
+    if matches!(&entry.kind, HostPriorityEntryKind::Directory) {
+        parent.remove_dir(name)?;
+    } else {
+        parent.remove_file(name)?;
+    }
+    Ok(())
+}
+
+fn rollback_host_priority_paths(
+    destination: &CapStdDir,
+    staged: &CapStdDir,
+    applied: &[AppliedHostPriorityPath],
+    backups: &[HostPriorityEntry],
+    directories: &[HostPriorityEntry],
+) -> Vec<HostPriorityCleanupFailure> {
+    let mut failures = Vec::new();
+    for path in applied.iter().rev() {
+        let result = (|| -> Result<()> {
+            match path {
+                AppliedHostPriorityPath::Added(output) => {
+                    anyhow::ensure!(
+                        optional_entry_matches(destination, output, staged)?,
+                        "Added output {:?} changed before rollback",
+                        output.path
+                    );
+                    let (parent, name) = open_parent_nofollow(destination, &output.path)?;
+                    parent.remove_file(name)?;
+                    fsync_directory(&parent)?;
+                }
+                AppliedHostPriorityPath::Replaced {
+                    output,
+                    displaced,
+                    undo_name,
+                } => {
+                    let (parent, name) = open_parent_nofollow(destination, &output.path)?;
+                    let undo = undo_name
+                        .file_name()
+                        .context("Rollback path has no filename")?;
+                    anyhow::ensure!(
+                        entry_matches_in_parent(&parent, &name, output, staged)?
+                            && entry_matches_in_parent(&parent, undo, displaced, staged)?,
+                        "Replacement or undo entry for {:?} changed before rollback",
+                        output.path
+                    );
+                    renameat_with(&parent, undo, &parent, &name, RenameFlags::EXCHANGE)?;
+                    fsync_directory(&parent)?;
+                    parent.remove_file(undo)?;
+                    fsync_directory(&parent)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let output = match path {
+                AppliedHostPriorityPath::Added(output)
+                | AppliedHostPriorityPath::Replaced { output, .. } => output,
+            };
+            failures.push(HostPriorityCleanupFailure {
+                path: output.path.clone(),
+                code: "rollback_failed",
+                diagnostic: format!("content rollback failed: {error:#}"),
+            });
+        }
+    }
+    for backup in backups.iter().rev() {
+        match open_parent_nofollow(destination, &backup.path) {
+            Ok((parent, name)) => match entry_matches_in_parent(&parent, &name, backup, staged) {
+                Ok(true) => {
+                    if let Err(error) = parent.remove_file(name) {
+                        failures.push(HostPriorityCleanupFailure {
+                            path: backup.path.clone(),
+                            code: "rollback_failed",
+                            diagnostic: format!("removing created backup failed: {error:#}"),
+                        });
+                    } else if let Err(error) = fsync_directory(&parent) {
+                        failures.push(HostPriorityCleanupFailure {
+                            path: backup.path.clone(),
+                            code: "rollback_failed",
+                            diagnostic: format!("syncing created backup removal failed: {error:#}"),
+                        });
+                    }
+                }
+                Ok(false) => failures.push(HostPriorityCleanupFailure {
+                    path: backup.path.clone(),
+                    code: "rollback_failed",
+                    diagnostic: "created backup changed before rollback".to_owned(),
+                }),
+                Err(error) => failures.push(HostPriorityCleanupFailure {
+                    path: backup.path.clone(),
+                    code: "rollback_failed",
+                    diagnostic: format!("checking created backup failed: {error:#}"),
+                }),
+            },
+            Err(error) => failures.push(HostPriorityCleanupFailure {
+                path: backup.path.clone(),
+                code: "rollback_failed",
+                diagnostic: format!("opening created backup parent failed: {error:#}"),
+            }),
+        }
+    }
+    for directory in directories.iter().rev() {
+        match open_parent_nofollow(destination, &directory.path) {
+            Ok((parent, name)) => {
+                if let Err(error) = parent.remove_dir(name) {
+                    failures.push(HostPriorityCleanupFailure {
+                        path: directory.path.clone(),
+                        code: "rollback_failed",
+                        diagnostic: format!("removing created directory failed: {error:#}"),
+                    });
+                } else if let Err(error) = fsync_directory(&parent) {
+                    failures.push(HostPriorityCleanupFailure {
+                        path: directory.path.clone(),
+                        code: "rollback_failed",
+                        diagnostic: format!("syncing created directory removal failed: {error:#}"),
+                    });
+                }
+            }
+            Err(error) => failures.push(HostPriorityCleanupFailure {
+                path: directory.path.clone(),
+                code: "rollback_failed",
+                diagnostic: format!("opening created directory parent failed: {error:#}"),
+            }),
+        }
+    }
+    failures
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
 
 #[cfg(test)]
 mod preserve_var_tests {
@@ -9651,3 +9943,4 @@ mod tests {
         Ok(())
     }
 }
+
