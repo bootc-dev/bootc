@@ -72,8 +72,6 @@
 //! boot changes, and conflicts prevent changes to the new deployment's `/etc`.
 //!
 
-#![allow(dead_code, unused_imports)] // Remove as the migration layers are wired.
-
 mod mountinfo;
 
 use std::os::unix::fs::MetadataExt as UnixMetadataExt;

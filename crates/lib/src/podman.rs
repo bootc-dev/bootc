@@ -37,7 +37,6 @@ pub(crate) fn imageid_to_digest(imgid: &str) -> Result<String> {
 }
 
 /// Given an image ID, return its manifest digest from an image-only inspection.
-#[allow(dead_code)]
 fn imageid_to_image_digest(imgid: &str) -> Result<String> {
     use bootc_utils::CommandRunExt;
     let o: Vec<Inspect> = crate::install::run_in_host_mountns(bootc_utils::podman_bin())?
@@ -115,14 +114,12 @@ fn path_through_pid1_root(path: &Utf8Path) -> Result<Utf8PathBuf> {
 /// The host-side image mount is retained only while its installer-namespace
 /// clone is in use. Call [`Self::unmount`] to report cleanup failures; `Drop`
 /// retries cleanup on every early-return path.
-#[allow(dead_code)]
 pub(crate) struct MountedImage {
     image_id: String,
     mount: Option<bootc_mount::tempmount::TempMount>,
     podman_mounted: bool,
 }
 
-#[allow(dead_code)]
 impl MountedImage {
     /// Verify the recorded image identity, mount it in the host mount
     /// namespace, and clone that mount into the current namespace.
