@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, ensure};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Wrap narrative text in manual sections without changing the website source.
 pub(super) fn markdown(
@@ -90,6 +90,8 @@ pub(super) fn adapt_markdown(body: &str) -> Result<String> {
 }
 
 fn flowchart_as_text(diagram: &str) -> Result<String> {
+    // This adapter handles edge-per-line flowcharts only. Standalone node
+    // declarations and other Mermaid constructs must fail rather than vanish.
     let mut lines = diagram
         .lines()
         .map(str::trim)
@@ -100,31 +102,179 @@ fn flowchart_as_text(diagram: &str) -> Result<String> {
             .is_some_and(|line| line.starts_with("flowchart ")),
         "Only Mermaid flowcharts have a terminal representation"
     );
-    let mut text = String::from("Connected components:\n\n");
+    let lines: Vec<_> = lines.collect();
+    let mut labels = BTreeMap::new();
+    for edge in &lines {
+        let (source, target) = if let Some((source, rest)) = split_outside_node_label(edge, "-. ") {
+            let (label, target) = split_outside_node_label(rest, " .->")
+                .context("Unsupported Mermaid dotted edge: {edge}")?;
+            ensure!(!label.trim().is_empty(), "Unsupported Mermaid edge: {edge}");
+            (source, target)
+        } else if let Some((source, rest)) = split_outside_node_label(edge, "-->") {
+            let target = if let Some(labelled) = rest.strip_prefix('|') {
+                let (label, target) = labelled
+                    .split_once('|')
+                    .context("Unsupported Mermaid branch label: {edge}")?;
+                ensure!(!label.trim().is_empty(), "Unsupported Mermaid edge: {edge}");
+                target
+            } else {
+                rest
+            };
+            (source, target)
+        } else {
+            continue;
+        };
+        for node in [source, target] {
+            let (id, label) = node_parts(node)?;
+            if let Some(label) = label {
+                labels.insert(id, label);
+            }
+        }
+    }
+
+    let mut text = String::from("Edges and connections:\n\n");
     for edge in lines {
-        let nodes: Vec<_> = edge
-            .split("---")
-            .map(|node| {
-                let node = node.trim();
-                if let Some((_, label)) = node.split_once("[\"") {
-                    label.strip_suffix("\"]").map(str::to_string)
-                } else if !node.is_empty()
-                    && node
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/'))
-                {
-                    Some(node.to_string())
-                } else {
-                    None
-                }
-            })
-            .collect::<Option<_>>()
-            .context("Unsupported Mermaid node syntax")?;
-        ensure!(nodes.len() >= 2, "Unsupported Mermaid edge: {edge}");
-        text.push_str(&format!("- {}\n", nodes.join(" — ")));
+        if let Some((source, rest)) = split_outside_node_label(edge, "-. ") {
+            let (label, target) = split_outside_node_label(rest, " .->")
+                .context("Unsupported Mermaid dotted edge: {edge}")?;
+            ensure!(
+                !label.trim().is_empty(),
+                "Unsupported Mermaid dotted edge: {edge}"
+            );
+            text.push_str(&format!(
+                "- {} -. {} .-> {}\n",
+                node_label(source, &labels)?,
+                label.trim(),
+                node_label(target, &labels)?
+            ));
+        } else if let Some((source, rest)) = split_outside_node_label(edge, "-->") {
+            let (branch, target) = if let Some(labelled) = rest.strip_prefix('|') {
+                let (label, target) = labelled
+                    .split_once('|')
+                    .context("Unsupported Mermaid branch label: {edge}")?;
+                ensure!(!label.trim().is_empty(), "Unsupported Mermaid edge: {edge}");
+                (Some(label.trim()), target)
+            } else {
+                (None, rest)
+            };
+            let source = node_label(source, &labels)?;
+            let target = node_label(target, &labels)?;
+            match branch {
+                Some(label) => text.push_str(&format!("- {source} --{label}--> {target}\n")),
+                None => text.push_str(&format!("- {source} --> {target}\n")),
+            }
+        } else if let Some(parts) = split_all_outside_node_labels(edge, "---") {
+            let nodes: Vec<_> = parts
+                .into_iter()
+                .map(legacy_node_label)
+                .collect::<Option<_>>()
+                .context("Unsupported Mermaid node syntax")?;
+            ensure!(nodes.len() >= 2, "Unsupported Mermaid edge: {edge}");
+            text.push_str(&format!("- {}\n", nodes.join(" — ")));
+        } else {
+            anyhow::bail!("Unsupported Mermaid edge: {edge}");
+        }
     }
     text.push('\n');
     Ok(text)
+}
+
+// Mermaid node labels may contain connector-like text. Only recognize edge
+// tokens after leaving a supported square- or curly-bracket node label.
+fn split_outside_node_label<'a>(line: &'a str, token: &str) -> Option<(&'a str, &'a str)> {
+    let index = outside_node_label_tokens(line, token).into_iter().next()?;
+    Some((&line[..index], &line[index + token.len()..]))
+}
+
+fn split_all_outside_node_labels<'a>(line: &'a str, token: &str) -> Option<Vec<&'a str>> {
+    let indices = outside_node_label_tokens(line, token);
+    if indices.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(indices.len() + 1);
+    let mut start = 0;
+    for index in indices {
+        parts.push(&line[start..index]);
+        start = index + token.len();
+    }
+    parts.push(&line[start..]);
+    Some(parts)
+}
+
+fn outside_node_label_tokens(line: &str, token: &str) -> Vec<usize> {
+    let mut closing = None;
+    let mut quoted = false;
+    let mut in_branch_label = false;
+    let mut indices = Vec::new();
+    for (index, character) in line.char_indices() {
+        if let Some(end) = closing {
+            if character == '"' {
+                quoted = !quoted;
+            } else if !quoted && character == end {
+                closing = None;
+            }
+            continue;
+        }
+        if character == '|' {
+            in_branch_label = !in_branch_label;
+            continue;
+        }
+        if in_branch_label {
+            continue;
+        }
+        match character {
+            '[' => closing = Some(']'),
+            '{' => closing = Some('}'),
+            _ if line[index..].starts_with(token) => indices.push(index),
+            _ => (),
+        }
+    }
+    indices
+}
+
+fn legacy_node_label(node: &str) -> Option<String> {
+    let node = node.trim();
+    if let Some((_, label)) = node.split_once("[\"") {
+        label.strip_suffix("\"]").map(str::to_string)
+    } else if !node.is_empty()
+        && node
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/'))
+    {
+        Some(node.to_string())
+    } else {
+        None
+    }
+}
+
+fn node_parts(node: &str) -> Result<(String, Option<String>)> {
+    let node = node.trim();
+    let id_end = node
+        .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '/'))
+        .unwrap_or(node.len());
+    let (id, label) = node.split_at(id_end);
+    ensure!(!id.is_empty(), "Unsupported Mermaid node syntax: {node}");
+    if label.is_empty() {
+        return Ok((id.to_string(), None));
+    }
+    let label = if let Some(label) = label.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        label
+    } else if let Some(label) = label.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        label
+    } else {
+        anyhow::bail!("Unsupported Mermaid node syntax: {node}");
+    };
+    let label = label
+        .strip_prefix('"')
+        .and_then(|label| label.strip_suffix('"'))
+        .unwrap_or(label);
+    ensure!(!label.is_empty(), "Unsupported Mermaid node syntax: {node}");
+    Ok((id.to_string(), Some(label.to_string())))
+}
+
+fn node_label(node: &str, labels: &BTreeMap<String, String>) -> Result<String> {
+    let (id, label) = node_parts(node)?;
+    Ok(label.or_else(|| labels.get(&id).cloned()).unwrap_or(id))
 }
 
 #[cfg(test)]
@@ -150,10 +300,40 @@ mod tests {
         assert_eq!(adapt_markdown(example).unwrap(), example);
         for bad in [
             "```mermaid\nsequenceDiagram\nA->>B: hello\n```\n",
-            "```mermaid\nflowchart TD\nA --> B\n```\n",
+            "```mermaid\nflowchart TD\nA -->|label B\n```\n",
             "```mermaid\nflowchart TD\nA --- B\n",
+            "```mermaid\nflowchart TD\nA -. label -> B\n```\n",
+            "```mermaid\nflowchart TD\nA ==> B\n```\n",
+            "```mermaid\nflowchart TD\nX[Optional]\n```\n",
         ] {
             assert!(adapt_markdown(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn flowcharts_preserve_direction_and_branch_labels() {
+        let input = "```mermaid\nflowchart TD\nA[Install] --> B{Compatible?}\nB -->|No| X[Reject options]\nB -->|Yes| C[Mount image]\nC -. per-path rules .-> S{Path case}\n```\n";
+        let output = adapt_markdown(input).unwrap();
+        assert!(output.contains("Edges and connections:"));
+        for expected in [
+            "- Install --> Compatible?",
+            "- Compatible? --No--> Reject options",
+            "- Compatible? --Yes--> Mount image",
+            "- Mount image -. per-path rules .-> Path case",
+        ] {
+            assert!(
+                output.contains(expected),
+                "missing {expected:?} in:\n{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn connector_like_text_in_node_labels_is_not_an_edge() {
+        let input =
+            "```mermaid\nflowchart TD\nA[\"Install --> before reboot\"] --> B[Ready]\n```\n";
+        let output = adapt_markdown(input).unwrap();
+        assert!(output.contains("- Install --> before reboot --> Ready"));
+        assert!(output.contains("Edges and connections:"));
     }
 }
