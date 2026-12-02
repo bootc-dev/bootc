@@ -10252,6 +10252,768 @@ mod tests {
     }
 
     #[test]
+    fn host_priority_apply_rolls_back_prior_changes_on_late_collision() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        for name in ["a", "b"] {
+            fs::write(image_path.join(name), format!("image-{name}"))?;
+            fs::write(host_path.join(name), format!("host-{name}"))?;
+            fs::write(deploy_path.join(name), format!("image-{name}"))?;
+        }
+        let image = cap_dir(&image_path);
+        let host = cap_dir(&host_path);
+        let preflight = preflight_etc_host_priority(&image, &host, false)?;
+        fs::write(deploy_path.join("b"), b"unexpected deploy data")?;
+        let deployment = cap_dir(&deploy_path);
+        let error =
+            merge_etc_host_priority(&preflight, &deployment, &deployment, false).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("neither the planned image leaf nor the host winner")
+        );
+        let apply_conflict = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<HostPriorityApplyFailure>())
+            .expect("changed planned destination should retain typed conflict context");
+        assert_eq!(apply_conflict.path, Path::new("b"));
+        assert_eq!(apply_conflict.code.as_str(), "planned_entry_conflict");
+        assert_eq!(fs::read(deploy_path.join("a"))?, b"image-a");
+        assert_eq!(fs::read(deploy_path.join("b"))?, b"unexpected deploy data");
+        assert_eq!(
+            fs::read_dir(&deploy_path)?
+                .filter_map(std::result::Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".bootc_"))
+                .count(),
+            0,
+            "transaction-created backups are rolled back"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn audit_report_path_rejects_traversal() -> Result<()> {
+        for path in [
+            "../report.json",
+            "var/../../outside",
+            "/var/reports/audit.json",
+            "/etc/bootc-report.json",
+            "etc/bootc-report.json",
+            "var",
+            "var/reports/",
+            "var/reports/.",
+        ] {
+            assert!(validate_audit_path(Path::new(path)).is_err(), "{path}");
+        }
+        assert!(MergeEtcAuditState::new(Some(Path::new("var")), "sha256:source-digest").is_err());
+        assert_eq!(
+            validate_audit_path(Path::new("var/reports/audit.json")).unwrap(),
+            Path::new("var/reports/audit.json")
+        );
+        assert_eq!(
+            validate_audit_path(Path::new("var/./reports/audit.json")).unwrap(),
+            Path::new("var/reports/audit.json")
+        );
+        let non_utf8_path =
+            PathBuf::from(OsString::from_vec(b"var/reports/bad-\xff.json".to_vec()));
+        assert!(validate_audit_path(&non_utf8_path).is_err());
+        let digest = format!("sha256:{}", "0123456789abcdef".repeat(4));
+        let generated = default_audit_path(&digest)?;
+        assert!(generated.starts_with("var/lib/bootc/install-merge-etc"));
+        assert!(generated.to_string_lossy().contains(&digest));
+        assert!(default_audit_path("sha256:../../outside").is_err());
+        assert!(default_audit_path("sha256:0123456789abcdef").is_err());
+        assert!(
+            default_audit_path(
+                "sha512:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn audit_report_path_rejects_control_characters_before_summary() {
+        for path in [
+            "var/reports/audit\n.json",
+            "var/reports/\u{001b}[31maudit.json",
+            "var/reports/\u{0085}audit.json",
+        ] {
+            assert!(
+                MergeEtcAuditState::new(Some(Path::new(path)), "sha256:source-digest").is_err(),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_report_publishes_under_physical_stateroot_var_and_contains_no_secrets() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("target");
+        let deployment = temp.path().join("deployment");
+        let stateroot = temp.path().join("stateroot");
+        let deployment_var_stub = temp.path().join("deployment-var-stub");
+        let image_etc = temp.path().join("image-etc");
+        let host_etc = temp.path().join("host-etc");
+        fs::create_dir(&target)?;
+        fs::create_dir(&deployment)?;
+        fs::create_dir(&stateroot)?;
+        fs::create_dir_all(stateroot.join("var"))?;
+        fs::create_dir(&deployment_var_stub)?;
+        symlink(&deployment_var_stub, deployment.join("var"))?;
+        fs::create_dir(&image_etc)?;
+        fs::create_dir(&host_etc)?;
+        fs::write(image_etc.join("settings.conf"), b"image-content-secret")?;
+        fs::write(host_etc.join("settings.conf"), b"host-content-secret")?;
+        fs::write(host_etc.join("host-only.conf"), b"host-only-secret")?;
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_etc), &cap_dir(&host_etc), false)?;
+        let mut report = MergeEtcAuditState::new(
+            Some(Path::new("var/reports/merge.json")),
+            "sha256:source-digest",
+        )?;
+        report.set_target_root(&cap_dir(&target))?;
+        report.set_stateroot_root(&cap_dir(&stateroot))?;
+        report.set_deployment_root(&cap_dir(&deployment))?;
+        report.set_preflight(&preflight)?;
+        report.success();
+        report.publish(true)?;
+
+        let written = stateroot.join("var/reports/merge.json");
+        let bytes = fs::read(&written)?;
+        let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(json["schema_version"], AUDIT_SCHEMA_VERSION);
+        assert_eq!(json["outcome"], "success");
+        assert_eq!(json["code"], "success");
+        assert_eq!(json["scope"], "stateroot-var");
+        assert_eq!(json["report_path"], "var/reports/merge.json");
+        assert_eq!(json["reconciliation_state"], "committed");
+        assert_eq!(json["plan"]["counts"]["added_host_only_paths"], 1);
+        assert_eq!(json["completed"]["counts"]["added_host_only_paths"], 1);
+        assert_eq!(json["completed"]["counts"]["host_wins_replacements"], 1);
+        assert_eq!(json["completed"]["counts"]["backups"], 1);
+        assert_eq!(
+            json["completed"]["added_host_only_paths"][0]["path"],
+            "/etc/host-only.conf"
+        );
+        assert_eq!(
+            json["completed"]["backups"][0]["path"],
+            "/etc/settings.conf"
+        );
+        let text = String::from_utf8(bytes)?;
+        for forbidden in [
+            "image-content-secret",
+            "host-content-secret",
+            "host-only-secret",
+        ] {
+            assert!(!text.contains(forbidden));
+        }
+        assert!(!target.join("var/reports/merge.json").exists());
+        assert!(!deployment_var_stub.join("reports/merge.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn audit_conflicts_include_safe_actionable_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let target_path = temp.path().join("target");
+        fs::create_dir(&image_path)?;
+        fs::create_dir(&host_path)?;
+        fs::create_dir(&target_path)?;
+        fs::write(
+            image_path.join("passwd"),
+            b"private-user:x:1000:1000::/:/bin/sh\n",
+        )?;
+        fs::write(
+            host_path.join("passwd"),
+            b"private-user:x:2000:2000::/:/bin/sh\n",
+        )?;
+        let image = cap_dir(&image_path);
+        let host = cap_dir(&host_path);
+        let error = preflight_etc_host_priority(&image, &host, false)
+            .err()
+            .expect("account identity conflict should fail preflight");
+        let conflicts = audit_preflight_conflicts(&error);
+        assert!(
+            conflicts
+                .iter()
+                .any(|entry| { entry.path == "/etc/passwd" && entry.code == "account_conflict" })
+        );
+        let mut report = MergeEtcAuditState::new(
+            Some(Path::new("var/reports/conflict.json")),
+            "sha256:source-digest",
+        )?;
+        report.set_target_root(&cap_dir(&target_path))?;
+        report.fail("preflight", conflicts);
+        report.publish(false)?;
+        let report_path = target_path.join("var/reports/conflict.json");
+        let json_bytes = fs::read(report_path)?;
+        let json: serde_json::Value = serde_json::from_slice(&json_bytes)?;
+        assert_eq!(json["outcome"], "conflict");
+        assert_eq!(json["code"], "preflight_conflict");
+        assert_eq!(json["phase"], "preflight");
+        assert_eq!(json["scope"], "target-root");
+        let json = String::from_utf8(json_bytes)?;
+        assert!(json.contains("/etc/passwd"));
+        assert!(!json.contains("private-user"));
+        assert!(!json.contains("/bin/sh"));
+        Ok(())
+    }
+
+    #[test]
+    fn audit_gshadow_failure_is_not_misclassified_as_shadow() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        fs::create_dir(&image_path)?;
+        fs::create_dir(&host_path)?;
+        fs::write(host_path.join("gshadow"), b"orphaned:!::\n")?;
+
+        let image = cap_dir(&image_path);
+        let host = cap_dir(&host_path);
+        let error = preflight_etc_host_priority(&image, &host, false)
+            .err()
+            .expect("gshadow references without a group must fail");
+        let conflicts = audit_preflight_conflicts(&error);
+
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].path, "/etc/gshadow");
+        assert_eq!(conflicts[0].code, "account_conflict");
+        Ok(())
+    }
+
+    #[test]
+    fn audit_general_preflight_failure_uses_safe_code() -> Result<()> {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let mut report = MergeEtcAuditState::new(None, &digest)?;
+        report.fail("preflight", Vec::new());
+        let json = serde_json::to_value(&report.report)?;
+        assert_eq!(json["outcome"], "failed");
+        assert_eq!(json["phase"], "preflight");
+        assert_eq!(json["code"], "preflight_failed");
+        assert!(json["conflicts"].as_array().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn audit_generic_preflight_errors_remain_preflight_failures() -> Result<()> {
+        let error = anyhow::anyhow!("generic preflight failure with private detail");
+        let conflicts = audit_preflight_conflicts(&error);
+        assert!(conflicts.is_empty());
+
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let mut report = MergeEtcAuditState::new(None, &digest)?;
+        report.fail("preflight", conflicts);
+        let json = serde_json::to_value(&report.report)?;
+        assert_eq!(json["outcome"], "failed");
+        assert_eq!(json["code"], "preflight_failed");
+        assert!(json["conflicts"].as_array().unwrap().is_empty());
+        assert!(!json.to_string().contains("private detail"));
+        Ok(())
+    }
+
+    #[test]
+    fn audit_unsupported_host_and_image_inodes_uses_typed_paths() -> Result<()> {
+        for source in ["host", "root image /etc", "image /usr/etc"] {
+            let temp = tempfile::tempdir()?;
+            let root_path = temp.path().join("root-etc");
+            let usr_path = temp.path().join("usr-etc");
+            let host_path = temp.path().join("host-etc");
+            for path in [&root_path, &usr_path, &host_path] {
+                fs::create_dir(path)?;
+            }
+            let unsupported = match source {
+                "host" => &host_path,
+                "root image /etc" => &root_path,
+                "image /usr/etc" => &usr_path,
+                _ => unreachable!(),
+            };
+            mkfifoat(
+                cap_dir(unsupported).as_fd(),
+                "unsupported-fifo",
+                Mode::from_raw_mode(0o600),
+            )?;
+            let root = cap_dir(&root_path);
+            let usr = cap_dir(&usr_path);
+            let host = cap_dir(&host_path);
+            let error = match preflight_etc_host_priority_layered(&root, &usr, &host, false) {
+                Ok(_) => anyhow::bail!("unsupported inode type unexpectedly passed preflight"),
+                Err(error) => error,
+            };
+            let conflicts = audit_preflight_conflicts(&error);
+            assert_eq!(conflicts.len(), 1, "source: {source}");
+            assert_eq!(
+                conflicts[0].path, "/etc/unsupported-fifo",
+                "source: {source}"
+            );
+            assert_eq!(
+                conflicts[0].code, "unsupported_inode_type",
+                "source: {source}"
+            );
+        }
+
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path().join("root-etc");
+        let usr_path = temp.path().join("usr-etc");
+        let host_path = temp.path().join("host-etc");
+        for path in [&root_path, &usr_path, &host_path] {
+            fs::create_dir(path)?;
+        }
+        let root = cap_dir(&root_path);
+        let non_utf8 = OsStr::from_bytes(b"unsafe-\xff-fifo");
+        mkfifoat(root.as_fd(), non_utf8, Mode::from_raw_mode(0o600))?;
+        let usr = cap_dir(&usr_path);
+        let host = cap_dir(&host_path);
+        let error = match preflight_etc_host_priority_layered(&root, &usr, &host, false) {
+            Ok(_) => anyhow::bail!("non-UTF-8 unsupported inode unexpectedly passed preflight"),
+            Err(error) => error,
+        };
+        let conflicts = audit_preflight_conflicts(&error);
+        assert!(
+            conflicts.is_empty(),
+            "non-UTF-8 conflict paths must be omitted"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn audit_conflict_paths_are_root_aware_and_safe() {
+        assert!(safe_audit_conflict_path("/etc/ordinary/100%/café").is_some());
+        assert!(safe_audit_conflict_path("/etc/../private").is_none());
+        assert!(safe_audit_conflict_path("/etc/name\nwith-control").is_none());
+        assert!(safe_audit_conflict_path("/usr/lib/passwd").is_some());
+        assert!(safe_audit_conflict_path("/usr/lib/shadow").is_none());
+    }
+
+    #[test]
+    fn audit_action_construction_rejects_non_utf8_paths() {
+        let path = PathBuf::from(OsStr::from_bytes(b"nested/name%\xff"));
+        let error =
+            audit_entry(&path, "added_from_host").expect_err("audit actions require UTF-8 paths");
+        assert!(
+            format!("{error:#}").contains("Audit report cannot represent a non-UTF-8 /etc path")
+        );
+    }
+
+    #[test]
+    fn audit_structural_conflicts_carries_all_planner_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path().join("root-etc");
+        let usr_path = temp.path().join("usr-etc");
+        let host_path = temp.path().join("host-etc");
+        for path in [&root_path, &usr_path, &host_path] {
+            fs::create_dir(path)?;
+        }
+        for name in ["first", "second"] {
+            fs::write(root_path.join(name), b"image file")?;
+            fs::create_dir(host_path.join(name))?;
+        }
+        let root = cap_dir(&root_path);
+        let usr = cap_dir(&usr_path);
+        let host = cap_dir(&host_path);
+        let error = match preflight_etc_host_priority_layered(&root, &usr, &host, false) {
+            Ok(_) => anyhow::bail!("file/directory conflicts unexpectedly passed preflight"),
+            Err(error) => error,
+        };
+        let conflicts = audit_preflight_conflicts(&error);
+        assert_eq!(
+            conflicts
+                .iter()
+                .map(|conflict| (conflict.path.as_str(), conflict.code))
+                .collect::<Vec<_>>(),
+            vec![
+                ("/etc/first", "structural_conflict"),
+                ("/etc/second", "structural_conflict"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn audit_nsswitch_parse_error_is_typed_but_io_failure_is_generic() -> Result<()> {
+        for malformed in [true, false] {
+            let temp = tempfile::tempdir()?;
+            let root_path = temp.path().join("root-etc");
+            let usr_path = temp.path().join("usr-etc");
+            let host_path = temp.path().join("host-etc");
+            let image_root_path = temp.path().join("image-root");
+            let staging_path = temp.path().join("staging");
+            for path in [
+                &root_path,
+                &usr_path,
+                &host_path,
+                &image_root_path,
+                &staging_path,
+            ] {
+                fs::create_dir(path)?;
+            }
+            if malformed {
+                fs::write(usr_path.join("nsswitch.conf"), b"passwd files\n")?;
+            } else {
+                fs::create_dir(usr_path.join("nsswitch.conf"))?;
+            }
+            let root = cap_dir(&root_path);
+            let usr = cap_dir(&usr_path);
+            let host = cap_dir(&host_path);
+            let image_root = cap_dir(&image_root_path);
+            let staging = cap_dir(&staging_path);
+            let result = preflight_etc_host_priority_impl(
+                &root,
+                &usr,
+                &host,
+                Some(&image_root),
+                false,
+                &staging_path,
+                &staging,
+                None,
+                || Ok(()),
+            );
+            let error = match result {
+                Ok(_) => anyhow::bail!("invalid nsswitch config unexpectedly passed preflight"),
+                Err(error) => error,
+            };
+            let conflicts = audit_preflight_conflicts(&error);
+            if malformed {
+                assert_eq!(conflicts.len(), 1);
+                assert_eq!(conflicts[0].path, "/etc/nsswitch.conf");
+                assert_eq!(conflicts[0].code, "nsswitch_parse_error");
+            } else {
+                assert!(
+                    conflicts.is_empty(),
+                    "I/O/shape failures are not parse conflicts"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn altfiles_malformed_and_invalid_data_report_source_conflicts() -> Result<()> {
+        for (account, nsswitch, contents, oversize) in [
+            (
+                "passwd",
+                b"passwd: altfiles\n".as_slice(),
+                b"malformed-record\n".as_slice(),
+                false,
+            ),
+            (
+                "passwd",
+                b"passwd: altfiles\n".as_slice(),
+                b"\xff\n".as_slice(),
+                false,
+            ),
+            (
+                "group",
+                b"group: altfiles\n".as_slice(),
+                b"".as_slice(),
+                true,
+            ),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let (root, usr, host, image_root) = prepare_altfiles_test_roots(temp.path())?;
+            fs::write(usr.join("nsswitch.conf"), nsswitch)?;
+            let altfiles_path = image_root.join("usr/lib").join(account);
+            if oversize {
+                fs::write(&altfiles_path, contents)?;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&altfiles_path)?
+                    .set_len(MAX_ACCOUNT_FILE_BYTES + 1)?;
+            } else {
+                fs::write(&altfiles_path, contents)?;
+            }
+
+            let error = match preflight_layered_with_altfiles(&root, &usr, &host, &image_root) {
+                Ok(_) => anyhow::bail!("invalid altfiles database unexpectedly passed preflight"),
+                Err(error) => error,
+            };
+            let conflicts = audit_preflight_conflicts(&error);
+            assert_eq!(conflicts.len(), 1, "account: {account}");
+            assert_eq!(conflicts[0].path, format!("/usr/lib/{account}"));
+            assert_eq!(conflicts[0].code, "altfiles_account_conflict");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_and_non_utf8_typed_conflict_paths_are_omitted() -> Result<()> {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let mut report = MergeEtcAuditState::new(None, &digest)?;
+        report.fail(
+            "preflight",
+            vec![MergeEtcAuditConflict {
+                path: "/etc/../private-secret".to_owned(),
+                code: "structural_conflict",
+            }],
+        );
+        let json = serde_json::to_value(&report.report)?;
+        assert_eq!(json["code"], "preflight_failed");
+        assert!(json["conflicts"].as_array().unwrap().is_empty());
+
+        let error = preflight_conflict_error(
+            anyhow::anyhow!("private diagnostic"),
+            [PathBuf::from(OsString::from_vec(b"non-utf8-\xff".to_vec()))],
+            "structural_conflict",
+        );
+        let conflicts = audit_preflight_conflicts(&error);
+        assert!(conflicts.is_empty());
+        assert!(!format!("{error:#}").contains("non-utf8"));
+        Ok(())
+    }
+
+    #[test]
+    fn generated_path_inaccessible_ancestors_are_safe_audit_conflicts() -> Result<()> {
+        for symlink_ancestor in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let root_path = temp.path().join("root-etc");
+            let usr_path = temp.path().join("usr-etc");
+            let host_path = temp.path().join("host-etc");
+            for path in [&root_path, &usr_path, &host_path] {
+                fs::create_dir(path)?;
+            }
+            let blocked = host_path.join("tmpfiles.d");
+            if symlink_ancestor {
+                let outside = temp.path().join("outside");
+                fs::create_dir(&outside)?;
+                symlink(&outside, &blocked)?;
+            } else {
+                fs::write(&blocked, b"not a directory")?;
+            }
+
+            let root = cap_dir(&root_path);
+            let usr = cap_dir(&usr_path);
+            let host = cap_dir(&host_path);
+            let error = match preflight_etc_host_priority_layered(&root, &usr, &host, true) {
+                Ok(_) => anyhow::bail!(
+                    "generated root-SSH drop-in must conflict behind blocked ancestor"
+                ),
+                Err(error) => error,
+            };
+            let conflicts = audit_preflight_conflicts(&error);
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!(conflicts[0].path, "/etc/tmpfiles.d/bootc-root-ssh.conf");
+            assert_eq!(conflicts[0].code, "generated_path_conflict");
+
+            let mut report = MergeEtcAuditState::new(None, &format!("sha256:{}", "d".repeat(64)))?;
+            report.fail("preflight", conflicts);
+            let json = serde_json::to_value(report.report)?;
+            assert_eq!(json["outcome"], "conflict");
+            assert_eq!(json["code"], "preflight_conflict");
+            assert_eq!(json["conflicts"][0]["code"], "generated_path_conflict");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn audit_only_classifies_preflight_conflicts_as_preflight_conflict() -> Result<()> {
+        for (phase, expected_outcome, expected_code) in [
+            ("preflight", "conflict", "preflight_conflict"),
+            ("install", "failed", "install_failed"),
+            ("apply", "failed", "apply_failed"),
+            ("post_install", "failed", "post_install_failed"),
+        ] {
+            let conflict = MergeEtcAuditConflict {
+                path: "/etc/settings".to_owned(),
+                code: "selinux_label_conflict",
+            };
+            let digest = format!("sha256:{}", "a".repeat(64));
+            let mut report = MergeEtcAuditState::new(None, &digest)?;
+            report.fail(phase, vec![conflict]);
+            let json = serde_json::to_value(&report.report)?;
+            assert_eq!(json["outcome"], expected_outcome);
+            assert_eq!(json["phase"], phase);
+            assert_eq!(json["code"], expected_code);
+            assert_eq!(json["conflicts"].as_array().unwrap().len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn audit_selinux_label_failure_records_only_safe_path_and_code() -> Result<()> {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let mut report = MergeEtcAuditState::new(None, &digest)?;
+        report.fail_selinux_label(Path::new("systemd/system.conf"))?;
+        let json = serde_json::to_value(&report.report)?;
+        assert_eq!(json["outcome"], "conflict");
+        assert_eq!(json["code"], "preflight_conflict");
+        assert_eq!(json["conflicts"][0]["path"], "/etc/systemd/system.conf");
+        assert_eq!(json["conflicts"][0]["code"], "selinux_label_conflict");
+
+        let mut non_utf8_report = MergeEtcAuditState::new(None, &digest)?;
+        let non_utf8_path = PathBuf::from(OsString::from_vec(b"systemd/bad-\xff.conf".to_vec()));
+        non_utf8_report.fail_selinux_label(&non_utf8_path)?;
+        assert!(non_utf8_report.report.conflicts.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn audit_mount_and_open_failures_publish_initialized_preflight_reports() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for failure in ["mount", "open"] {
+            let target_path = temp.path().join(failure);
+            fs::create_dir_all(target_path.join("var"))?;
+            let encoded_digest = (if failure == "mount" { "b" } else { "c" }).repeat(64);
+            let source_digest = format!("sha256:{encoded_digest}");
+            let mut report = MergeEtcAuditState::new(None, &source_digest)?;
+            report.set_target_root(&cap_dir(&target_path))?;
+
+            // Image mount/open can fail immediately after this point, before a
+            // deployment root or stateroot /var handle is available.
+            report.finish_failed(true)?;
+
+            let report_path = target_path.join(&report.relative_path);
+            let bytes = fs::read(&report_path)?;
+            let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(json["outcome"], "failed");
+            assert_eq!(json["code"], "preflight_failed");
+            assert_eq!(json["phase"], "preflight");
+            assert_eq!(json["scope"], "target-root");
+            assert_eq!(json["source_digest"].as_str(), Some(source_digest.as_str()));
+            assert!(
+                report
+                    .relative_path
+                    .to_string_lossy()
+                    .contains(source_digest.as_str())
+            );
+            assert!(report.summary().contains("--merge-etc failed"));
+            assert!(
+                json["plan"]["added_host_only_paths"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                json["plan"]["host_wins_replacements"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                json["plan"]["account_file_merges"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(json["plan"]["backups"].as_array().unwrap().is_empty());
+            assert_eq!(json["reconciliation_state"], "not_started");
+            assert_eq!(json["completed"]["counts"]["added_host_only_paths"], 0);
+            let text = String::from_utf8(bytes)?;
+            assert!(!text.contains("file-content"));
+            assert!(!text.contains("per-file-hash"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn audit_post_install_failure_uses_fallback_and_failed_summary() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target_path = temp.path().join("target");
+        fs::create_dir_all(target_path.join("var"))?;
+        let mut report = MergeEtcAuditState::new(
+            Some(Path::new("var/reports/post-install.json")),
+            "sha256:source-digest",
+        )?;
+        report.set_target_root(&cap_dir(&target_path))?;
+        report.fail("post_install", Vec::new());
+        report.finish_failed(true)?;
+
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(
+            target_path.join("var/reports/post-install.json"),
+        )?)?;
+        assert_eq!(json["outcome"], "failed");
+        assert_eq!(json["code"], "post_install_failed");
+        assert_eq!(json["scope"], "target-root-fallback");
+        assert!(report.summary().contains("--merge-etc failed"));
+        assert!(report.summary().contains("scope: target-root-fallback"));
+        Ok(())
+    }
+
+    #[test]
+    fn audit_install_failure_keeps_plan_out_of_completed_actions() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let target_path = temp.path().join("target");
+        fs::create_dir(&image_path)?;
+        fs::create_dir(&host_path)?;
+        fs::create_dir_all(target_path.join("var/reports"))?;
+        fs::write(host_path.join("host-only.conf"), b"host")?;
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
+        let mut report = MergeEtcAuditState::new(
+            Some(Path::new("var/reports/install-failure.json")),
+            "sha256:source-digest",
+        )?;
+        report.set_target_root(&cap_dir(&target_path))?;
+        report.set_preflight(&preflight)?;
+        report.fail("install", Vec::new());
+        report.finish_failed(false)?;
+
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(
+            target_path.join("var/reports/install-failure.json"),
+        )?)?;
+        assert_eq!(json["phase"], "install");
+        assert_eq!(json["reconciliation_state"], "not_started");
+        assert_eq!(json["plan"]["counts"]["added_host_only_paths"], 1);
+        assert_eq!(json["completed"]["counts"]["added_host_only_paths"], 0);
+        assert!(
+            json["completed"]["added_host_only_paths"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(report.summary().contains("planned 1 host-only paths"));
+        assert!(report.summary().contains("completed 0 host-only paths"));
+        Ok(())
+    }
+
+    #[test]
+    fn audit_post_install_failure_retains_committed_actions() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deployment");
+        let target_path = temp.path().join("target");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        fs::create_dir_all(target_path.join("var/reports"))?;
+        fs::write(host_path.join("host-only.conf"), b"host")?;
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
+        let deployment = cap_dir(&deploy_path);
+        merge_etc_host_priority(&preflight, &deployment, &deployment, false)?;
+
+        let mut report = MergeEtcAuditState::new(
+            Some(Path::new("var/reports/post-install.json")),
+            "sha256:source-digest",
+        )?;
+        report.set_target_root(&cap_dir(&target_path))?;
+        report.set_preflight(&preflight)?;
+        report.reconciliation_committed();
+        report.fail("post_install", Vec::new());
+        report.finish_failed(true)?;
+
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(
+            target_path.join("var/reports/post-install.json"),
+        )?)?;
+        assert_eq!(json["phase"], "post_install");
+        assert_eq!(json["reconciliation_state"], "committed");
+        assert_eq!(json["plan"]["counts"]["added_host_only_paths"], 1);
+        assert_eq!(json["completed"]["counts"]["added_host_only_paths"], 1);
+        assert_eq!(
+            json["completed"]["added_host_only_paths"][0]["path"],
+            "/etc/host-only.conf"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn audit_incomplete_label_rollback_records_only_safe_path_and_code() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let image_path = temp.path().join("image");
@@ -10332,6 +11094,7 @@ mod tests {
                 code: "selinux_label_conflict",
             }],
         );
+
         report.finish_failed(true)?;
 
         let json: serde_json::Value = serde_json::from_slice(&fs::read(
@@ -10348,6 +11111,307 @@ mod tests {
                 "code": "selinux_label_conflict"
             }])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn audit_publication_failure_does_not_replace_primary_operation_error() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target_path = temp.path().join("target");
+        fs::create_dir(&target_path)?;
+        fs::write(target_path.join("var"), b"blocks report publication")?;
+        let mut report = MergeEtcAuditState::new(
+            Some(Path::new("var/reports/failed.json")),
+            "sha256:source-digest",
+        )?;
+        report.set_target_root(&cap_dir(&target_path))?;
+        report.fail("install", Vec::new());
+
+        let error = report.finish_failed_preserving_error(
+            anyhow::anyhow!("primary post-install operation failed"),
+            true,
+        );
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("primary post-install operation failed"));
+        assert!(rendered.contains("Additionally failed to publish the --merge-etc audit report"));
+        assert!(rendered.contains("Not a directory") || rendered.contains("not a directory"));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_default_success_audit_publication_warns_without_failing_deployment() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target_path = temp.path().join("target");
+        fs::create_dir(&target_path)?;
+        fs::write(target_path.join("var"), b"blocks report publication")?;
+        let mut report = MergeEtcAuditState::new(None, &format!("sha256:{}", "e".repeat(64)))?;
+        report.set_target_root(&cap_dir(&target_path))?;
+        report.success();
+
+        report.publish_success()?;
+        assert!(!report.published);
+        assert_eq!(report.report.outcome, "success");
+        assert_eq!(report.report.code, "success");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_explicit_success_report_names_possible_applied_deployment() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target_path = temp.path().join("target");
+        fs::create_dir(&target_path)?;
+        fs::write(target_path.join("var"), b"blocks report publication")?;
+        let mut report = MergeEtcAuditState::new(
+            Some(Path::new("var/reports/success.json")),
+            "sha256:source-digest",
+        )?;
+        report.set_target_root(&cap_dir(&target_path))?;
+        report.success();
+
+        let error = report.publish_success().unwrap_err();
+        assert!(format!("{error:#}").contains("deployment may already be applied"));
+        Ok(())
+    }
+
+    #[test]
+    fn audit_publish_existing_content_requires_exact_bytes() -> Result<()> {
+        for existing in [b"same".as_slice(), b"same-prefix-longer".as_slice()] {
+            assert!(!audit_report_matches(
+                &mut std::io::Cursor::new(existing),
+                b"same-prefix"
+            )?);
+        }
+        assert!(!audit_report_matches(
+            &mut std::io::Cursor::new(b"same-suffix"),
+            b"same-prefix"
+        )?);
+        assert!(audit_report_matches(
+            &mut std::io::Cursor::new(b"same-prefix"),
+            b"same-prefix"
+        )?);
+
+        struct ShortInterruptedReader {
+            inner: std::io::Cursor<&'static [u8]>,
+            interrupt: bool,
+        }
+
+        impl Read for ShortInterruptedReader {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.interrupt {
+                    self.interrupt = false;
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let read_len = buffer.len().min(2);
+                self.inner.read(&mut buffer[..read_len])
+            }
+        }
+
+        let mut short_reader = ShortInterruptedReader {
+            inner: std::io::Cursor::new(b"same-prefix"),
+            interrupt: true,
+        };
+        assert!(audit_report_matches(&mut short_reader, b"same-prefix")?);
+        Ok(())
+    }
+
+    #[test]
+    fn audit_publish_is_noclobber_and_rejects_unsafe_parents() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path().join("root");
+        fs::create_dir(&root_path)?;
+        let root = cap_dir(&root_path);
+        publish_noclobber(&root, Path::new("var/report.json"), b"same")?;
+        publish_noclobber(&root, Path::new("var/report.json"), b"same")?;
+        assert!(publish_noclobber(&root, Path::new("var/report.json"), b"different").is_err());
+        assert_eq!(fs::read(root_path.join("var/report.json"))?, b"same");
+        assert_eq!(fs::read_dir(root_path.join("var"))?.count(), 1);
+
+        fs::write(root_path.join("not-a-directory"), b"file")?;
+        assert!(
+            publish_noclobber(
+                &root,
+                Path::new("not-a-directory/report.json"),
+                b"cannot publish"
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn audit_publish_syncs_each_new_directory_parent() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path().join("root");
+        fs::create_dir(&root_path)?;
+        let root = cap_dir(&root_path);
+        let mut syncs = 0;
+        publish_noclobber_with_sync(
+            &root,
+            Path::new("var/lib/bootc/report.json"),
+            b"report",
+            |_| {
+                syncs += 1;
+                Ok(())
+            },
+        )?;
+
+        // Each mkdir syncs the directory containing the new component. The
+        // final call syncs the report's parent after publication.
+        assert_eq!(syncs, 4);
+        assert_eq!(
+            fs::read(root_path.join("var/lib/bootc/report.json"))?,
+            b"report"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn audit_publish_syncs_all_existing_and_mixed_directory_parents() -> Result<()> {
+        for (case, existing_directories) in [
+            ("all-existing", &["var", "var/lib", "var/lib/bootc"][..]),
+            ("mixed", &["var"][..]),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let root_path = temp.path().join("root");
+            fs::create_dir(&root_path)?;
+            for directory in existing_directories {
+                fs::create_dir_all(root_path.join(directory))?;
+            }
+            let root = cap_dir(&root_path);
+            let mut syncs = 0;
+            publish_noclobber_with_sync(
+                &root,
+                Path::new("var/lib/bootc/report.json"),
+                b"report",
+                |_| {
+                    syncs += 1;
+                    Ok(())
+                },
+            )?;
+
+            assert_eq!(syncs, 4, "unexpected sync count for {case} path chain");
+            assert_eq!(
+                fs::read(root_path.join("var/lib/bootc/report.json"))?,
+                b"report"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn audit_publish_propagates_sync_failure_for_existing_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path().join("root");
+        fs::create_dir_all(root_path.join("var"))?;
+        let root = cap_dir(&root_path);
+        let mut syncs = 0;
+        let result =
+            publish_noclobber_with_sync(&root, Path::new("var/lib/report.json"), b"report", |_| {
+                syncs += 1;
+                anyhow::bail!("injected existing-directory sync failure")
+            });
+
+        assert!(result.is_err());
+        assert_eq!(syncs, 1);
+        assert!(!root_path.join("var/lib").exists());
+        assert!(!root_path.join("var/lib/report.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn audit_publish_propagates_directory_parent_sync_failure() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path().join("root");
+        fs::create_dir(&root_path)?;
+        let root = cap_dir(&root_path);
+        let mut syncs = 0;
+        let result =
+            publish_noclobber_with_sync(&root, Path::new("var/lib/report.json"), b"report", |_| {
+                syncs += 1;
+                anyhow::bail!("injected directory sync failure")
+            });
+
+        assert!(result.is_err());
+        assert_eq!(syncs, 1);
+        assert!(root_path.join("var").is_dir());
+        assert!(!root_path.join("var/lib").exists());
+        assert!(!root_path.join("var/lib/report.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn audit_publish_rejects_sparse_oversized_existing_report() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path().join("root");
+        fs::create_dir(&root_path)?;
+        let existing_path = root_path.join("report.json");
+        let mut existing = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&existing_path)?;
+        existing.write_all(b"same-prefix")?;
+        existing.set_len(1 << 40)?;
+        drop(existing);
+
+        let root = cap_dir(&root_path);
+        assert!(publish_noclobber(&root, Path::new("report.json"), b"same-prefix").is_err());
+        assert_eq!(fs::read_dir(&root_path)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn audit_publish_rejects_non_regular_targets_without_blocking() -> Result<()> {
+        for target_kind in ["fifo", "directory", "symlink"] {
+            let temp = tempfile::tempdir()?;
+            let root_path = temp.path().join("root");
+            fs::create_dir(&root_path)?;
+            let root = cap_dir(&root_path);
+            match target_kind {
+                "fifo" => mkfifoat(root.as_fd(), "report.json", Mode::from_raw_mode(0o600))?,
+                "directory" => mkdirat(root.as_fd(), "report.json", Mode::from_raw_mode(0o700))?,
+                "symlink" => symlinkat("missing-target", root.as_fd(), "report.json")?,
+                _ => unreachable!(),
+            }
+
+            let root_for_publish = root.try_clone()?;
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let result =
+                    publish_noclobber(&root_for_publish, Path::new("report.json"), b"report");
+                let _ = sender.send(result);
+            });
+            let result = receiver
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .with_context(|| format!("Publishing over a {target_kind} target blocked"))?;
+            assert!(result.is_err(), "{target_kind} target should be rejected");
+            assert_eq!(
+                fs::read_dir(&root_path)?.count(),
+                1,
+                "temporary report should be cleaned up for {target_kind} target"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn audit_publish_does_not_follow_symlink_parents() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path().join("root");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&root_path)?;
+        fs::create_dir(&outside)?;
+        std::os::unix::fs::symlink(&outside, root_path.join("link"))?;
+        assert!(
+            publish_noclobber(
+                &cap_dir(&root_path),
+                Path::new("link/report.json"),
+                b"must not escape"
+            )
+            .is_err()
+        );
+        assert!(!outside.join("report.json").exists());
         Ok(())
     }
 }
