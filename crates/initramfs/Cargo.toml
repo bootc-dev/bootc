@@ -12,11 +12,13 @@ clap = { workspace = true, features = ["std", "help", "usage", "derive"] }
 libc.workspace = true
 rustix.workspace = true
 serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 composefs-ctl.workspace = true
 toml.workspace = true
 tracing.workspace = true
 fn-error-context.workspace = true
 linux-kernel-cmdline = { workspace = true }
+bootc-utils = { package = "bootc-internal-utils", path = "../utils", version = "1.17.5" }
 
 [dev-dependencies]
 tempfile.workspace = true

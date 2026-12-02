@@ -9,6 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use bootc_utils::{EfiError, read_uefi_var_byte};
 use cap_std_ext::dirext::CapStdExtDirExt;
 use clap::Parser;
 use rustix::{
@@ -21,7 +22,7 @@ use rustix::{
     path,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use composefs::{
     fsverity::{CompareVerityError, FsVerityHashValue, MeasureVerityError, Sha512HashValue},
@@ -665,6 +666,36 @@ pub fn gpt_workaround() -> Result<()> {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ComposefsBootState {
+    pub secure_boot: bool,
+}
+
+impl ComposefsBootState {
+    fn new() -> Result<Self> {
+        let s = Self {
+            secure_boot: secure_boot_status()?,
+        };
+
+        Ok(s)
+    }
+}
+
+/// Created by the initramfs relative to root
+/// Contains serialized [`ComposefsBootState`]
+pub const COMPOSEFS_STATE_FILE: &str = "run/composefs-booted";
+
+const SECURE_BOOT_EFIVAR: &str = "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
+
+#[context("Checking secure boot status")]
+fn secure_boot_status() -> Result<bool> {
+    match read_uefi_var_byte(SECURE_BOOT_EFIVAR) {
+        Ok(v) => Ok(v == 1),
+        Err(EfiError::SystemNotUEFI) | Err(EfiError::MissingVar) => Ok(false),
+        Err(e) => anyhow::bail!("Reading {SECURE_BOOT_EFIVAR}: {e:?}"),
+    }
+}
+
 /// Sets up /sysroot for switch-root
 #[context("Setting up /sysroot")]
 pub fn setup_root(args: Args) -> Result<()> {
@@ -789,6 +820,21 @@ pub fn setup_root(args: Args) -> Result<()> {
         Ok(()) | Err(Errno::NOENT) => {}
         Err(err) => Err(err)?,
     }
+
+    // Write /run/composefs-booted with secureboot state
+    let cfs_state = ComposefsBootState::new()?;
+    let file_fd = rustix::fs::openat(
+        CWD,
+        // We always want this to be absolute, hence the '/'
+        format!("/{COMPOSEFS_STATE_FILE}"),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("Opening {COMPOSEFS_STATE_FILE} for writing"))?;
+
+    let mut file = std::fs::File::from(file_fd);
+    serde_json::to_writer(&mut file, &cfs_state)
+        .with_context(|| format!("Writing to {COMPOSEFS_STATE_FILE}"))?;
 
     // etc + var
     let state = open_dir(

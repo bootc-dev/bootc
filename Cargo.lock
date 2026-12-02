@@ -281,6 +281,7 @@ name = "bootc-initramfs-setup"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bootc-internal-utils",
  "cap-std-ext",
  "clap",
  "composefs-ctl",
@@ -289,6 +290,7 @@ dependencies = [
  "linux-kernel-cmdline",
  "rustix",
  "serde",
+ "serde_json",
  "tempfile",
  "toml",
  "tracing",
