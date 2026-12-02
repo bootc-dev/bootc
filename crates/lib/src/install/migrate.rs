@@ -2651,12 +2651,34 @@ fn preflight_etc_host_priority_impl(
         }));
     }
 
-    ensure_no_generated_path_conflicts(
-        root_etc,
-        usr_etc,
-        host_etc,
-        root_ssh_authorized_keys_configured,
-    )?;
+    // These files are generated after deployment and must remain fatal even
+    // when host-priority reconciliation would otherwise preserve the host.
+    for (path, reason) in [
+        (
+            Path::new("fstab"),
+            "is generated or replaced during installation",
+        ),
+        (
+            Path::new("tmpfiles.d/bootc-root-ssh.conf"),
+            "is generated during installation when root SSH keys are configured",
+        ),
+    ] {
+        if path == Path::new("tmpfiles.d/bootc-root-ssh.conf")
+            && !root_ssh_authorized_keys_configured
+        {
+            continue;
+        }
+        if generated_path_conflict(root_etc, path)?
+            || generated_path_conflict(usr_etc, path)?
+            || generated_path_conflict(host_etc, path)?
+        {
+            return Err(preflight_conflict_error(
+                anyhow::anyhow!("/etc/{} {reason}", path.display()),
+                [path.to_path_buf()],
+                "generated_path_conflict",
+            ));
+        }
+    }
 
     let altfiles = if let Some(image_root) = image_root {
         let (passwd, group) =
@@ -2962,8 +2984,12 @@ fn preflight_etc_host_priority_impl(
         "Host /etc tree changed during host-priority preflight"
     );
 
-    print_preflight_plan_summary(&plan);
-
+    println!(
+        "  Host-priority /etc plan: {} additions, {} replacements, {} account files",
+        plan.added_paths().len(),
+        plan.replacements().len(),
+        plan.account_paths().len()
+    );
     Ok(EtcHostPriorityPreflight {
         operations,
         directories,
@@ -2972,50 +2998,6 @@ fn preflight_etc_host_priority_impl(
         _staging: staging,
         staging_identity: (staging_metadata.dev(), staging_metadata.ino()),
     })
-}
-
-fn ensure_no_generated_path_conflicts(
-    root_etc: &CapStdDir,
-    usr_etc: &CapStdDir,
-    host_etc: &CapStdDir,
-    root_ssh_authorized_keys_configured: bool,
-) -> Result<()> {
-    for (path, reason) in [
-        (
-            Path::new("fstab"),
-            "is generated or replaced during installation",
-        ),
-        (
-            Path::new("tmpfiles.d/bootc-root-ssh.conf"),
-            "is generated during installation when root SSH keys are configured",
-        ),
-    ] {
-        if path == Path::new("tmpfiles.d/bootc-root-ssh.conf")
-            && !root_ssh_authorized_keys_configured
-        {
-            continue;
-        }
-        if generated_path_conflict(root_etc, path)?
-            || generated_path_conflict(usr_etc, path)?
-            || generated_path_conflict(host_etc, path)?
-        {
-            return Err(preflight_conflict_error(
-                anyhow::anyhow!("/etc/{} {reason}", path.display()),
-                [path.to_path_buf()],
-                "generated_path_conflict",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn print_preflight_plan_summary(plan: &etc_merge::LayeredHostPriorityReconciliationPlan) {
-    println!(
-        "  Host-priority /etc plan: {} additions, {} replacements, {} account files",
-        plan.added_paths().len(),
-        plan.replacements().len(),
-        plan.account_paths().len()
-    );
 }
 
 #[derive(Debug, Clone, Copy, Default)]
