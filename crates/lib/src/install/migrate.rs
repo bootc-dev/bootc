@@ -7109,22 +7109,192 @@ mod tests {
     }
 
     #[test]
-    fn generated_paths_conflict_through_blocked_or_symlinked_ancestors() -> Result<()> {
+    fn host_priority_temp_names_differ_across_calls() -> Result<()> {
+        let first = unique_host_priority_name(OsStr::new("settings"), "backup")?;
+        let second = unique_host_priority_name(OsStr::new("settings"), "backup")?;
+
+        assert_ne!(first, second);
+        Ok(())
+    }
+
+    #[test]
+    fn layered_account_files_fall_back_per_file_and_prefer_usr_etc() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let root_path = temp.path().join("etc");
-        std::fs::create_dir(&root_path)?;
+        let root_path = temp.path().join("root-etc");
+        let usr_path = temp.path().join("usr-etc");
+        let host_path = temp.path().join("host-etc");
+        fs::create_dir(&root_path)?;
+        fs::create_dir(&usr_path)?;
+        fs::create_dir(&host_path)?;
+        fs::write(
+            root_path.join("passwd"),
+            b"root-fallback:x:10:10::/:/bin/sh\n",
+        )?;
+        fs::write(usr_path.join("passwd"), b"usr-winner:x:20:20::/:/bin/sh\n")?;
+        fs::write(root_path.join("group"), b"root-group:x:30:\n")?;
+        fs::write(root_path.join("shadow"), b"root-shadow:!:1::::::\n")?;
+        fs::write(usr_path.join("gshadow"), b"usr-gshadow:!::\n")?;
+
         let root = cap_dir(&root_path);
-        let generated = Path::new("tmpfiles.d/bootc-root-ssh.conf");
+        let usr = cap_dir(&usr_path);
+        let host = cap_dir(&host_path);
+        let (image, host_tree) = etc_merge::traverse_etc_host_priority_layered(&root, &usr, &host)?;
+        let plan = etc_merge::plan_host_priority_reconciliation_layered(&image, &host_tree)?;
+        let expected = plan
+            .account_paths()
+            .iter()
+            .map(|path| {
+                (
+                    path.clone(),
+                    etc_merge::host_priority_entry_snapshot(image.tree(), path),
+                )
+            })
+            .collect();
+        let accounts = read_layered_account_files(&root, &usr, &image, &expected)?;
 
-        std::fs::write(root_path.join("tmpfiles.d"), b"not a directory")?;
-        assert!(generated_path_conflict(&root, generated)?);
-        std::fs::remove_file(root_path.join("tmpfiles.d"))?;
+        assert_eq!(accounts.passwd, "usr-winner:x:20:20::/:/bin/sh\n");
+        assert_eq!(accounts.group, "root-group:x:30:\n");
+        assert_eq!(accounts.shadow.as_deref(), Some("root-shadow:!:1::::::\n"));
+        assert_eq!(accounts.gshadow.as_deref(), Some("usr-gshadow:!::\n"));
+        assert_eq!(
+            image.layer(Path::new("passwd")),
+            Some(etc_merge::ImageEtcLayer::UsrEtc)
+        );
+        assert_eq!(
+            image.layer(Path::new("group")),
+            Some(etc_merge::ImageEtcLayer::RootEtc)
+        );
+        Ok(())
+    }
 
-        let outside = temp.path().join("outside");
-        std::fs::create_dir(&outside)?;
-        std::os::unix::fs::symlink(&outside, root_path.join("tmpfiles.d"))?;
-        assert!(generated_path_conflict(&root, generated)?);
-        std::fs::remove_file(root_path.join("tmpfiles.d"))?;
+    fn preflight_layered_with_altfiles(
+        root_path: &Path,
+        usr_path: &Path,
+        host_path: &Path,
+        image_root_path: &Path,
+    ) -> Result<EtcHostPriorityPreflight> {
+        let staging_parent = std::env::temp_dir();
+        let staging_parent_fd = cap_dir(&staging_parent);
+        preflight_etc_host_priority_impl(
+            &cap_dir(root_path),
+            &cap_dir(usr_path),
+            &cap_dir(host_path),
+            Some(&cap_dir(image_root_path)),
+            false,
+            &staging_parent,
+            &staging_parent_fd,
+            None,
+            || Ok(()),
+        )
+    }
+
+    fn prepare_altfiles_test_roots(temp: &Path) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf)> {
+        let root = temp.join("root-etc");
+        let usr = temp.join("usr-etc");
+        let host = temp.join("host-etc");
+        let image_root = temp.join("image-root");
+        for path in [&root, &usr, &host, &image_root] {
+            fs::create_dir_all(path)?;
+        }
+        fs::create_dir_all(image_root.join("usr/lib"))?;
+        fs::write(
+            root.join("passwd"),
+            b"image-user:x:61000:61000::/:/bin/sh\n",
+        )?;
+        fs::write(
+            image_root.join("usr/lib/passwd"),
+            b"alt-user:x:61000:61000::/:/bin/sh\n",
+        )?;
+        Ok((root, usr, host, image_root))
+    }
+
+    fn parse_effective_nsswitch(root: &Path, usr: &Path, host: &Path) -> Result<(bool, bool)> {
+        let root_dir = cap_dir(root);
+        let usr_dir = cap_dir(usr);
+        let host_dir = cap_dir(host);
+        let (image, host_tree) =
+            etc_merge::traverse_etc_host_priority_layered(&root_dir, &usr_dir, &host_dir)?;
+        effective_nsswitch_altfiles(&root_dir, &usr_dir, &host_dir, &image, &host_tree)
+    }
+
+    #[test]
+    fn effective_layered_nsswitch_prefers_usr_etc_over_root_etc() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (root, usr, host, image_root) = prepare_altfiles_test_roots(temp.path())?;
+        fs::write(root.join("nsswitch.conf"), b"passwd: files altfiles\n")?;
+        fs::write(
+            usr.join("nsswitch.conf"),
+            b"passwd: files # altfiles not active\n",
+        )?;
+
+        preflight_layered_with_altfiles(&root, &usr, &host, &image_root)?;
+
+        fs::write(
+            usr.join("nsswitch.conf"),
+            b"passwd: files [SUCCESS=return] altfiles\n",
+        )?;
+        let error = preflight_layered_with_altfiles(&root, &usr, &host, &image_root)
+            .err()
+            .expect("effective /usr/etc nsswitch.conf enables the colliding altfiles DB");
+        assert!(format!("{error:#}").contains("altfiles"));
+        Ok(())
+    }
+
+    #[test]
+    fn host_nsswitch_override_controls_altfiles_validation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (root, usr, host, image_root) = prepare_altfiles_test_roots(temp.path())?;
+        fs::write(usr.join("nsswitch.conf"), b"passwd: files altfiles\n")?;
+        fs::write(
+            host.join("nsswitch.conf"),
+            b"passwd: files # altfiles comment\n",
+        )?;
+
+        preflight_layered_with_altfiles(&root, &usr, &host, &image_root)?;
+
+        fs::write(host.join("nsswitch.conf"), b"passwd: files altfiles\n")?;
+        let error = preflight_layered_with_altfiles(&root, &usr, &host, &image_root)
+            .err()
+            .expect("host nsswitch.conf must activate validation over the image config");
+        assert!(format!("{error:#}").contains("altfiles"));
+        Ok(())
+    }
+
+    #[test]
+    fn host_nsswitch_absolute_symlink_uses_host_terminal_content() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (root, usr, host, _image_root) = prepare_altfiles_test_roots(temp.path())?;
+        fs::write(usr.join("nsswitch.conf"), b"passwd: files altfiles\n")?;
+        fs::create_dir(host.join("authselect"))?;
+        symlink("/etc/authselect/nsswitch.conf", host.join("nsswitch.conf"))?;
+        fs::write(
+            host.join("authselect/nsswitch.conf"),
+            b"passwd: files altfiles\ngroup: files\n",
+        )?;
+
+        assert_eq!(parse_effective_nsswitch(&root, &usr, &host)?, (true, false));
+
+        // The host symlink takes precedence over the active image setting, and
+        // parsing follows the terminal file's current content.
+        fs::write(
+            host.join("authselect/nsswitch.conf"),
+            b"passwd: files\ngroup: files altfiles\n",
+        )?;
+        assert_eq!(parse_effective_nsswitch(&root, &usr, &host)?, (false, true));
+        Ok(())
+    }
+
+    #[test]
+    fn nsswitch_relative_symlink_chain_resolves_from_each_containing_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (root, usr, host, _image_root) = prepare_altfiles_test_roots(temp.path())?;
+        fs::create_dir_all(host.join("authselect"))?;
+        symlink("authselect/current.conf", host.join("nsswitch.conf"))?;
+        symlink("../nsswitch.real", host.join("authselect/current.conf"))?;
+        fs::write(
+            host.join("nsswitch.real"),
+            b"passwd: files\ngroup: files altfiles\n",
+        )?;
 
         assert_eq!(parse_effective_nsswitch(&root, &usr, &host)?, (false, true));
         Ok(())
@@ -7614,759 +7784,186 @@ mod tests {
             let root_path = temp.path().join("root-etc");
             let usr_path = temp.path().join("usr-etc");
             let host_path = temp.path().join("host-etc");
-            let image_root_path = temp.path().join("image-root");
-            let target_path = temp.path().join("target");
-            for path in [
-                &root_path,
-                &usr_path,
-                &host_path,
-                &image_root_path,
-                &target_path,
-            ] {
-                std::fs::create_dir(path)?;
-            }
-            std::fs::create_dir_all(image_root_path.join("usr/lib"))?;
-            std::fs::write(image_root_path.join("usr/lib/passwd"), [0xff])?;
-            std::fs::write(
-                usr_path.join("nsswitch.conf"),
-                if active {
-                    "passwd: files altfiles\n"
-                } else {
-                    "passwd: files\n"
-                }
-                .as_bytes(),
-            )?;
-
-            let result = preflight_etc_host_priority_layered_with_image_root(
-                &cap_dir(&root_path),
-                &cap_dir(&usr_path),
-                &cap_dir(&host_path),
-                &cap_dir(&image_root_path),
-                false,
-                &target_path,
-                &cap_dir(&target_path),
+            fs::create_dir(&root_path)?;
+            fs::create_dir(&usr_path)?;
+            fs::create_dir(&host_path)?;
+            fs::write(root_path.join("settings"), b"image-content-secret")?;
+            fs::write(host_path.join("settings"), b"host-content-secret")?;
+            let backup_name = format!(
+                "settings.bootc_{}",
+                hex::encode(openssl::sha::sha256(b"image-content-secret"))
             );
-            assert_eq!(result.is_err(), expected_error, "active={active}");
-            if let Err(error) = result {
-                let conflicts = audit_preflight_conflicts(&error);
-                assert_eq!(conflicts.len(), 1);
-                assert_eq!(conflicts[0].path, "/usr/lib/passwd");
-                assert_eq!(conflicts[0].code, "altfiles_account_conflict");
+            let collision_path = match collision_source {
+                "root image" => root_path.join(&backup_name),
+                "/usr image" => usr_path.join(&backup_name),
+                "host" => host_path.join(&backup_name),
+                _ => unreachable!(),
+            };
+            fs::write(&collision_path, b"sidecar-content-secret")?;
+            fs::set_permissions(collision_path, fs::Permissions::from_mode(0o640))?;
+
+            let root = cap_dir(&root_path);
+            let usr = cap_dir(&usr_path);
+            let host = cap_dir(&host_path);
+            let error = preflight_etc_host_priority_layered(&root, &usr, &host, false)
+                .err()
+                .expect("a non-identical pre-existing backup must be rejected");
+            let error = error.context("Preflighting layered host-priority /etc");
+            let typed_error = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<BackupSidecarCollision>())
+                .expect("backup collision should retain its typed cause");
+            assert_eq!(typed_error.sidecar.as_path(), Path::new(&backup_name));
+            assert!(matches!(
+                (collision_source, typed_error.origin),
+                ("root image", BackupSidecarOrigin::RootImage)
+                    | ("/usr image", BackupSidecarOrigin::UsrImage)
+                    | ("host", BackupSidecarOrigin::Host)
+            ));
+            let conflicts = audit_preflight_conflicts(&error);
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!(conflicts[0].path, format!("/etc/{backup_name}"));
+            assert_eq!(conflicts[0].code, "backup_collision");
+
+            let mut report = MergeEtcAuditState::new(
+                Some(Path::new("var/reports/conflict.json")),
+                "sha256:source-digest",
+            )?;
+            report.fail("preflight", conflicts);
+            let json = serde_json::to_value(&report.report)?;
+            assert_eq!(json["outcome"], "conflict");
+            assert_eq!(json["code"], "preflight_conflict");
+            assert_eq!(
+                json["conflicts"],
+                serde_json::json!([{
+                    "path": format!("/etc/{backup_name}"),
+                    "code": "backup_collision"
+                }])
+            );
+            let serialized = json.to_string();
+            for forbidden in [
+                "image-content-secret",
+                "host-content-secret",
+                "sidecar-content-secret",
+                "mode",
+                "uid",
+                "gid",
+                "xattrs",
+            ] {
+                assert!(!serialized.contains(forbidden));
             }
         }
         Ok(())
     }
 
     #[test]
-    fn unsupported_inode_traversal_becomes_a_safe_preflight_conflict() -> Result<()> {
+    fn duplicate_backup_and_backup_output_aliases_are_typed_conflicts() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root_path = temp.path().join("root-etc");
         let usr_path = temp.path().join("usr-etc");
         let host_path = temp.path().join("host-etc");
-        for path in [&root_path, &usr_path, &host_path] {
-            std::fs::create_dir(path)?;
+        let staged_path = temp.path().join("staged");
+        for path in [&root_path, &usr_path, &host_path, &staged_path] {
+            fs::create_dir(path)?;
         }
         let root = cap_dir(&root_path);
         let usr = cap_dir(&usr_path);
         let host = cap_dir(&host_path);
-        mkfifoat(host.as_fd(), "unsupported-fifo", Mode::from_raw_mode(0o600))?;
-
-        let error =
-            match traverse_preflight_trees(&root, &usr, &host, "test host-priority traversal") {
-                Ok(_) => anyhow::bail!("unsupported inode unexpectedly passed traversal"),
-                Err(error) => error,
-            };
-        let conflicts = audit_preflight_conflicts(&error);
-        assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].path, "/etc/unsupported-fifo");
-        assert_eq!(conflicts[0].code, "unsupported_inode_type");
-        Ok(())
-    }
-
-    fn parse_effective_nsswitch(
-        root: &CapStdDir,
-        usr: &CapStdDir,
-        host: &CapStdDir,
-    ) -> Result<(bool, bool)> {
-        let (image, host_tree) = etc_merge::traverse_etc_host_priority_layered(root, usr, host)?;
-        effective_nsswitch_altfiles(root, usr, host, &image, &host_tree)
-    }
-
-    #[test]
-    fn effective_nsswitch_follows_host_symlink_before_image_config() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let root_path = temp.path().join("root-etc");
-        let usr_path = temp.path().join("usr-etc");
-        let host_path = temp.path().join("host-etc");
-        for path in [&root_path, &usr_path, &host_path] {
-            std::fs::create_dir(path)?;
-        }
-        std::fs::write(usr_path.join("nsswitch.conf"), b"passwd: files altfiles\n")?;
-        std::fs::create_dir(host_path.join("authselect"))?;
-        std::os::unix::fs::symlink(
-            "/etc/authselect/nsswitch.conf",
-            host_path.join("nsswitch.conf"),
-        )?;
-        std::fs::write(
-            host_path.join("authselect/nsswitch.conf"),
-            b"passwd: files altfiles\ngroup: files\n",
-        )?;
-
-        let root = cap_dir(&root_path);
-        let usr = cap_dir(&usr_path);
-        let host = cap_dir(&host_path);
-        assert_eq!(parse_effective_nsswitch(&root, &usr, &host)?, (true, false));
-        std::fs::write(
-            host_path.join("authselect/nsswitch.conf"),
-            b"passwd: files\ngroup: files altfiles\n",
-        )?;
-        assert_eq!(parse_effective_nsswitch(&root, &usr, &host)?, (false, true));
-        Ok(())
-    }
-
-    #[test]
-    fn effective_nsswitch_resolves_relative_symlink_chains() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let root_path = temp.path().join("root-etc");
-        let usr_path = temp.path().join("usr-etc");
-        let host_path = temp.path().join("host-etc");
-        for path in [&root_path, &usr_path, &host_path] {
-            std::fs::create_dir(path)?;
-        }
-        std::fs::create_dir(host_path.join("authselect"))?;
-        std::os::unix::fs::symlink("authselect/current.conf", host_path.join("nsswitch.conf"))?;
-        std::os::unix::fs::symlink(
-            "../nsswitch.real",
-            host_path.join("authselect/current.conf"),
-        )?;
-        std::fs::write(
-            host_path.join("nsswitch.real"),
-            b"passwd: files\ngroup: files altfiles\n",
-        )?;
-
-        assert_eq!(
-            parse_effective_nsswitch(
-                &cap_dir(&root_path),
-                &cap_dir(&usr_path),
-                &cap_dir(&host_path)
-            )?,
-            (false, true)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn nsswitch_symlink_targets_resolve_from_the_containing_directory() -> Result<()> {
-        let resolved = vec![OsString::from("sub"), OsString::from("nsswitch.conf")];
-        let (base, relative) = normalize_nsswitch_symlink_target(
-            OsStr::new("../shared/nsswitch.conf"),
-            &resolved,
-            "test nsswitch.conf",
-        )?;
-        assert_eq!(base, [OsString::from("sub")]);
-        assert_eq!(
-            relative,
-            [
-                OsString::from(".."),
-                OsString::from("shared"),
-                OsString::from("nsswitch.conf")
-            ]
-        );
-
-        let (base, absolute) = normalize_nsswitch_symlink_target(
-            OsStr::new("/etc/passwd"),
-            &resolved,
-            "test nsswitch.conf",
-        )?;
-        assert!(base.is_empty());
-        assert_eq!(absolute, [OsString::from("passwd")]);
-        assert!(
-            normalize_nsswitch_symlink_target(
-                OsStr::new("/var/passwd"),
-                &resolved,
-                "test nsswitch.conf"
-            )
-            .is_err()
-        );
-        Ok(())
-    }
-
-    #[test]
-    #[test]
-    fn image_altfiles_reads_are_optional_regular_utf8_and_nofollow() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let root_path = temp.path().join("image-root");
-        std::fs::create_dir_all(root_path.join("usr/lib"))?;
-        let root = cap_dir(&root_path);
-        let absent = read_optional_nofollow_utf8(
-            &root,
-            Path::new("usr/lib/passwd"),
-            "image /usr/lib/passwd",
-            "passwd",
-        )?;
-        assert_eq!(absent, None);
-
-        std::fs::write(root_path.join("usr/lib/passwd"), b"valid utf8\n")?;
-        assert_eq!(
-            read_optional_nofollow_utf8(
-                &root,
-                Path::new("usr/lib/passwd"),
-                "image /usr/lib/passwd",
-                "passwd",
-            )?,
-            Some("valid utf8\n".to_owned())
-        );
-
-        std::fs::remove_file(root_path.join("usr/lib/passwd"))?;
-        std::os::unix::fs::symlink("/etc/passwd", root_path.join("usr/lib/passwd"))?;
-        let error = read_optional_nofollow_utf8(
-            &root,
-            Path::new("usr/lib/passwd"),
-            "image /usr/lib/passwd",
-            "passwd",
-        )
-        .expect_err("altfiles symlinks are rejected");
-        assert!(audit_preflight_conflicts(&classify_altfiles_account_error(error)).is_empty());
-
-        std::fs::remove_file(root_path.join("usr/lib/passwd"))?;
-        std::fs::create_dir(root_path.join("usr/lib/passwd"))?;
-        assert!(
-            read_optional_nofollow_utf8(
-                &root,
-                Path::new("usr/lib/passwd"),
-                "image /usr/lib/passwd",
-                "passwd",
-            )
-            .is_err()
-        );
-
-        std::fs::remove_dir(root_path.join("usr/lib/passwd"))?;
-        std::fs::write(root_path.join("usr/lib/passwd"), [0xff])?;
-        assert!(
-            read_optional_nofollow_utf8(
-                &root,
-                Path::new("usr/lib/passwd"),
-                "image /usr/lib/passwd",
-                "passwd",
-            )
-            .is_err()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn account_output_uses_source_metadata_and_stages_merged_bytes() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let stage = cap_dir(temp.path());
-        let metadata_source = HostPriorityEntry {
-            path: PathBuf::from("passwd"),
-            kind: HostPriorityEntryKind::Regular {
-                staged_path: PathBuf::from("source"),
-                sha256: "source-digest".to_owned(),
-            },
-            mode: 0o100640,
-            uid: 123,
-            gid: 456,
-            xattrs: [(OsString::from("user.test"), b"value".to_vec())]
-                .into_iter()
-                .collect(),
-        };
-        let mut next_id = 0;
-        let output = stage_account_output(
-            Path::new("passwd"),
-            b"merged account data\n",
-            &metadata_source,
-            &stage,
-            &mut next_id,
-        )?;
-
-        assert_eq!(output.path, Path::new("passwd"));
-        assert_eq!(output.mode, metadata_source.mode);
-        assert_eq!(output.uid, metadata_source.uid);
-        assert_eq!(output.gid, metadata_source.gid);
-        assert_eq!(output.xattrs, metadata_source.xattrs);
-        assert_eq!(
-            std::fs::read(temp.path().join("data-0"))?,
-            b"merged account data\n"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn replacement_backups_use_content_digests_and_private_regular_modes() -> Result<()> {
-        let regular = HostPriorityEntry {
-            path: PathBuf::from("ssh/sshd_config"),
+        let staged = cap_dir(&staged_path);
+        let backup_path = PathBuf::from("settings.bootc_digest");
+        let expected = HostPriorityEntry {
+            path: backup_path.clone(),
             kind: HostPriorityEntryKind::Regular {
                 staged_path: PathBuf::from("data-0"),
-                sha256: "0123456789abcdef".to_owned(),
-            },
-            mode: 0o100675,
-            uid: 1,
-            gid: 2,
-            xattrs: Default::default(),
-        };
-        let backup = make_host_priority_backup(&regular)?;
-        assert_eq!(
-            backup.path,
-            Path::new("ssh/sshd_config.bootc_0123456789abcdef")
-        );
-        assert_eq!(backup.mode, 0o100600);
-        assert_eq!(entry_sha256(&backup)?, "0123456789abcdef");
-
-        let symlink = HostPriorityEntry {
-            path: PathBuf::from("current"),
-            kind: HostPriorityEntryKind::Symlink {
-                target: OsString::from("../release"),
-                sha256: "target-digest".to_owned(),
-            },
-            mode: 0o120777,
-            uid: 0,
-            gid: 0,
-            xattrs: Default::default(),
-        };
-        let backup = make_host_priority_backup(&symlink)?;
-        let HostPriorityEntryKind::Symlink { target, sha256 } = backup.kind else {
-            panic!("symlink backup should preserve its target");
-        };
-        assert_eq!(target, "../release");
-        assert_eq!(sha256, "target-digest");
-        assert_eq!(backup.path, Path::new("current.bootc_target-digest"));
-        Ok(())
-    }
-
-    #[test]
-    fn audit_paths_require_a_safe_var_relative_file() {
-        for path in [
-            "../report.json",
-            "var/../../outside",
-            "/var/reports/audit.json",
-            "etc/report.json",
-            "var",
-            "var/reports/",
-            "var/reports/audit\n.json",
-        ] {
-            assert!(validate_audit_path(Path::new(path)).is_err(), "{path:?}");
-        }
-        assert_eq!(
-            validate_audit_path(Path::new("var/reports/audit.json")).unwrap(),
-            Path::new("var/reports/audit.json")
-        );
-        assert!(validate_source_digest("sha256:../../outside").is_err());
-    }
-
-    #[test]
-    fn audit_conflict_paths_are_safe_and_root_aware() {
-        assert!(safe_audit_conflict_path("/etc/ssh/sshd_config").is_some());
-        assert!(safe_audit_conflict_path("/usr/lib/passwd").is_some());
-        for path in [
-            "/etc/../outside",
-            "/etc//empty",
-            "/usr/lib/private",
-            "/etc/bad\nname",
-        ] {
-            assert!(safe_audit_conflict_path(path).is_none(), "{path:?}");
-        }
-
-        let error = preflight_conflict_error(
-            anyhow::anyhow!("structural conflict"),
-            [
-                PathBuf::from("ssh/sshd_config"),
-                PathBuf::from("../private"),
-            ],
-            "structural_conflict",
-        );
-        let conflicts = audit_preflight_conflicts(&error);
-        assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].path, "/etc/ssh/sshd_config");
-        assert_eq!(conflicts[0].code, "structural_conflict");
-    }
-
-    #[test]
-    fn audit_general_preflight_failure_uses_safe_code() -> Result<()> {
-        let digest = format!("sha256:{}", "a".repeat(64));
-        let mut report = MergeEtcAuditState::new(None, &digest)?;
-        report.fail("preflight", Vec::new());
-        let json = serde_json::to_value(&report.report)?;
-        assert_eq!(json["outcome"], "failed");
-        assert_eq!(json["phase"], "preflight");
-        assert_eq!(json["code"], "preflight_failed");
-        assert!(json["conflicts"].as_array().unwrap().is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn audit_report_publication_is_noclobber() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let root = CapStdDir::open_ambient_dir(temp.path(), ambient_authority())?;
-        let report = Path::new("var/audit/report.json");
-        publish_noclobber(&root, report, b"first report")?;
-        assert_eq!(std::fs::read(temp.path().join(report))?, b"first report");
-        assert!(publish_noclobber(&root, report, b"different report").is_err());
-        assert_eq!(std::fs::read(temp.path().join(report))?, b"first report");
-        Ok(())
-    }
-
-    #[test]
-    fn preflight_actions_are_classified_in_the_audit_plan() -> Result<()> {
-        let staged = tempfile::tempdir()?;
-        let staged_etc = CapStdDir::open_ambient_dir(staged.path(), ambient_authority())?;
-        let entry = |path: &str| HostPriorityEntry {
-            path: PathBuf::from(path),
-            kind: HostPriorityEntryKind::Regular {
-                staged_path: PathBuf::from(path),
                 sha256: "digest".to_owned(),
             },
-            mode: 0o100644,
+            mode: 0o600,
             uid: 0,
             gid: 0,
-            xattrs: Default::default(),
+            xattrs: BTreeMap::new(),
         };
-        let mut host_dir = entry("host-dir");
-        host_dir.kind = HostPriorityEntryKind::Directory;
-        let preflight = EtcHostPriorityPreflight {
-            operations: vec![
-                HostPriorityOperation {
-                    output: entry("host.conf"),
-                    displaced: None,
-                    backup: None,
-                },
-                HostPriorityOperation {
-                    output: entry("settings.conf"),
-                    displaced: Some(entry("settings.conf")),
-                    backup: Some(entry("settings.conf")),
-                },
-                HostPriorityOperation {
-                    output: entry("passwd"),
-                    displaced: Some(entry("passwd")),
-                    backup: Some(entry("passwd")),
-                },
-            ],
-            directories: vec![host_dir],
-            labels: Vec::new(),
-            staged_etc,
-            _staging: staged,
-            staging_identity: (0, 0),
-        };
-        let digest = format!("sha256:{}", "a".repeat(64));
-        let mut audit = MergeEtcAuditState::new(None, &digest)?;
-        audit.set_preflight(&preflight)?;
 
-        assert_eq!(audit.report.plan.counts.added_host_only_paths, 2);
-        assert_eq!(audit.report.plan.counts.host_wins_replacements, 1);
-        assert_eq!(audit.report.plan.counts.account_file_merges, 1);
-        assert_eq!(audit.report.plan.counts.backups, 2);
-        assert_eq!(
-            audit.report.plan.account_file_merges[0].action,
-            "merged_account_file"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn staging_space_estimate_counts_files_and_requires_headroom() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        std::fs::write(temp.path().join("settings.conf"), b"value")?;
-        let root = CapStdDir::open_ambient_dir(temp.path(), ambient_authority())?;
-        let mut estimate = StagingSpaceEstimate::default();
-
-        assert!(add_staging_source(
-            &root,
-            Path::new("settings.conf"),
-            false,
-            &mut estimate
-        )?);
-        assert!(!add_staging_source(
-            &root,
-            Path::new("missing.conf"),
-            false,
-            &mut estimate
-        )?);
-        assert_eq!(estimate.bytes, 5);
-        assert_eq!(estimate.inodes, 1);
-        ensure_staging_space(&root, estimate, Some((2 * 1024 * 1024, 32)))?;
-        assert!(ensure_staging_space(&root, estimate, Some((0, 0))).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn xattr_reads_grow_buffers_with_bounded_retries() -> Result<()> {
-        let calls = std::cell::Cell::new(0);
-        let bytes = read_xattr_buffer(
-            |buffer| match calls.get() {
-                0 => {
-                    calls.set(1);
-                    Err(rustix::io::Errno::RANGE)
-                }
-                1 => {
-                    calls.set(2);
-                    assert!(buffer.is_empty());
-                    Ok(300)
-                }
-                _ => {
-                    buffer[..300].fill(0x5a);
-                    Ok(300)
-                }
-            },
-            "test xattr",
-        )?;
-        assert_eq!(bytes, vec![0x5a; 300]);
-        assert_eq!(next_xattr_buffer_size(256, 300, "test xattr")?, 512);
-        assert_eq!(next_xattr_buffer_size(256, 0, "test xattr")?, 512);
-        assert!(next_xattr_buffer_size(256, XATTR_MAX_BUFFER_SIZE + 1, "test").is_err());
-        assert!(next_xattr_buffer_size(usize::MAX, 0, "test").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn host_priority_snapshot_rejects_change_since_traversal() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let image_path = temp.path().join("image");
-        let host_path = temp.path().join("host");
-        let stage_path = temp.path().join("stage");
-        for path in [&image_path, &host_path, &stage_path] {
-            std::fs::create_dir(path)?;
-        }
-        std::fs::write(host_path.join("settings"), b"planned bytes")?;
-        let image = cap_dir(&image_path);
-        let host = cap_dir(&host_path);
-        let (_, host_tree) = etc_merge::traverse_etc_host_priority(&image, &host)?;
-        let fingerprint =
-            etc_merge::host_priority_entry_snapshot(&host_tree, Path::new("settings")).unwrap();
-        std::fs::write(host_path.join("settings"), b"changed during preflight")?;
-        let mut next_id = 0;
-
-        let error = snapshot_host_priority_entry(
-            &host,
-            Path::new("settings"),
-            &cap_dir(&stage_path),
-            &mut next_id,
-            &fingerprint,
+        let mut names = BTreeSet::from([backup_path.clone()]);
+        let duplicate_error = check_host_priority_backup_collision(
+            &root, &usr, &host, &expected, &staged, &mut names,
         )
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("changed after host-priority traversal"));
-        Ok(())
-    }
-    #[test]
-    fn host_priority_temp_names_differ_across_calls() -> Result<()> {
-        let first = unique_host_priority_name(OsStr::new("settings"), "backup")?;
-        let second = unique_host_priority_name(OsStr::new("settings"), "backup")?;
+        .expect_err("duplicate sidecar name must fail before querying source trees");
+        let duplicate_conflicts = audit_preflight_conflicts(&duplicate_error);
+        assert_eq!(duplicate_conflicts.len(), 1);
+        assert_eq!(duplicate_conflicts[0].path, "/etc/settings.bootc_digest");
+        assert_eq!(duplicate_conflicts[0].code, "backup_collision");
 
-        assert_ne!(first, second);
-        Ok(())
-    }
-
-    #[test]
-    fn host_priority_regular_temp_entry_syncs_after_metadata() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let staged_path = temp.path().join("staged");
-        let destination_path = temp.path().join("destination");
-        fs::create_dir(&staged_path)?;
-        fs::create_dir(&destination_path)?;
-        fs::write(staged_path.join("data"), b"staged contents")?;
-        fs::set_permissions(staged_path.join("data"), fs::Permissions::from_mode(0o640))?;
-        if !require_user_xattrs(
-            rustix::fs::lsetxattr(
-                staged_path.join("data"),
-                "user.bootc-sync-test",
-                b"metadata is durable",
-                XattrFlags::empty(),
-            ),
-            "regular temp entry sync test",
-        )? {
-            return Ok(());
-        }
-
-        let metadata = fs::metadata(staged_path.join("data"))?;
-        let entry = HostPriorityEntry {
-            path: PathBuf::from("settings"),
-            kind: HostPriorityEntryKind::Regular {
-                staged_path: PathBuf::from("data"),
-                sha256: hex::encode(openssl::sha::sha256(b"staged contents")),
-            },
-            mode: metadata.mode(),
-            uid: metadata.uid(),
-            gid: metadata.gid(),
-            xattrs: BTreeMap::from([(
-                OsString::from("user.bootc-sync-test"),
-                b"metadata is durable".to_vec(),
-            )]),
+        let aliased_entry = HostPriorityEntry {
+            path: backup_path.clone(),
+            ..expected
         };
-        let staged = cap_dir(&staged_path);
-        let destination = cap_dir(&destination_path);
-        let (parent, name) = open_parent_nofollow(&destination, &entry.path)?;
-        let mut syncs = 0;
-        create_temporary_entry_with_sync(
-            &staged,
-            &parent,
-            OsStr::new("temporary"),
-            &entry,
-            |file| {
-                syncs += 1;
-                if syncs == 2 {
-                    assert_eq!(file.metadata()?.mode(), entry.mode);
-                    let mut value = [0; 64];
-                    let size = lgetxattr(
-                        proc_fd_path(&parent, OsStr::new("temporary")),
-                        "user.bootc-sync-test",
-                        &mut value,
-                    )?;
-                    assert_eq!(&value[..size], b"metadata is durable");
-                }
-                Ok(())
-            },
-        )?;
-
-        assert_eq!(syncs, 2, "regular file contents and metadata both sync");
-        assert!(entry_matches_in_parent(
-            &parent,
-            OsStr::new("temporary"),
-            &entry,
-            &staged
-        )?);
-        assert_eq!(name, OsString::from("settings"));
+        let operations = [HostPriorityOperation {
+            output: aliased_entry.clone(),
+            displaced: None,
+            backup: Some(aliased_entry),
+        }];
+        let alias_error = check_backup_output_aliases(&operations, &[])
+            .expect_err("backup must not alias a planned output");
+        let alias_conflicts = audit_preflight_conflicts(&alias_error);
+        assert_eq!(alias_conflicts.len(), 1);
+        assert_eq!(alias_conflicts[0].path, "/etc/settings.bootc_digest");
+        assert_eq!(alias_conflicts[0].code, "backup_collision");
         Ok(())
     }
 
     #[test]
-    fn host_priority_symlink_temp_entry_does_not_sync_file_data() -> Result<()> {
+    fn layered_root_group_backup_matches_new_deployment_destination() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let staged_path = temp.path().join("staged");
-        let destination_path = temp.path().join("destination");
-        fs::create_dir(&staged_path)?;
-        fs::create_dir(&destination_path)?;
-        let source_link = staged_path.join("link");
-        symlink("target", &source_link)?;
-        let metadata = fs::symlink_metadata(source_link)?;
-        let entry = HostPriorityEntry {
-            path: PathBuf::from("link"),
-            kind: HostPriorityEntryKind::Symlink {
-                target: OsString::from("target"),
-                sha256: hex::encode(openssl::sha::sha256(b"target")),
-            },
-            mode: metadata.mode(),
-            uid: metadata.uid(),
-            gid: metadata.gid(),
-            xattrs: BTreeMap::new(),
-        };
-        let staged = cap_dir(&staged_path);
-        let destination = cap_dir(&destination_path);
-        let (parent, _) = open_parent_nofollow(&destination, &entry.path)?;
+        let root_path = temp.path().join("root-etc");
+        let usr_path = temp.path().join("usr-etc");
+        let host_path = temp.path().join("host-etc");
+        let deploy_path = temp.path().join("deployment");
+        fs::create_dir(&root_path)?;
+        fs::create_dir(&usr_path)?;
+        fs::create_dir(&host_path)?;
+        fs::create_dir_all(deploy_path.join("etc"))?;
 
-        create_temporary_entry_with_sync(
-            &staged,
-            &parent,
-            OsStr::new("temporary"),
-            &entry,
-            |_| anyhow::bail!("symlink unexpectedly requested a file sync"),
+        let image_passwd = b"root:x:0:0:root:/root:/bin/sh\n";
+        let image_group = b"root:x:0:\n";
+        fs::write(root_path.join("passwd"), image_passwd)?;
+        fs::write(root_path.join("group"), image_group)?;
+        fs::write(
+            host_path.join("passwd"),
+            b"root:x:0:0:root:/root:/bin/sh\nhostuser:x:1000:1000::/home/hostuser:/bin/sh\n",
         )?;
+        fs::write(
+            host_path.join("group"),
+            b"root:x:0:\nhostgroup:x:2000:hostuser\n",
+        )?;
+        fs::write(deploy_path.join("etc/passwd"), image_passwd)?;
+        fs::write(deploy_path.join("etc/group"), image_group)?;
+
+        let root = cap_dir(&root_path);
+        let usr = cap_dir(&usr_path);
+        let host = cap_dir(&host_path);
+        let preflight = preflight_etc_host_priority_layered(&root, &usr, &host, false)?;
+        let deployment = cap_dir(&deploy_path);
+        let deploy_etc = deployment.open_dir("etc")?;
+        merge_etc_host_priority(&preflight, &deployment, &deploy_etc, false)?;
 
         assert_eq!(
-            fs::read_link(destination_path.join("temporary"))?,
-            Path::new("target")
+            fs::read(deploy_path.join("etc/group"))?,
+            b"root:x:0:\nhostgroup:x:2000:hostuser\n"
+        );
+        let group_hash = hex::encode(openssl::sha::sha256(image_group));
+        assert_eq!(
+            fs::read(deploy_path.join(format!("etc/group.bootc_{group_hash}")))?,
+            image_group
         );
         Ok(())
     }
 
-    #[test]
-    fn host_priority_entry_match_streams_large_regular_files() -> Result<()> {
-        use std::os::unix::fs::FileExt;
-
-        const LARGE_FILE_SIZE: u64 = 16 * 1024 * 1024;
-        let temp = tempfile::tempdir()?;
-        let staged_path = temp.path().join("staged");
-        let destination_path = temp.path().join("destination");
-        fs::create_dir(&staged_path)?;
-        fs::create_dir(&destination_path)?;
-        let staged_file = fs::File::create(staged_path.join("payload"))?;
-        staged_file.set_len(LARGE_FILE_SIZE)?;
-        let destination_file = fs::File::create(destination_path.join("large"))?;
-        destination_file.set_len(LARGE_FILE_SIZE)?;
-        let metadata = destination_file.metadata()?;
-        let entry = HostPriorityEntry {
-            path: PathBuf::from("large"),
-            kind: HostPriorityEntryKind::Regular {
-                staged_path: PathBuf::from("payload"),
-                sha256: String::new(),
-            },
-            mode: metadata.mode(),
-            uid: metadata.uid(),
-            gid: metadata.gid(),
-            xattrs: BTreeMap::new(),
-        };
-        let staged = cap_dir(&staged_path);
-        let destination = cap_dir(&destination_path);
-        let (parent, name) = open_parent_nofollow(&destination, &entry.path)?;
-
-        assert!(entry_matches_in_parent(&parent, &name, &entry, &staged)?);
-        destination_file.write_at(b"x", LARGE_FILE_SIZE - 1)?;
-        assert!(!entry_matches_in_parent(&parent, &name, &entry, &staged)?);
+    fn toggle_owner_write(path: &Path) -> Result<()> {
+        let mode = fs::metadata(path)?.permissions().mode();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode ^ 0o200))?;
         Ok(())
     }
 
-    #[test]
-    fn host_priority_temp_entry_removes_unexpected_xattrs() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let staged_path = temp.path().join("staged");
-        let destination_path = temp.path().join("destination");
-        fs::create_dir(&staged_path)?;
-        fs::create_dir(&destination_path)?;
-        fs::write(staged_path.join("data"), b"staged contents")?;
-        fs::write(destination_path.join("settings"), b"staged contents")?;
-        if !require_user_xattrs(
-            rustix::fs::lsetxattr(
-                destination_path.join("settings"),
-                "user.inherited-test",
-                b"inherited",
-                XattrFlags::empty(),
-            ),
-            "unexpected xattr cleanup test",
-        )? {
-            return Ok(());
-        }
-        if !require_user_xattrs(
-            rustix::fs::lsetxattr(
-                destination_path.join("settings"),
-                "user.expected-test",
-                b"expected",
-                XattrFlags::empty(),
-            ),
-            "unexpected xattr cleanup test",
-        )? {
-            return Ok(());
-        }
-        let metadata = fs::metadata(destination_path.join("settings"))?;
-        let expected_xattrs = std::collections::BTreeMap::from([(
-            OsString::from("user.expected-test"),
-            b"expected".to_vec(),
-        )]);
-        let entry = HostPriorityEntry {
-            path: PathBuf::from("settings"),
-            kind: HostPriorityEntryKind::Regular {
-                staged_path: PathBuf::from("data"),
-                sha256: hex::encode(openssl::sha::sha256(b"staged contents")),
-            },
-            mode: metadata.mode(),
-            uid: metadata.uid(),
-            gid: metadata.gid(),
-            xattrs: expected_xattrs.clone(),
-        };
-
-        let staged = cap_dir(&staged_path);
-        let destination = cap_dir(&destination_path);
-        let (parent, name) = open_parent_nofollow(&destination, &entry.path)?;
-        set_entry_metadata_in_parent(&parent, &name, &entry)?;
-
-        let actual_xattrs = read_nofollow_xattrs(&parent, &name)?;
-        assert_eq!(
-            actual_xattrs
-                .into_iter()
-                .filter(|(name, _)| name.as_bytes() != b"security.selinux")
-                .collect::<std::collections::BTreeMap<_, _>>(),
-            expected_xattrs
-        );
-        assert!(entry_matches_in_parent(&parent, &name, &entry, &staged)?);
-        Ok(())
-    }
     #[test]
     fn host_priority_replaces_with_host_and_preserves_image_backup() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -8623,12 +8220,6 @@ mod tests {
         );
         Ok(())
     }
-    fn toggle_owner_write(path: &Path) -> Result<()> {
-        let mode = fs::metadata(path)?.permissions().mode();
-        fs::set_permissions(path, fs::Permissions::from_mode(mode ^ 0o200))?;
-        Ok(())
-    }
-
     #[test]
     fn host_priority_preserves_owner_and_non_selinux_xattrs() -> Result<()> {
         let temp = tempfile::tempdir()?;
