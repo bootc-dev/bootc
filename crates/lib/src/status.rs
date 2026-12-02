@@ -699,10 +699,15 @@ fn human_render_slot(
     let digest = &image.image_digest;
     writeln!(out, "{digest} ({arch})")?;
 
-    // Write the EROFS verity if present
+    // Write the EROFS verity and sealed state if present
     if let Some(composefs) = &entry.composefs {
         write_row_name(&mut out, "Verity", prefix_len)?;
         writeln!(out, "{}", composefs.verity)?;
+
+        if composefs.sealed == Some(true) {
+            write_row_name(&mut out, "Sealed", prefix_len)?;
+            writeln!(out, "true")?;
+        }
     }
 
     let timestamp = image.timestamp.as_ref().map(format_timestamp);
@@ -842,8 +847,8 @@ fn human_render_slot_ostree(
 fn human_render_slot_composefs(
     mut out: impl Write,
     slot: Slot,
-    entry: &crate::spec::BootEntry,
-    erofs_verity: &str,
+    entry: &BootEntryComposefs,
+    pinned: bool,
     rollback_queued: bool,
 ) -> Result<()> {
     // TODO consider rendering more ostree stuff here like rpm-ostree status does
@@ -856,8 +861,12 @@ fn human_render_slot_composefs(
     let prefix_len = prefix.len();
     writeln!(out, "{prefix}")?;
     write_row_name(&mut out, "Commit", prefix_len)?;
-    writeln!(out, "{erofs_verity}")?;
-    tracing::debug!("pinned={}", entry.pinned);
+    writeln!(out, "{}", entry.verity)?;
+    if entry.sealed == Some(true) {
+        write_row_name(&mut out, "Sealed", prefix_len)?;
+        writeln!(out, "true")?;
+    }
+    tracing::debug!("pinned={}", pinned);
     Ok(())
 }
 
@@ -897,8 +906,8 @@ fn human_readable_output_booted(mut out: impl Write, host: &Host, verbose: bool)
                 human_render_slot_composefs(
                     &mut out,
                     slot_name,
-                    host_status,
-                    &composefs.verity,
+                    composefs,
+                    host_status.pinned,
                     host.status.rollback_queued,
                 )?;
             } else {

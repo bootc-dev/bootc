@@ -324,7 +324,12 @@ pub struct BootEntryComposefs {
     /// Whether fs-verity validation is optional
     pub missing_verity_allowed: bool,
     /// Whether UEFI Secure Boot is enabled
-    pub secure_boot: bool,
+    /// `None` if this was not evaluated
+    pub secure_boot: Option<bool>,
+    /// Whether this system is a "sealed" system or not
+    /// True if UKI booted + SecureBoot + FsVerity enabled
+    /// `None` if this was not evaluated
+    pub sealed: Option<bool>,
 }
 
 /// A bootable entry

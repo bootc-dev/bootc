@@ -698,6 +698,7 @@ fn boot_entry_from_composefs_deployment(
     };
 
     let boot_digest = origin.get::<String>(ORIGIN_KEY_BOOT, ORIGIN_KEY_BOOT_DIGEST);
+    let secure_boot = secure_boot_status()?;
 
     let e = BootEntry {
         image,
@@ -713,7 +714,8 @@ fn boot_entry_from_composefs_deployment(
             bootloader,
             boot_digest,
             missing_verity_allowed,
-            secure_boot: secure_boot_status()?,
+            secure_boot: Some(secure_boot),
+            sealed: Some(secure_boot && !missing_verity_allowed && boot_type == BootType::Uki),
         }),
         soft_reboot_capable: false,
     };
