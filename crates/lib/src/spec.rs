@@ -323,6 +323,8 @@ pub struct BootEntryComposefs {
     pub boot_digest: Option<String>,
     /// Whether fs-verity validation is optional
     pub missing_verity_allowed: bool,
+    /// Whether UEFI Secure Boot is enabled
+    pub secure_boot: bool,
 }
 
 /// A bootable entry
