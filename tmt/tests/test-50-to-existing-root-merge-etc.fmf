@@ -1,0 +1,7 @@
+summary: Package-mode host-priority /etc reconciliation
+duration: 45m
+adjust:
+  - when: running_env == image_mode
+    enabled: false
+    because: this migration test requires a package-mode target
+test: bash booted/package-mode/test-to-existing-root-merge-etc.sh
