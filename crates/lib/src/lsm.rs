@@ -770,6 +770,7 @@ mod tests {
     fn test_unlabeled_type() {
         // Only meaningful where SELinux is enabled
         let Some(unlabeled_type) = UnlabeledType::query().unwrap() else {
+            eprintln!("SKIP: SELinux kernel support is unavailable in this test environment");
             return;
         };
         assert!(
