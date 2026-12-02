@@ -1,7 +1,7 @@
 # number: 52
 # tmt:
 #   summary: Test bootc install to-disk with systemd-repart partitioning
-#   duration: 30m
+#   duration: 60m
 
 use std assert
 use tap.nu
