@@ -9853,22 +9853,352 @@ mod tests {
         assert!(remaining.contains(&temp_name));
         Ok(())
     }
+
     #[test]
-    #[derive(Clone, Copy)]
-    enum LabelRollbackCase {
-        NewOutput,
-        PreexistingOutput,
-        ReusableBackup,
-        ResumableDirectory,
+    fn fd_xattr_collection_retries_disappearing_attributes_and_growing_buffers() -> Result<()> {
+        let mut list_calls = 0;
+        let mut get_calls = 0;
+        let xattrs = read_fd_xattrs_with(
+            |buffer| {
+                list_calls += 1;
+                if list_calls == 1 {
+                    buffer[..7].copy_from_slice(b"user.x\0");
+                    return Ok(7);
+                }
+                Ok(0)
+            },
+            |_, _| {
+                get_calls += 1;
+                Err(rustix::io::Errno::NODATA)
+            },
+        )?;
+        assert!(xattrs.is_empty());
+        assert_eq!(list_calls, 2);
+        assert_eq!(get_calls, 1);
+
+        let value = vec![b'x'; 600];
+        let xattrs = read_fd_xattrs_with(
+            |buffer| {
+                if buffer.is_empty() {
+                    return Ok(300);
+                }
+                if buffer.len() < 300 {
+                    return Err(rustix::io::Errno::RANGE);
+                }
+                buffer[..7].copy_from_slice(b"user.x\0");
+                Ok(7)
+            },
+            |name, buffer| {
+                assert_eq!(name, "user.x");
+                if buffer.is_empty() {
+                    return Ok(value.len());
+                }
+                if buffer.len() < value.len() {
+                    return Err(rustix::io::Errno::RANGE);
+                }
+                buffer[..value.len()].copy_from_slice(&value);
+                Ok(value.len())
+            },
+        )?;
+        assert_eq!(xattrs.get(OsStr::new("user.x")), Some(&value));
+        Ok(())
     }
 
     #[test]
+    fn fd_xattr_collection_explains_unsupported_filesystem_support() {
+        for fail_get in [false, true] {
+            let error = read_fd_xattrs_with(
+                |buffer| {
+                    if fail_get {
+                        buffer[..7].copy_from_slice(b"user.x\0");
+                        Ok(7)
+                    } else {
+                        Err(rustix::io::Errno::OPNOTSUPP)
+                    }
+                },
+                |_, _| Err(rustix::io::Errno::OPNOTSUPP),
+            )
+            .expect_err("unsupported xattrs must fail collection");
+
+            let chain = format!("{error:#}");
+            assert!(chain.contains("xattrs are required for /etc reconciliation"));
+            assert!(error.chain().any(|cause| {
+                cause.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::OPNOTSUPP)
+            }));
+        }
+    }
+
     #[test]
+    fn fd_xattr_buffer_obeys_linux_limit() -> Result<()> {
+        let at_limit = vec![b'x'; XATTR_MAX_BUFFER_SIZE];
+        let value = read_xattr_buffer(
+            |buffer| {
+                if buffer.is_empty() {
+                    return Ok(at_limit.len());
+                }
+                if buffer.len() < at_limit.len() {
+                    return Err(rustix::io::Errno::RANGE);
+                }
+                buffer[..at_limit.len()].copy_from_slice(&at_limit);
+                Ok(at_limit.len())
+            },
+            "test xattr",
+        )?;
+        assert_eq!(value, at_limit);
+
+        for (query_size, should_succeed) in [
+            (XATTR_MAX_BUFFER_SIZE + 1, false),
+            (XATTR_MAX_BUFFER_SIZE, false),
+        ] {
+            let result = read_xattr_buffer(
+                |buffer| {
+                    if buffer.is_empty() {
+                        return Ok(query_size);
+                    }
+                    Err(rustix::io::Errno::RANGE)
+                },
+                "test xattr",
+            );
+            assert_eq!(result.is_ok(), should_succeed);
+        }
+
+        let error = read_xattr_buffer(
+            |buffer| {
+                if buffer.is_empty() {
+                    return Err(rustix::io::Errno::RANGE);
+                }
+                Err(rustix::io::Errno::RANGE)
+            },
+            "test xattr",
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("64 KiB limit"));
+        Ok(())
+    }
+
     #[test]
+    fn fd_xattr_buffer_growth_checks_bounds_and_overflow() -> Result<()> {
+        let cases = [
+            (256, 300, Some(512)),
+            (32 * 1024, 40 * 1024, Some(XATTR_MAX_BUFFER_SIZE)),
+            (256, XATTR_MAX_BUFFER_SIZE + 1, None),
+            (XATTR_MAX_BUFFER_SIZE, XATTR_MAX_BUFFER_SIZE, None),
+            (usize::MAX / 2 + 1, 1, None),
+        ];
+
+        for (current_size, queried_size, expected) in cases {
+            let result = next_xattr_buffer_size(current_size, queried_size, "Xattr value");
+            match expected {
+                Some(size) => assert_eq!(result?, size),
+                None => assert!(result.is_err()),
+            }
+        }
+        Ok(())
+    }
+
     #[test]
+    fn host_priority_exchange_ignores_displaced_selinux_label() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent_path = temp.path().join("parent");
+        let stage_path = temp.path().join("stage");
+        fs::create_dir(&parent_path)?;
+        fs::create_dir(&stage_path)?;
+        let parent = cap_dir(&parent_path);
+        let stage = cap_dir(&stage_path);
+        fs::write(parent_path.join("settings"), b"image")?;
+        fs::write(parent_path.join("temporary"), b"host")?;
+        fs::write(stage_path.join("image"), b"image")?;
+        fs::write(stage_path.join("host"), b"host")?;
+        let metadata = fs::metadata(parent_path.join("settings"))?;
+        let displaced = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("image"),
+                sha256: hex::encode(openssl::sha::sha256(b"image")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            // The planned source label may differ from the path-specific label
+            // assigned to the displaced entry in this deployment.
+            xattrs: BTreeMap::from([(
+                OsString::from("security.selinux"),
+                b"expected-label".to_vec(),
+            )]),
+        };
+        let output = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("host"),
+                sha256: hex::encode(openssl::sha::sha256(b"host")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::new(),
+        };
+
+        exchange_host_priority_entry(
+            &parent,
+            OsStr::new("temporary"),
+            OsStr::new("settings"),
+            &output,
+            &displaced,
+            &stage,
+            |_, _| Ok(()),
+        )?;
+
+        assert_eq!(fs::read(parent_path.join("settings"))?, b"host");
+        assert_eq!(fs::read(parent_path.join("temporary"))?, b"image");
+        Ok(())
+    }
+
     #[test]
+    fn host_priority_exchange_non_selinux_xattr_mismatch_exchanges_back() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent_path = temp.path().join("parent");
+        let stage_path = temp.path().join("stage");
+        fs::create_dir(&parent_path)?;
+        fs::create_dir(&stage_path)?;
+        let parent = cap_dir(&parent_path);
+        let stage = cap_dir(&stage_path);
+        fs::write(parent_path.join("settings"), b"image")?;
+        fs::write(parent_path.join("temporary"), b"host")?;
+        fs::write(stage_path.join("image"), b"image")?;
+        fs::write(stage_path.join("host"), b"host")?;
+        if !require_user_xattrs(
+            rustix::fs::lsetxattr(
+                parent_path.join("settings"),
+                "user.bootc-exchange-test",
+                b"expected",
+                XattrFlags::empty(),
+            ),
+            "exchange xattr mismatch test",
+        )? {
+            return Ok(());
+        }
+        let metadata = fs::metadata(parent_path.join("settings"))?;
+        let displaced = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("image"),
+                sha256: hex::encode(openssl::sha::sha256(b"image")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::from([(
+                OsString::from("user.bootc-exchange-test"),
+                b"expected".to_vec(),
+            )]),
+        };
+        let output = HostPriorityEntry {
+            path: PathBuf::from("settings"),
+            kind: HostPriorityEntryKind::Regular {
+                staged_path: PathBuf::from("host"),
+                sha256: hex::encode(openssl::sha::sha256(b"host")),
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            xattrs: BTreeMap::new(),
+        };
+
+        let error = exchange_host_priority_entry(
+            &parent,
+            OsStr::new("temporary"),
+            OsStr::new("settings"),
+            &output,
+            &displaced,
+            &stage,
+            |parent, temp_name| {
+                rustix::fs::lsetxattr(
+                    proc_fd_path(parent, temp_name),
+                    "user.bootc-exchange-test",
+                    b"different",
+                    XattrFlags::empty(),
+                )?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("does not match the planned entry"));
+        assert!(format!("{error:#}").contains("settings"));
+        assert_eq!(fs::read(parent_path.join("settings"))?, b"image");
+        assert!(!parent_path.join("temporary").exists());
+        Ok(())
+    }
+
     #[test]
+    fn host_priority_conflicts_fail_in_preflight_without_mutating_boot() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let boot_path = temp.path().join("boot");
+        fs::create_dir(&image_path)?;
+        fs::create_dir(&host_path)?;
+        fs::create_dir(&boot_path)?;
+        fs::write(boot_path.join("loader.conf"), b"untouched")?;
+        fs::write(image_path.join("passwd"), b"user:x:1000:1000::/:/bin/sh\n")?;
+        fs::write(host_path.join("passwd"), b"user:x:2000:2000::/:/bin/sh\n")?;
+        fs::write(image_path.join("group"), b"users:x:1000:\n")?;
+        fs::write(host_path.join("group"), b"users:x:2000:\n")?;
+
+        let image = cap_dir(&image_path);
+        let host = cap_dir(&host_path);
+        let error = preflight_etc_host_priority(&image, &host, false)
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("conflicting passwd identity"));
+        assert_eq!(fs::read(boot_path.join("loader.conf"))?, b"untouched");
+        Ok(())
+    }
+
     #[test]
+    fn host_priority_preflight_keeps_generated_paths_and_structural_conflicts_fatal() -> Result<()>
+    {
+        for (path, root_ssh) in [
+            (Path::new("fstab"), false),
+            (Path::new("tmpfiles.d/bootc-root-ssh.conf"), true),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let image_path = temp.path().join("image");
+            let host_path = temp.path().join("host");
+            fs::create_dir(&image_path)?;
+            fs::create_dir(&host_path)?;
+            let generated = host_path.join(path);
+            fs::create_dir_all(generated.parent().unwrap())?;
+            fs::write(&generated, b"preserve generated-path conflict")?;
+            let image = cap_dir(&image_path);
+            let host = cap_dir(&host_path);
+            let error = preflight_etc_host_priority(&image, &host, root_ssh)
+                .err()
+                .unwrap();
+            assert!(format!("{error:#}").contains(&path.display().to_string()));
+            if path == Path::new("fstab") {
+                let conflicts = audit_preflight_conflicts(&error);
+                assert_eq!(conflicts.len(), 1);
+                assert_eq!(conflicts[0].path, "/etc/fstab");
+                assert_eq!(conflicts[0].code, "generated_path_conflict");
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        fs::create_dir(&image_path)?;
+        fs::create_dir(&host_path)?;
+        fs::write(image_path.join("collision"), b"image file")?;
+        fs::create_dir(host_path.join("collision"))?;
+        let image = cap_dir(&image_path);
+        let host = cap_dir(&host_path);
+        let error = preflight_etc_host_priority(&image, &host, false)
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("collision"));
+        Ok(())
+    }
+
     #[test]
     fn host_priority_apply_uses_staged_snapshot_and_is_retry_safe() -> Result<()> {
         let temp = tempfile::tempdir()?;
