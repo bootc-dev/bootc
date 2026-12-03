@@ -41,10 +41,9 @@ const BOOTCTL_RANDOM_SEED_MIN_VERSION: u32 = 257;
 /// Mount the first ESP found among backing devices at /boot/efi.
 ///
 /// This is used by the install-alongside path to clean stale bootloader
-/// files before reinstallation.  On multi-device setups only the first
-/// ESP is mounted and cleaned; stale files on additional ESPs are left
-/// in place (bootupd will overwrite them during installation).
-// TODO: clean all ESPs on multi-device setups
+/// files before reinstallation. On multi-device setups, the other ESPs are
+/// cleaned of bootloader configuration through temporary mounts, see
+/// `clean_other_esps()` in install.rs.
 pub(crate) fn mount_esp_part(root: &Dir, root_path: &Utf8Path, is_ostree: bool) -> Result<()> {
     let efi_path = Utf8Path::new(crate::install::BOOT).join(crate::bootloader::EFI_DIR);
     let Some(esp_fd) = root
