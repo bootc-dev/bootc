@@ -962,20 +962,39 @@ impl SourceInfo {
         Self::new(imageref, None, None, root, false)
     }
 
-    fn have_selinux_from_repo(root: &Dir) -> Result<bool> {
+    /// Whether the ostree commit embedded in the image has SELinux labels, or
+    /// `None` if the image doesn't embed an ostree repository.
+    #[context("Checking /ostree/repo for SELinux labels")]
+    fn have_selinux_from_repo(root: &Dir) -> Result<Option<bool>> {
+        const REPO: &str = "ostree/repo";
         let cancellable = ostree::gio::Cancellable::NONE;
 
-        let commit = Command::new("ostree")
-            .args(["--repo=/ostree/repo", "rev-parse", "--single"])
-            .run_get_string()?;
-        let repo = ostree::Repo::open_at_dir(root.as_fd(), "ostree/repo")?;
+        // cap-std refuses to follow an absolute /ostree symlink
+        match rustix::fs::statat(root, REPO, rustix::fs::AtFlags::empty()) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        // An image can embed a repository without shipping the ostree command,
+        // so use libostree here.
+        let repo = ostree::Repo::open_at_dir(root.as_fd(), REPO)?;
+        let commits: Vec<_> = repo
+            .list_commit_objects_starting_with(None, cancellable)
+            .context("Listing commits")?
+            .into_iter()
+            .collect();
+        let commit = match commits.as_slice() {
+            [commit] => commit,
+            [] => anyhow::bail!("No commit objects found"),
+            _ => anyhow::bail!("Multiple commit objects found"),
+        };
         let root = repo
-            .read_commit(commit.trim(), cancellable)
+            .read_commit(commit, cancellable)
             .context("Reading commit")?
             .0;
         let root = root.downcast_ref::<ostree::RepoFile>().unwrap();
         let xattrs = root.xattrs(cancellable)?;
-        Ok(crate::lsm::xattrs_have_selinux(&xattrs))
+        Ok(Some(crate::lsm::xattrs_have_selinux(&xattrs)))
     }
 
     /// Construct a new source information structure
@@ -986,10 +1005,9 @@ impl SourceInfo {
         root: &Dir,
         in_host_mountns: bool,
     ) -> Result<Self> {
-        let selinux = if Path::new("/ostree/repo").try_exists()? {
-            Self::have_selinux_from_repo(root)?
-        } else {
-            lsm::have_selinux_policy(root)?
+        let selinux = match Self::have_selinux_from_repo(root)? {
+            Some(selinux) => selinux,
+            None => lsm::have_selinux_policy(root)?,
         };
         Ok(Self {
             imageref,
@@ -3293,6 +3311,50 @@ pub(crate) async fn install_finalize(target: &Utf8Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_have_selinux_from_repo() -> Result<()> {
+        let cancellable = gio::Cancellable::NONE;
+        // (whether each commit has SELinux labels, None without a repository) => result
+        let cases: &[(Option<&[bool]>, Result<Option<bool>, &str>)] = &[
+            (None, Ok(None)),
+            (Some(&[]), Err("No commit objects found")),
+            (Some(&[false]), Ok(Some(false))),
+            (Some(&[true]), Ok(Some(true))),
+            (Some(&[true, true]), Err("Multiple commit objects found")),
+        ];
+        for (commits, expected) in cases {
+            let td = tempfile::tempdir()?;
+            let root = Dir::open_ambient_dir(td.path(), cap_std::ambient_authority())?;
+            root.create_dir_all("sysroot/ostree")?;
+            root.symlink_contents(td.path().join("sysroot/ostree"), "ostree")?;
+            if let Some(commits) = commits {
+                let repo = ostree::Repo::create_at_dir(
+                    root.as_fd(),
+                    "ostree/repo",
+                    ostree::RepoMode::BareUser,
+                    None,
+                )?;
+                for (i, selinux) in commits.iter().enumerate() {
+                    let tx = repo.auto_transaction(cancellable)?;
+                    let dirmeta =
+                        ostree_ext::fixture::require_dirmeta(&repo, Utf8Path::new("/"), *selinux)?;
+                    let tree = ostree::MutableTree::new();
+                    tree.set_metadata_checksum(&dirmeta);
+                    let tree = repo.write_mtree(&tree, cancellable)?;
+                    let tree = tree.downcast_ref::<ostree::RepoFile>().unwrap();
+                    // A different subject gives each commit its own checksum
+                    let subject = i.to_string();
+                    repo.write_commit(None, Some(&subject), None, None, tree, cancellable)?;
+                    tx.commit(cancellable)?;
+                }
+            }
+            let result =
+                SourceInfo::have_selinux_from_repo(&root).map_err(|e| e.root_cause().to_string());
+            assert_eq!(result, expected.map_err(str::to_owned), "{commits:?}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_composefs_opts_validate() {
