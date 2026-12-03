@@ -2733,12 +2733,28 @@ struct BootupdCapabilities {
     available: Vec<Bootloader>,
 }
 
+/// Whether bootc writes the boot entries and UKIs that grub-cc and
+/// systemd-boot read to every ESP of the target. bootupd installs those
+/// bootloaders on every ESP, so until bootc does, a target with several ESPs
+/// keeps the previous install method: bootctl for systemd-boot, which installs
+/// it on the first ESP only, and the GRUB swap for grub-cc.
+// FIXME: Set once bootc writes entries and UKIs to every ESP,
+// https://github.com/bootc-dev/bootc/issues/2653.
+const ENTRIES_ON_EVERY_ESP: bool = false;
+
+/// Whether bootupd may install grub-cc or systemd-boot on a target with
+/// `esps` ESPs, see [`ENTRIES_ON_EVERY_ESP`].
+fn bootupd_may_install_to(esps: usize) -> bool {
+    esps == 1 || (esps > 1 && ENTRIES_ON_EVERY_ESP)
+}
+
 /// Probe what the image's bootupd can install; `None` when the image ships no
 /// usable bootupd.
 ///
 /// bootupd is only asked which bootloaders it can install when the answer can
 /// change how [`choose_install_method`] installs `requested`: when bootupd
-/// accepts it for `--bootloader` and the target has a single ESP (`esps`).
+/// accepts it for `--bootloader` and may install it to the target's `esps`
+/// ESPs.
 #[context("Probing bootupd in the image")]
 fn probe_bootupd(
     mounted_root: &MountedImageRoot,
@@ -2753,7 +2769,7 @@ fn probe_bootupd(
     let chroot_target = Utf8Path::from_path(mounted_root.root_path())
         .ok_or_else(|| anyhow!("composefs tmpdir path is not valid UTF-8"))?;
     let support = crate::bootloader::BootupdInstallSupport::probe(Some(chroot_target))?;
-    let available = if esps == 1 && support.accepts(requested) {
+    let available = if bootupd_may_install_to(esps) && support.accepts(requested) {
         crate::bootloader::bootupd_available_bootloaders(mounted_root.dir(), chroot_target)?
     } else {
         Vec::new()
@@ -2772,7 +2788,7 @@ fn probe_bootupd(
 /// bootupd also installs on every ESP of the target, while bootc writes the
 /// entries these bootloaders read only for the first ESP (on it, or for
 /// systemd-boot on an XBOOTLDR partition next to it), so several ESPs keep
-/// the previous behaviour.
+/// the previous behaviour, see [`ENTRIES_ON_EVERY_ESP`].
 ///
 /// systemd-boot goes through bootupd whenever it can, since bootupd installs
 /// shim in front of it. That lets it boot with the firmware's stock Secure Boot
@@ -2786,7 +2802,7 @@ fn choose_install_method(
     esps: usize,
 ) -> BootloaderInstallMethod {
     let bootupd_installs = |bootloader: Bootloader| {
-        esps == 1
+        bootupd_may_install_to(esps)
             && bootupd
                 .is_some_and(|c| c.support.accepts(bootloader) && c.available.contains(&bootloader))
     };
@@ -2841,9 +2857,20 @@ fn install_composefs_bootloader(
     };
     let method = choose_install_method(bootloader, bootupd.as_ref(), esps);
     if method == BootloaderInstallMethod::Bootctl && bootupd.is_some() {
-        println!(
-            "Installing systemd-boot with bootctl, without shim: bootupd in the image cannot install it here (that needs a bootupd that accepts --bootloader systemd and finds systemd-boot and shim components in the image, and a single ESP)"
-        );
+        if esps > 1
+            && !bootupd_may_install_to(esps)
+            && bootupd
+                .as_ref()
+                .is_some_and(|c| c.support.accepts(bootloader))
+        {
+            println!(
+                "Installing systemd-boot with bootctl on one ESP, without shim: the target has {esps} ESPs, and bootc writes boot entries to one only, while bootupd would install systemd-boot on all of them"
+            );
+        } else {
+            println!(
+                "Installing systemd-boot with bootctl, without shim: bootupd in the image cannot install it (that needs a bootupd that accepts --bootloader systemd and finds systemd-boot and shim components in the image)"
+            );
+        }
     }
 
     if cfg!(target_arch = "s390x") {
@@ -3251,6 +3278,8 @@ mod tests {
             (GrubCC, None, 1, Swap),
             (Systemd, Some(&with_sd), 1, Bootupd(Systemd)),
             (Systemd, Some(&with_sd), 2, Bootctl),
+            (Systemd, Some(&with_sd), 0, Bootctl),
+            (GrubCC, Some(&with_cc), 0, Swap),
             (Systemd, Some(&with_cc), 1, Bootctl),
             (Systemd, Some(&grub_only), 1, Bootctl),
             (Systemd, Some(&too_old), 1, Bootctl),
