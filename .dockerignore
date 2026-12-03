@@ -8,6 +8,7 @@
 # Toplevel build bits
 !Makefile
 !Cargo.*
+!clippy.toml
 # cargo alias config (defines `cargo xtask` shorthand used in Dockerfile stages)
 !.cargo/config.toml
 # License and doc files needed for RPM

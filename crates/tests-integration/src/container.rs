@@ -545,7 +545,7 @@ pub(crate) fn test_container_ukify_erofs_versions() -> Result<()> {
     for (offset, value) in [(8, 1u32), (16, 1), (36, 2048), (40, 2), (1644, 1660)] {
         image[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
-    image[64..64 + cmdline.len()].copy_from_slice(cmdline.as_bytes());
+    image[64..64 + cmdline.as_bytes().len()].copy_from_slice(cmdline.as_bytes());
     let aboot_image = tools_dir.path().join("android.img");
     fs::write(&aboot_image, image)?;
     let fake_aboot = fake_bin.join("aboot-update");
