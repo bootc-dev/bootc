@@ -80,6 +80,14 @@ g sudo 16
 EOF
 fi
 
+# systemd-oom is present in /etc/passwd and /etc/group in the built C10S image but the
+# base image ships no corresponding sysusers.d entry
+if grep -q '^systemd-oom:' /etc/passwd && ! grep -q -r systemd-oom /usr/lib/sysusers.d; then
+  cat >/usr/lib/sysusers.d/bootc-systemd-oom-workaround.conf <<'EOF'
+u! systemd-oom - "systemd Userspace OOM Killer"
+EOF
+fi
+
 # dhcpcd
 if rpm -q dhcpcd &>/dev/null; then
 if ! grep -q -r dhcpcd /usr/lib/sysusers.d; then
