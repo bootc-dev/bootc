@@ -13,7 +13,7 @@ use std::ops::ControlFlow;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use bootc_utils::PathQuotedDisplay;
 use camino::{Utf8Path, Utf8PathBuf};
 use cap_std::fs::Dir;
@@ -28,7 +28,7 @@ use ostree_ext::ostree_prepareroot;
 use serde::Serialize;
 
 use crate::bootc_composefs::boot::EFI_LINUX;
-use crate::bootc_composefs::image::is_composefs_native;
+use crate::bootc_composefs::image::{defaults_to_composefs_backend, is_composefs_native};
 
 /// Create a default WalkConfiguration with noxdev enabled.
 ///
@@ -44,6 +44,9 @@ fn walk_configuration() -> WalkConfiguration<'static> {
 const BASEIMAGE_REF: &str = "usr/share/doc/bootc/baseimage/base";
 // https://systemd.io/API_FILE_SYSTEMS/ with /var added for us
 const API_DIRS: &[&str] = &["dev", "proc", "sys", "run", "tmp", "var"];
+
+/// Where `bootc install` looks for an ostree repository embedded in the image.
+const EMBEDDED_OSTREE_REPO: &str = "ostree/repo";
 
 /// Only output this many items by default
 const DEFAULT_TRUNCATED_OUTPUT: NonZeroUsize = const { NonZeroUsize::new(5).unwrap() };
@@ -1061,15 +1064,45 @@ fn resolved_runtime_bins() -> Vec<&'static str> {
 #[distributed_slice(LINTS)]
 static LINT_RUNTIME_DEPS: Lint = Lint::new_warning(
     "runtime-deps",
-    "Check that required runtime dependencies are present in the image.",
+    indoc! { r#"
+Check that required runtime dependencies are present in the image. The ostree
+command is not required for images that ship
+/usr/lib/composefs/setup-root-conf.toml and no ostree prepare-root.conf, unless
+they embed an ostree repository.
+"#},
     check_runtime_deps,
 );
+
+/// Whether bootc may run the `ostree` command on this image. The composefs
+/// backend never does. But `bootc install` queries an ostree repository
+/// embedded in the image before it picks a backend.
+fn requires_ostree_command(root: &Dir) -> Result<bool> {
+    let has_prepareroot = ostree_prepareroot::load_config_from_root(root)
+        .context("Loading ostree's prepare-root.conf")?
+        .is_some();
+    if !defaults_to_composefs_backend(root, has_prepareroot)? {
+        return Ok(true);
+    }
+    root.try_exists(EMBEDDED_OSTREE_REPO)
+        .with_context(|| format!("Checking whether {EMBEDDED_OSTREE_REPO} exists"))
+}
+
 fn check_runtime_deps(root: &Dir, _config: &LintExecutionConfig) -> LintResult {
     let mut missing = Vec::new();
     for bin in resolved_runtime_bins() {
-        if !crate::utils::have_executable_in_root(root, bin)? {
-            missing.push(bin);
+        if crate::utils::have_executable_in_root(root, bin)? {
+            continue;
         }
+        // A failed lookup must not hide the results of the other lints
+        let required = bin != "ostree"
+            || requires_ostree_command(root).unwrap_or_else(|e| {
+                tracing::debug!("Assuming that the image needs ostree: {e:#}");
+                true
+            });
+        if !required {
+            continue;
+        }
+        missing.push(bin);
     }
     if missing.is_empty() {
         return lint_ok();
@@ -1086,6 +1119,8 @@ mod tests {
 
     use super::*;
     use crate::bootc_composefs::image::setup_root_conf_path;
+
+    const PREPAREROOT_PATH: &str = "usr/lib/ostree/prepare-root.conf";
 
     static ALTROOT_LINTS: LazyLock<usize> = LazyLock::new(|| {
         LINTS
@@ -1113,7 +1148,6 @@ mod tests {
         root.create_dir("sysroot")?;
         root.symlink_contents("sysroot/ostree", "ostree")?;
 
-        const PREPAREROOT_PATH: &str = "usr/lib/ostree/prepare-root.conf";
         const PREPAREROOT: &str =
             include_str!("../../../baseimage/base/usr/lib/ostree/prepare-root.conf");
         root.create_dir_all(Utf8Path::new(PREPAREROOT_PATH).parent().unwrap())?;
@@ -1561,10 +1595,7 @@ mod tests {
         // This should pass as the fixture includes a valid composefs config.
         check_composefs(&td, config).unwrap().unwrap();
 
-        td.write(
-            "usr/lib/ostree/prepare-root.conf",
-            b"[composefs]\nenabled = false",
-        )?;
+        td.write(PREPAREROOT_PATH, b"[composefs]\nenabled = false")?;
         // Now it should fail because composefs is explicitly disabled.
         assert!(check_composefs(&td, config).unwrap().is_err());
 
@@ -1884,6 +1915,54 @@ mod tests {
         assert_eq!(
             resolve_runtime_bins("dtool", "dtool"),
             ["chcon", "dtool", "ostree", "setpriv", "systemctl", "zstd"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_runtime_deps_composefs() -> Result<()> {
+        let config = &LintExecutionConfig::default();
+        let setup_root = setup_root_conf_path();
+        let repo_config = &format!("{EMBEDDED_OSTREE_REPO}/config");
+        // (files present in the image, missing binary) => reported as missing
+        let cases: &[(&[&str], &str, bool)] = &[
+            (&[setup_root], "ostree", false),
+            (&[setup_root], "setpriv", true),
+            // Without a setup-root configuration, or with both, ostree is the default
+            (&[], "ostree", true),
+            (&[PREPAREROOT_PATH], "ostree", true),
+            (&[setup_root, PREPAREROOT_PATH], "ostree", true),
+            (&[setup_root, repo_config], "ostree", true),
+        ];
+        let fixture_without = |files: &[&str], missing: &str| -> Result<_> {
+            let root = fixture()?;
+            for f in files {
+                root.create_dir_all(Utf8Path::new(f).parent().unwrap())?;
+                root.write(f, "")?;
+            }
+            for bin in resolved_runtime_bins() {
+                if bin != missing {
+                    add_runtime_bin(&root, bin)?;
+                }
+            }
+            Ok(root)
+        };
+        for &(files, missing, reported) in cases {
+            let root = &fixture_without(files, missing)?;
+            let err = check_runtime_deps(root, config)?.err();
+            let expected =
+                reported.then(|| format!("Missing required runtime dependencies: {missing}"));
+            assert_eq!(err.map(|e| e.to_string()), expected, "{files:?}");
+        }
+
+        // A configuration that can't be read is a warning, not a runtime error
+        let root = &fixture_without(&[setup_root], "ostree")?;
+        root.create_dir_all("etc/ostree")?;
+        root.symlink_contents("/dev/null", "etc/ostree/prepare-root.conf")?;
+        let err = check_runtime_deps(root, config)?.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Missing required runtime dependencies: ostree"
         );
         Ok(())
     }
