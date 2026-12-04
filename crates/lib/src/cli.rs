@@ -391,6 +391,10 @@ pub(crate) enum InstallOpts {
     /// the running host root filesystem. Currently, the host root filesystem's `/boot` partition
     /// will be wiped, but the content of the existing root will otherwise be retained, and will
     /// need to be cleaned up if desired when rebooted into the new root.
+    ///
+    /// When migrating from a package-mode system, use `--experimental --preserve-var` to copy
+    /// `/var` data into the new deployment before rebooting, and `--merge-etc` for
+    /// host-priority `/etc` reconciliation. `--preserve-var` is experimental.
     ToExistingRoot(crate::install::InstallToExistingRootOpts),
     /// Nondestructively create a fresh installation state inside an existing bootc system.
     ///
@@ -2679,8 +2683,18 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
             #[cfg(feature = "install-to-disk")]
             InstallOpts::ToDisk(opts) => crate::install::install_to_disk(opts).await,
             InstallOpts::ToFilesystem(opts) => {
-                crate::install::install_to_filesystem(opts, false, crate::install::Cleanup::Skip)
-                    .await
+                let mut audit_state = None;
+                crate::install::install_to_filesystem(
+                    opts,
+                    false,
+                    crate::install::Cleanup::Skip,
+                    false,
+                    false,
+                    None,
+                    &mut audit_state,
+                )
+                .await
+                .map(|_| ())
             }
             InstallOpts::ToExistingRoot(opts) => {
                 crate::install::install_to_existing_root(opts).await
