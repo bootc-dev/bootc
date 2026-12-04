@@ -3559,6 +3559,7 @@ dependencies = [
  "anyhow",
  "bcvk-qemu",
  "bootc-initramfs-setup",
+ "bootc-internal-blockdev",
  "camino",
  "cap-std-ext",
  "clap",
