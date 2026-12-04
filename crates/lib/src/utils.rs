@@ -239,7 +239,12 @@ impl From<std::io::Error> for EfiError {
     }
 }
 
-pub fn read_uefi_var(var_name: &str) -> Result<String, EfiError> {
+/// Read the raw contents of an EFI variable from efivarfs, including the
+/// leading 4 attribute bytes
+///
+/// Returns [`EfiError::SystemNotUEFI`] when efivarfs is not mounted and
+/// [`EfiError::MissingVar`] when the variable does not exist
+pub fn read_uefi_var_raw(var_name: &str) -> Result<Vec<u8>, EfiError> {
     use crate::install::EFIVARFS;
     use cap_std_ext::cap_std::ambient_authority;
 
@@ -249,11 +254,31 @@ pub fn read_uefi_var(var_name: &str) -> Result<String, EfiError> {
         Err(e) => Err(e)?,
     };
 
-    match efivarfs.open(var_name) {
-        Ok(f) => parse_efi_var(f),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(EfiError::MissingVar),
+    let mut file = match efivarfs.open(var_name) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(EfiError::MissingVar),
         Err(e) => Err(e)?,
-    }
+    };
+
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub fn read_uefi_var(var_name: &str) -> Result<String, EfiError> {
+    let bytes = read_uefi_var_raw(var_name)?;
+    parse_efi_var(&bytes)
+}
+
+/// Read an EFI variable whose value is a single byte flag like SecureBoot
+/// and return that byte
+pub fn read_uefi_var_byte(var_name: &str) -> Result<u8, EfiError> {
+    let bytes = read_uefi_var_raw(var_name)?;
+    // 4 attribute bytes followed by the single data byte
+    bytes
+        .get(4)
+        .copied()
+        .ok_or(EfiError::InvalidData("EFI flag variable has no data byte"))
 }
 
 /// Parse the raw contents of an efivarfs EFI variable into its string value.
@@ -267,10 +292,7 @@ pub fn read_uefi_var(var_name: &str) -> Result<String, EfiError> {
 /// Practically the output of each efivar is composed of:
 ///
 /// 4_bytes_of_attributes + efivar_data
-fn parse_efi_var(mut reader: impl Read) -> Result<String, EfiError> {
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes)?;
-
+fn parse_efi_var(bytes: &[u8]) -> Result<String, EfiError> {
     let Some((_, data)) = bytes.split_at_checked(4) else {
         return Err(EfiError::InvalidData("EFI variable is too short"));
     };

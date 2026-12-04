@@ -148,6 +148,20 @@
           "description": "Whether fs-verity validation is optional",
           "type": "boolean"
         },
+        "sealed": {
+          "description": "Whether this system is a \"sealed\" system or not\nTrue if UKI booted + SecureBoot + FsVerity enabled\n`None` if this was not evaluated",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "secureBoot": {
+          "description": "Whether UEFI Secure Boot is enabled\n`None` if this was not evaluated",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "verity": {
           "description": "The erofs verity",
           "type": "string"
