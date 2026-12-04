@@ -143,6 +143,18 @@ def third_boot_verify [] {
     bootc rollback
     assert_rollback_queued false
 
+    # Hosts never updated through bootc have no /sysroot/ostree/bootc, and
+    # rollback must still succeed there.
+    # https://github.com/bootc-dev/bootc/issues/2687
+    if not $is_composefs {
+        unshare -m /bin/sh -c 'mount -o remount,rw /sysroot && mv /sysroot/ostree/bootc /sysroot/ostree/bootc.saved'
+        bootc rollback
+        assert ("/sysroot/ostree/bootc" | path exists)
+        bootc rollback
+        assert_rollback_queued false
+        unshare -m /bin/sh -c 'mount -o remount,rw /sysroot && rm -rf /sysroot/ostree/bootc && mv /sysroot/ostree/bootc.saved /sysroot/ostree/bootc'
+    }
+
     tmt-reboot
 }
 
