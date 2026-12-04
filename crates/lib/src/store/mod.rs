@@ -1116,16 +1116,29 @@ impl Storage {
     pub(crate) fn update_mtime(&self) -> Result<()> {
         // On composefs-only systems ostree is not initialized, so fall
         // back to the physical root directly.
-        let sysroot_dir = if let Ok(ostree) = self.get_ostree() {
-            crate::utils::sysroot_dir(ostree).context("Reopen sysroot directory")?
+        if let Ok(ostree) = self.get_ostree() {
+            let sysroot_dir =
+                crate::utils::sysroot_dir(ostree).context("Reopen sysroot directory")?;
+            touch_ostree_bootc_root(&sysroot_dir)
         } else {
-            self.physical_root.try_clone()?
-        };
-
-        sysroot_dir
-            .update_timestamps(std::path::Path::new(BOOTC_ROOT))
-            .context("update_timestamps")
+            self.physical_root
+                .update_timestamps(std::path::Path::new(BOOTC_ROOT))
+                .context("update_timestamps")
+        }
     }
+}
+
+/// Update the timestamps of `ostree/bootc` on an ostree sysroot, creating
+/// it first if needed. It is missing on hosts that were never updated
+/// through bootc, e.g. installed with coreos-installer and updated with
+/// rpm-ostree, where `bootc rollback` is the first bootc write.
+fn touch_ostree_bootc_root(sysroot_dir: &Dir) -> Result<()> {
+    sysroot_dir
+        .create_dir_all(BOOTC_ROOT)
+        .with_context(|| format!("Creating {BOOTC_ROOT}"))?;
+    sysroot_dir
+        .update_timestamps(std::path::Path::new(BOOTC_ROOT))
+        .context("update_timestamps")
 }
 
 #[cfg(test)]
@@ -1136,6 +1149,23 @@ mod tests {
     /// etc.) in addition to permission bits. This constant masks to only
     /// the permission bits (owner/group/other rwx).
     const PERMS: Mode = Mode::from_raw_mode(0o777);
+
+    #[test]
+    fn test_touch_ostree_bootc_root() -> Result<()> {
+        let td = cap_std_ext::cap_tempfile::TempDir::new(cap_std::ambient_authority())?;
+        td.create_dir("ostree")?;
+
+        // https://github.com/bootc-dev/bootc/issues/2687
+        touch_ostree_bootc_root(&td)?;
+        assert!(td.symlink_metadata(BOOTC_ROOT)?.is_dir());
+
+        // Existing contents are kept
+        td.create_dir(format!("{BOOTC_ROOT}/storage"))?;
+        touch_ostree_bootc_root(&td)?;
+        assert!(td.try_exists(format!("{BOOTC_ROOT}/storage"))?);
+
+        Ok(())
+    }
 
     #[test]
     fn test_ensure_composefs_dir_mode() -> Result<()> {
