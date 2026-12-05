@@ -2,6 +2,20 @@
 
 These are intended to run via tmt.
 
+## Bundled libostree
+
+`BOOTC_bundled_libostree=1` replaces bootc in the test image with a build that
+bundles libostree (see `just list-variants`), and the `just` recipes pass it to
+the tests. `readonly/057-test-bundled-libostree.nu` then checks that bootc
+loads `/usr/lib/bootc/lib/libostree-1.so.1`. Without the variable, it checks
+that the file doesn't exist. Only the composefs variant supports it:
+
+```console
+git submodule update --init --recursive
+export BOOTC_variant=composefs BOOTC_bundled_libostree=1
+just test-tmt readonly
+```
+
 ## Composefs EROFS V1/V2 regression coverage
 
 The existing `BOOTC_erofs_version` configuration selects the format while the

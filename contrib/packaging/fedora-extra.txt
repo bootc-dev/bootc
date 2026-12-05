@@ -7,3 +7,14 @@ git-core
 jq
 # We now always build a package in the container build
 rpm-build
+# To build libostree for WITH_BUNDLED_LIBOSTREE
+autoconf
+automake
+bison
+e2fsprogs-devel
+glib2-devel
+libmount-devel
+libselinux-devel
+libtool
+xz-devel
+zlib-devel
