@@ -233,9 +233,12 @@ pub(crate) const ARCH_USES_EFI: bool = cfg!(any(target_arch = "x86_64", target_a
 
 pub(crate) const EFI_LOADER_INFO: &str = "LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 
+/// The ostree repository option for the bootloader backend.
+const REPO_BOOTLOADER: &str = "sysroot.bootloader";
+
 const DEFAULT_REPO_CONFIG: &[(&str, &str)] = &[
     // Default to avoiding grub2-mkconfig etc.
-    ("sysroot.bootloader", "none"),
+    (REPO_BOOTLOADER, "none"),
     // Always flip this one on because we need to support alongside installs
     // to systems without a separate boot partition.
     ("sysroot.bootprefix", "true"),
@@ -1040,6 +1043,21 @@ pub(crate) fn print_configuration(opts: InstallPrintConfigurationOpts) -> Result
     anyhow::Ok(install_config.to_canon_json_writer(stdout)?)
 }
 
+/// Set `section.key` options in the configuration of an ostree repository,
+/// like `ostree config set`.
+#[context("Setting ostree repo config")]
+fn set_repo_config(repo: &ostree::Repo, options: &[(&str, &str)]) -> Result<()> {
+    let config = repo.copy_config();
+    for (option, value) in options {
+        let (section, key) = option
+            .split_once('.')
+            .ok_or_else(|| anyhow!("Expected section.key, found {option}"))?;
+        config.set_string(section, key, value);
+    }
+    repo.write_config_and_reload(&config)?;
+    Ok(())
+}
+
 #[context("Creating ostree deployment")]
 async fn initialize_ostree_root(state: &State, root_setup: &RootSetup) -> Result<(Storage, bool)> {
     let sepolicy = state.load_policy()?;
@@ -1099,13 +1117,6 @@ async fn initialize_ostree_root(state: &State, root_setup: &RootSetup) -> Result
         .chain(ostree_opts)
         .collect();
 
-    for (k, v) in repo_config.iter() {
-        Command::new("ostree")
-            .args(["config", "--repo", "ostree/repo", "set", k, v])
-            .cwd_dir(rootfs_dir.try_clone()?)
-            .run_capture_stderr()?;
-    }
-
     let sysroot = {
         let path = format!(
             "/proc/{}/fd/{}",
@@ -1116,6 +1127,7 @@ async fn initialize_ostree_root(state: &State, root_setup: &RootSetup) -> Result
     };
     sysroot.load(cancellable)?;
     let repo = &sysroot.repo();
+    set_repo_config(repo, &repo_config)?;
 
     let repo_verity_state = ostree_ext::fsverity::is_verity_enabled(&repo)?;
     let prepare_root_composefs = state
@@ -1287,19 +1299,8 @@ async fn install_container(
     // config before deploying the commit
     if ostree_ext::bootabletree::commit_has_aboot_img(&merged_ostree_root, None)? {
         tracing::debug!("Setting bootloader to aboot");
-        Command::new("ostree")
-            .args([
-                "config",
-                "--repo",
-                "ostree/repo",
-                "set",
-                "sysroot.bootloader",
-                "aboot",
-            ])
-            .cwd_dir(root_setup.physical_root.try_clone()?)
-            .run_capture_stderr()
+        set_repo_config(&sysroot.repo(), &[(REPO_BOOTLOADER, "aboot")])
             .context("Setting bootloader config to aboot")?;
-        sysroot.repo().reload_config(None::<&gio::Cancellable>)?;
     }
 
     // Keep this in sync with install/completion.rs for the Anaconda fixups
@@ -2407,17 +2408,8 @@ async fn install_to_filesystem_impl(
         // this needs to be done after the ostree commit is deployed,
         // as we don't want zipl to run during the initial ostree deployment.
         if cfg!(target_arch = "s390x") {
-            Command::new("ostree")
-                .args([
-                    "config",
-                    "--repo",
-                    "ostree/repo",
-                    "set",
-                    "sysroot.bootloader",
-                    "zipl",
-                ])
-                .cwd_dir(rootfs.physical_root.try_clone()?)
-                .run_capture_stderr()
+            let repo = ostree::Repo::open_at_dir(rootfs.physical_root.as_fd(), "ostree/repo")?;
+            set_repo_config(&repo, &[(REPO_BOOTLOADER, "zipl")])
                 .context("Setting bootloader config to zipl")?;
         }
     }
@@ -3703,6 +3695,26 @@ UUID=boot-uuid /boot ext4 defaults 0 0
         assert!(!result.contains("debug"));
         assert!(result.contains("foo=baz"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_set_repo_config() -> Result<()> {
+        let td = cap_std_ext::cap_tempfile::tempdir(cap_std::ambient_authority())?;
+        let repo =
+            ostree::Repo::create_at_dir(td.as_fd(), "repo", ostree::RepoMode::BareUser, None)?;
+
+        set_repo_config(&repo, DEFAULT_REPO_CONFIG)?;
+        set_repo_config(&repo, &[(REPO_BOOTLOADER, "aboot")])?;
+        assert!(set_repo_config(&repo, &[("nosection", "value")]).is_err());
+
+        // Both the open repository and the file on disk have the new values
+        let reopened = ostree::Repo::open_at_dir(td.as_fd(), "repo")?;
+        for repo in [repo, reopened] {
+            let config = repo.copy_config();
+            assert_eq!(config.string("sysroot", "bootloader")?, "aboot");
+            assert_eq!(config.string("sysroot", "readonly")?, "true");
+        }
         Ok(())
     }
 }
