@@ -91,6 +91,35 @@ if ! rpm -q ostree 2>/dev/null | grep -q "2026\." ; then
     esac
 fi
 
+# Temporary: ostree before 2026.7 drops a staged deployment at shutdown
+# ("Remounting /boot read-write: Invalid argument") when the ESP automount
+# that systemd-gpt-auto-generator stacks on /boot has idled out before
+# staging. Fedora still ships 2026.4, so take ostree from the CoreOS
+# continuous copr, and only ostree: the copr also carries bootc.
+# xref https://github.com/bootc-dev/bootc/issues/2622
+# xref https://github.com/ostreedev/ostree/pull/3690
+# TODO: Remove this block once Fedora ships ostree >= 2026.7
+ostree_older_than() {
+    test "$(rpm --eval "%{lua:print(rpm.vercmp('$(rpm -q --qf '%{VERSION}' ostree)', '$1'))}")" = -1
+}
+case "${ID}" in
+    fedora)
+        if ostree_older_than 2026.7; then
+            copr=https://download.copr.fedorainfracloud.org/results/@CoreOS/continuous
+            dnf -y \
+                --repofrompath="coreos-continuous,${copr}/fedora-\$releasever-\$basearch/" \
+                --setopt=coreos-continuous.gpgcheck=1 \
+                --setopt=coreos-continuous.gpgkey="${copr}/pubkey.gpg" \
+                --setopt=coreos-continuous.includepkgs='ostree,ostree-libs,ostree-grub2' \
+                upgrade ostree ostree-libs
+            if ostree_older_than 2026.7; then
+                echo "error: ostree is still older than 2026.7" 1>&2
+                exit 1
+            fi
+        fi
+        ;;
+esac
+
 dnf clean all
 # Clean logs and caches
 rm /var/log/* /var/cache /var/lib/{dnf,rpm-state,rhsm} -rf
