@@ -836,6 +836,17 @@ impl State {
         Ok(())
     }
 
+    /// The kernel arguments for a new install; see [`merge_install_kargs`].
+    pub(crate) fn install_kargs(&self, root_kargs: &Cmdline, kargsd: &Cmdline) -> CmdlineOwned {
+        merge_install_kargs(
+            root_kargs,
+            self.install_config.as_ref(),
+            kargsd,
+            self.config_opts.karg_delete.as_deref(),
+            self.config_opts.karg.as_deref(),
+        )
+    }
+
     /// Return an error if kernel arguments are provided, for prebuilt boot artifacts
     pub(crate) fn require_no_kargs_for_immutable_boot(&self) -> Result<()> {
         if self
@@ -1339,48 +1350,7 @@ async fn install_container(
     }
 
     // Keep this in sync with install/completion.rs for the Anaconda fixups
-    let install_config_kargs = state.install_config.as_ref().and_then(|c| c.kargs.as_ref());
-    let install_config_karg_deletes = state
-        .install_config
-        .as_ref()
-        .and_then(|c| c.karg_deletes.as_ref());
-
-    // Final kargs, in order:
-    // - root filesystem kargs
-    // - install config kargs
-    // - kargs.d from container image
-    // - args specified on the CLI
-    let mut kargs = Cmdline::new();
-    let mut karg_deletes = Vec::<&str>::new();
-
-    kargs.extend(&root_setup.kargs);
-
-    if let Some(install_config_kargs) = install_config_kargs {
-        for karg in install_config_kargs {
-            kargs.extend(&Cmdline::from(karg.as_str()));
-        }
-    }
-
-    kargs.extend(&kargsd);
-
-    // delete kargs before processing cli kargs, so cli kargs can override all other configs
-    if let Some(install_config_karg_deletes) = install_config_karg_deletes {
-        for karg_delete in install_config_karg_deletes {
-            karg_deletes.push(karg_delete);
-        }
-    }
-    if let Some(deletes) = state.config_opts.karg_delete.as_ref() {
-        for karg_delete in deletes {
-            karg_deletes.push(karg_delete);
-        }
-    }
-    delete_kargs(&mut kargs, &karg_deletes);
-
-    if let Some(cli_kargs) = state.config_opts.karg.as_ref() {
-        for karg in cli_kargs {
-            kargs.extend(karg);
-        }
-    }
+    let kargs = state.install_kargs(&root_setup.kargs, &kargsd);
 
     // Finally map into &[&str] for ostree_container
     let kargs_strs: Vec<&str> = kargs.iter_str().collect();
@@ -1459,6 +1429,49 @@ async fn install_container(
         &state.selinux_state,
     )?;
     Ok((deployment, aleph))
+}
+
+/// Merge the kernel arguments for a new install, in order:
+/// - root filesystem kargs
+/// - install config kargs
+/// - kargs.d from the container image
+/// - args specified on the CLI
+///
+/// The install config and CLI deletes are applied before the CLI kargs, so
+/// CLI kargs can override all other configs.
+pub(crate) fn merge_install_kargs(
+    root_kargs: &Cmdline,
+    install_config: Option<&config::InstallConfiguration>,
+    kargsd: &Cmdline,
+    cli_karg_deletes: Option<&[String]>,
+    cli_kargs: Option<&[CmdlineOwned]>,
+) -> CmdlineOwned {
+    let mut kargs = Cmdline::new();
+    kargs.extend(root_kargs);
+
+    for karg in install_config
+        .and_then(|c| c.kargs.as_deref())
+        .unwrap_or_default()
+    {
+        kargs.extend(&Cmdline::from(karg.as_str()));
+    }
+
+    kargs.extend(kargsd);
+
+    let karg_deletes = install_config
+        .and_then(|c| c.karg_deletes.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .chain(cli_karg_deletes.unwrap_or_default())
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    delete_kargs(&mut kargs, &karg_deletes);
+
+    for karg in cli_kargs.unwrap_or_default() {
+        kargs.extend(karg);
+    }
+
+    kargs
 }
 
 pub(crate) fn delete_kargs(existing: &mut Cmdline, deletes: &Vec<&str>) {
@@ -4070,5 +4083,65 @@ UUID=boot-uuid /boot ext4 defaults 0 0
 
         assert!(root.join(DESTRUCTIVE_CLEANUP).is_file());
         Ok(())
+    }
+
+    #[test]
+    fn test_merge_install_kargs() {
+        let root = Cmdline::from("root=UUID=abc rw");
+        let kargsd = Cmdline::from("kd=1 other=2");
+        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // (config kargs, config karg-deletes, --karg-delete, --karg, expected)
+        let cases: &[(&[&str], &[&str], &[&str], &[&str], &str)] = &[
+            (&[], &[], &[], &[], "root=UUID=abc rw kd=1 other=2"),
+            (
+                &["cfg=1"],
+                &[],
+                &[],
+                &[],
+                "root=UUID=abc rw cfg=1 kd=1 other=2",
+            ),
+            // Deletes apply to config kargs and kargs.d alike
+            (
+                &["cfg=1"],
+                &["kd=1"],
+                &["cfg"],
+                &[],
+                "root=UUID=abc rw other=2",
+            ),
+            // A karg deleted from kargs.d can be set again on the CLI
+            (
+                &[],
+                &[],
+                &["kd"],
+                &["kd=3"],
+                "root=UUID=abc rw other=2 kd=3",
+            ),
+        ];
+
+        for (cfg_kargs, cfg_deletes, cli_deletes, cli_kargs, expected) in cases {
+            let config = config::InstallConfiguration {
+                kargs: Some(strings(cfg_kargs)),
+                karg_deletes: Some(strings(cfg_deletes)),
+                ..Default::default()
+            };
+            let cli_deletes = strings(cli_deletes);
+            let cli_kargs = cli_kargs
+                .iter()
+                .map(|k| Cmdline::from(k.to_string()))
+                .collect::<Vec<_>>();
+            let kargs = merge_install_kargs(
+                &root,
+                Some(&config),
+                &kargsd,
+                Some(cli_deletes.as_slice()),
+                Some(cli_kargs.as_slice()),
+            );
+            assert_eq!(kargs.to_string(), *expected);
+        }
+
+        // No install config and no CLI options
+        let kargs = merge_install_kargs(&root, None, &kargsd, None, None);
+        assert_eq!(kargs.to_string(), "root=UUID=abc rw kd=1 other=2");
     }
 }
