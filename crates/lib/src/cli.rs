@@ -2411,6 +2411,7 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
         Opt::Edit(opts) => edit(opts).await,
         Opt::UsrOverlay(opts) => {
             use crate::store::Environment;
+            require_root(false)?;
             let env = Environment::detect()?;
             let access_mode = if opts.read_only {
                 FilesystemOverlayAccessMode::ReadOnly
