@@ -52,6 +52,26 @@ make install DISABLE_DOCS=1 DESTDIR=/path/to/staging/root
 This also drops the build-time dependency on `go-md2man`. The base image
 files under `$(prefix)/share/doc/bootc` are still installed.
 
+### Bundling libostree
+
+`bootc` links to the system's libostree by default, and needs version 2025.3 or
+later. To build on a distribution with an older one, use the libostree in the
+git submodule instead:
+
+```bash
+git submodule update --init --recursive
+make install WITH_BUNDLED_LIBOSTREE=1 DISABLE_DOCS=1 DESTDIR=/path/to/staging/root
+```
+
+Building libostree needs autotools, bison, and the development files for
+glib, libmount, libselinux, e2fsprogs, liblzma and zlib. See
+`contrib/packaging/debian-build-deps.txt` for the Debian packages.
+
+This also installs a private `libostree-1.so.1` in `$(prefix)/lib/bootc/lib`.
+Such a build only supports the composefs backend, and doesn't need the
+distribution's ostree package. Release source tarballs don't include the
+submodule, so build this from a git checkout.
+
 ### Optional Installation Targets
 
 #### install-ostree-hooks

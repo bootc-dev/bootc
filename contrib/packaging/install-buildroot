@@ -1,9 +1,14 @@
 #!/bin/bash
-# Install buildroot requirements for Fedora derivatives
+# Install buildroot requirements for Fedora and Debian derivatives
 set -xeuo pipefail
 cd $(dirname $0)
 . /usr/lib/os-release
 case "${ID}${ID_LIKE:-}" in
+  *debian*)
+    apt-get update
+    grep -Ev -e '^#' debian-build-deps.txt | xargs apt-get -y install --no-install-recommends
+    exit 0
+    ;;
   *centos*|*rhel*)
     # We'll use crb at build time
     dnf config-manager --set-enabled crb

@@ -241,6 +241,23 @@ echo "Fast sysext created (binary only):"
 find /out/bootc -type f
 EORUN
 
+# The libostree git submodule. It stays out of the main build context, so that
+# it only affects the stage below. Pass it with
+# --build-context=libostree-src=third_party/ostree; otherwise it is empty.
+FROM scratch as libostree-src
+
+# Install bootc into /out with `make install`, without any packaging. Unlike the
+# stages above, this also works on a Debian base.
+FROM buildroot as make-install
+# Set to 1 to link to the libostree from our git submodule (see the Makefile)
+ARG WITH_BUNDLED_LIBOSTREE
+# One target cache per base: what a newer base builds may not run on an older one.
+ARG base
+RUN --network=none --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
+    --mount=type=bind,from=libostree-src,target=/src/third_party/ostree \
+    --mount=type=cache,id=make-install-${base},target=/src/target --mount=type=cache,target=/var/roothome \
+    make install DESTDIR=/out DISABLE_DOCS=1 WITH_BUNDLED_LIBOSTREE="${WITH_BUNDLED_LIBOSTREE}"
+
 # This image signs systemd-boot using our key, and writes the resulting binary into /out
 FROM tools as sdboot-signed
 # The certificate is also a build secret, but secrets aren't part of the layer
