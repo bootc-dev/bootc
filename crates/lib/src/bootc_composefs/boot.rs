@@ -108,7 +108,7 @@ use crate::bootc_composefs::repo::BootImage;
 use crate::bootc_composefs::state::{get_booted_bls, write_composefs_state};
 use crate::bootc_composefs::status::build_composefs_karg;
 use crate::bootc_composefs::uki_addon::{UkiAddonType, UkiAddonsList, list_installed_uki_addons};
-use crate::bootc_kargs::compute_new_kargs;
+use crate::bootc_kargs::{compute_new_kargs, get_kargs_in_root};
 use crate::composefs_consts::{
     BLS_ENTRY_FILE_PREFIX, TYPE1_BOOT_DIR_PREFIX, TYPE1_ENT_PATH, TYPE1_ENT_PATH_STAGED,
 };
@@ -836,15 +836,8 @@ pub(crate) fn setup_composefs_bls_boot(
     let (boot_partition, mut cmdline_refs, bootloader) = match setup_type {
         BootSetupType::Setup((root_setup, state, postfetch, allow_missing_fsverity)) => {
             // root_setup.kargs has [root=UUID=<UUID>, "rw"]
-            let mut cmdline_options = Cmdline::new();
-
-            cmdline_options.extend(&root_setup.kargs);
-
-            if let Some(user_kargs) = &state.config_opts.karg {
-                for karg in user_kargs {
-                    cmdline_options.extend(karg);
-                }
-            }
+            let kargsd = get_kargs_in_root(mounted_erofs, std::env::consts::ARCH)?;
+            let mut cmdline_options = state.install_kargs(&root_setup.kargs, &kargsd);
 
             let composefs_cmdline =
                 build_composefs_karg(id.clone(), format_version, allow_missing_fsverity);
@@ -913,15 +906,12 @@ pub(crate) fn setup_composefs_bls_boot(
         }
     };
 
-    let is_upgrade = matches!(setup_type, BootSetupType::Upgrade(..));
-
-    let current_root = if is_upgrade {
-        Some(&Dir::open_ambient_dir("/", ambient_authority()).context("Opening root")? as &Dir)
-    } else {
-        None
-    };
-
-    compute_new_kargs(mounted_erofs, current_root, &mut cmdline_refs)?;
+    // A new install already has the kargs.d entries from install_kargs()
+    if matches!(setup_type, BootSetupType::Upgrade(..)) {
+        let current_root =
+            Dir::open_ambient_dir("/", ambient_authority()).context("Opening root")?;
+        compute_new_kargs(mounted_erofs, Some(&current_root), &mut cmdline_refs)?;
+    }
 
     let (entry_paths, _tmpdir_guard) = match bootloader.kind()? {
         BootloaderKind::GRUBClassic => {
