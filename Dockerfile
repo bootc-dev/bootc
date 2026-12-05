@@ -4,6 +4,10 @@
 
 # Note this is usually overridden via Justfile
 ARG base=quay.io/centos-bootc/centos-bootc:stream10
+# 0 or 1. Set to 1 to replace bootc in the image with a `make install` build
+# that bundles libostree; see the make-install stage. Only for the composefs
+# backend.
+ARG bundled_libostree=0
 
 # This first image captures a snapshot of the source code,
 # note all the exclusions in .dockerignore.
@@ -241,6 +245,30 @@ echo "Fast sysext created (binary only):"
 find /out/bootc -type f
 EORUN
 
+# The libostree git submodule. It stays out of the main build context, so that
+# it only affects the stage below. Pass it with
+# --build-context=libostree-src=third_party/ostree; otherwise it is empty.
+FROM scratch as libostree-src
+
+# Install bootc into /out with `make install`, without any packaging, linked to
+# the libostree from our git submodule (WITH_BUNDLED_LIBOSTREE in the Makefile).
+FROM buildroot as make-install
+# One target cache per base: what a newer base builds may not run on an older one.
+ARG base
+# No package splits out the debug info here, and bootc copies itself to /tmp
+# when it re-execs for SELinux, so leave the debug info out.
+RUN --network=none --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
+    --mount=type=bind,from=libostree-src,target=/src/third_party/ostree \
+    --mount=type=cache,id=make-install-${base},target=/src/target --mount=type=cache,target=/var/roothome \
+    CARGO_PROFILE_RELEASE_DEBUG=false make install DESTDIR=/out DISABLE_DOCS=1 WITH_BUNDLED_LIBOSTREE=1
+
+# What base-penultimate copies over the image. It is empty unless
+# bundled_libostree=1, so that only then does the build need make-install.
+FROM scratch as bootc-overlay-0
+FROM scratch as bootc-overlay-1
+COPY --from=make-install /out/ /
+FROM bootc-overlay-${bundled_libostree} as bootc-overlay
+
 # This image signs systemd-boot using our key, and writes the resulting binary into /out
 FROM tools as sdboot-signed
 # The certificate is also a build secret, but secrets aren't part of the layer
@@ -313,16 +341,24 @@ COPY --from=update-generated-from-code /src/docs/src/*.schema.json /docs/src/
 
 # Perform all filesystem transformations except generating the sealed UKI (if configured)
 FROM base as base-penultimate
+ARG bundled_libostree
 ARG variant
 ARG bootloader
 ARG boot_type
 ARG baseconfigs=""
 
-# Switch to a signed systemd-boot, if configured
+# Copy the bundled-libostree bootc over the packaged one, and switch to a
+# signed systemd-boot, if configured
 RUN --network=none --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
     --mount=type=bind,from=packaging,src=/,target=/run/packaging \
-    --mount=type=bind,from=sdboot-signed,src=/,target=/run/sdboot-signed <<EORUN
+    --mount=type=bind,from=sdboot-signed,src=/,target=/run/sdboot-signed \
+    --mount=type=bind,from=bootc-overlay,src=/,target=/run/bootc-overlay <<EORUN
 set -xeuo pipefail
+
+# Unlike `cp -a`, this leaves the metadata of existing directories, like /usr, alone
+if [[ "${bundled_libostree}" == 1 ]]; then
+  tar -C /run/bootc-overlay -cf - . | tar -C / -xf - --no-overwrite-dir
+fi
 
 if [[ "${bootloader}" == "systemd" ]]; then
   /run/packaging/switch-to-sdboot /run/sdboot-signed

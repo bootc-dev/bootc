@@ -49,6 +49,13 @@ seal_state := env("BOOTC_seal_state", "unsealed")
 erofs_version := env("BOOTC_erofs_version", "v1")
 # Baseconfigs to inject into the image for testing (e.g. "etc-transient" or "root-transient")
 baseconfigs := env("BOOTC_baseconfigs", "")
+# Set to 1 to replace bootc in the image with a build that bundles libostree
+# (WITH_BUNDLED_LIBOSTREE in the Makefile). Only for variant=composefs.
+# Needs `git submodule update --init --recursive`.
+_bundled_libostree_from_env := env("BOOTC_bundled_libostree", "")
+bundled_libostree := if _bundled_libostree_from_env == "1" { "1" } \
+    else if _bundled_libostree_from_env =~ '^0?$' { "0" } \
+    else { error("BOOTC_bundled_libostree must be 0 or 1") }
 # Base container image to build from
 base := env("BOOTC_base", "quay.io/centos-bootc/centos-bootc:stream10")
 # Buildroot base image
@@ -63,6 +70,8 @@ no_auto_local_deps := env("BOOTC_no_auto_local_deps", "")
 nocache := env("BOOTC_nocache", "")
 _nocache_arg := if nocache != "" { "--no-cache" } else { "" }
 _baseconfigs_env := if baseconfigs != "" { "--env=BOOTC_baseconfigs=" + baseconfigs } else { "" }
+_bundled_libostree_env := if bundled_libostree == "1" { "--env=BOOTC_bundled_libostree=1" } else { "" }
+_libostree_context := if bundled_libostree == "1" { "--build-context=libostree-src=third_party/ostree" } else { "" }
 # Build settings as `just` command line overrides, for forwarding to nested
 # `just` invocations. Command line overrides only apply to a single
 # invocation, so recipes which nest other recipes must pass
@@ -79,6 +88,7 @@ _forward_settings := "base_img=" + base_img + \
     " boot_type=" + boot_type + \
     " seal_state=" + seal_state + \
     ' baseconfigs="' + baseconfigs + '"' + \
+    " bundled_libostree=" + bundled_libostree + \
     " erofs_version=" + erofs_version
 testimage_label := "bootc.testimage=1"
 # Pinned to ubi9/podman 9.8-1793032728: the 9.8-1793203936 build that
@@ -101,8 +111,9 @@ base_buildargs := generic_buildargs + " " + _extra_src_args \
                   + " --build-arg=seal_state=" + seal_state \
                   + " --build-arg=filesystem=" + filesystem \
                   + " --build-arg=erofs_version=" + erofs_version \
-                  + " --build-arg=baseconfigs=" + baseconfigs
-buildargs := base_buildargs \
+                  + " --build-arg=baseconfigs=" + baseconfigs \
+                  + " --build-arg=bundled_libostree=" + bundled_libostree
+buildargs := base_buildargs + " " + _libostree_context \
              + " --cap-add=all --security-opt=label=type:container_runtime_t --device /dev/fuse" \
              + " --secret=id=secureboot_key,src=target/test-secureboot/db.key --secret=id=secureboot_cert,src=target/test-secureboot/db.crt" \
              + " --build-context=secureboot=target/test-secureboot"
@@ -113,7 +124,7 @@ buildargs := base_buildargs \
 
 # Build container image from current sources (default target)
 [group('core')]
-build: package _keygen && _pull-lbi-images
+build: _check-bundled-libostree package _keygen && _pull-lbi-images
     #!/bin/bash
     set -xeuo pipefail
     test -d target/packages
@@ -170,6 +181,11 @@ build-fetch: _keygen package
     # Note: buildargs (not base_buildargs) is needed here because the
     # target-base stage requires --cap-add/--security-opt for bwrap.
     retry podman build {{_nocache_arg}} --build-context "packages=${pkg_path}" --target=fetch {{buildargs}} .
+    # The bundled libostree build also needs the buildroot stage, which
+    # downloads the build dependencies and crates.
+    if [[ "{{bundled_libostree}}" == 1 ]]; then
+        retry podman build {{_nocache_arg}} --target=buildroot {{buildargs}} .
+    fi
     # Same for the upgrade-source image used by test-upgrade.
     retry podman build {{_nocache_arg}} --build-arg=base={{base}} \
         --target=fetch -f tmt/tests/Dockerfile.upgrade-source .
@@ -196,12 +212,18 @@ list-variants:
 
     Use `just build-sealed` as shortcut to build a sealed composefs image with systemd-boot as the bootloader
 
+    BOOTC_bundled_libostree=1 (composefs only)
+        Replace bootc in the image with a `make install WITH_BUNDLED_LIBOSTREE=1`
+        build, linked to the libostree from the git submodule. Needs
+        `git submodule update --init --recursive`.
+
     Current Configuration
     =====================
     EOF
     echo "    BOOTC_variant={{variant}}"
     echo "    BOOTC_base={{base}}"
     echo "    BOOTC_extra_src={{extra_src}}"
+    echo "    BOOTC_bundled_libostree={{bundled_libostree}}"
     echo ""
 
 # Build a sealed composefs image (alias for variant=composefs-sealeduki-sdboot)
@@ -227,7 +249,7 @@ build-ukiboot-update-test-image: build-ukiboot-test-image
 
 [group('testing')]
 test-ukiboot: build-ukiboot-update-test-image
-    cargo xtask run-tmt --env=BOOTC_variant=composefs --filesystem=ext4 --boot-type=aboot --seal-state=unsealed --upgrade-image={{ukiboot_img}}:v2 {{ukiboot_img}}:v1 aboot
+    cargo xtask run-tmt --env=BOOTC_variant=composefs {{_bundled_libostree_env}} --filesystem=ext4 --boot-type=aboot --seal-state=unsealed --upgrade-image={{ukiboot_img}}:v2 {{ukiboot_img}}:v1 aboot
 
 # Split out from `test-container` because, unlike the container integration tests,
 # unit tests don't depend on variant/filesystem/bootloader/boot_type/seal_state, so
@@ -294,6 +316,7 @@ test-upgrade *ARGS: build _build-upgrade-source-image
     cargo xtask run-tmt --env=BOOTC_variant={{variant}} \
         --env=BOOTC_erofs_version={{erofs_version}} \
         --env=BOOTC_test_upgrade_image={{base_img}} \
+        {{_bundled_libostree_env}} \
         --upgrade-image={{base_img}} \
         "${composefs_args[@]}" \
         {{upgrade_source_img}} {{ARGS}} readonly
@@ -333,7 +356,7 @@ test-container-export: build
 # Run tmt tests without rebuilding (for fast iteration)
 [group('testing')]
 test-tmt-nobuild *ARGS:
-    cargo xtask run-tmt --env=BOOTC_variant={{variant}} --env=BOOTC_erofs_version={{erofs_version}} {{_baseconfigs_env}} --upgrade-image={{upgrade_img}} {{base_img}} {{ARGS}}
+    cargo xtask run-tmt --env=BOOTC_variant={{variant}} --env=BOOTC_erofs_version={{erofs_version}} {{_baseconfigs_env}} {{_bundled_libostree_env}} --upgrade-image={{upgrade_img}} {{base_img}} {{ARGS}}
 
 # Run readonly tests with a baseconfig baked into the image at build time.
 # Requires composefs variant. Example: just test-tmt-baseconfig root-transient
@@ -345,6 +368,7 @@ test-tmt-baseconfig baseconfig *ARGS:
         --env=BOOTC_variant=composefs \
         --env=BOOTC_erofs_version={{erofs_version}} \
         --env=BOOTC_baseconfigs={{baseconfig}} \
+        {{_bundled_libostree_env}} \
         --upgrade-image={{upgrade_img}} \
         --filesystem={{filesystem}} \
         --boot-type={{boot_type}} \
@@ -361,7 +385,7 @@ test-baseconfigs *ARGS:
 # Run tmt tests on Fedora CoreOS
 [group('testing')]
 test-tmt-on-coreos *ARGS:
-    cargo xtask run-tmt --env=BOOTC_variant={{variant}} --env=BOOTC_target={{base_img}}-coreos:latest {{fedora-coreos}} {{ARGS}}
+    cargo xtask run-tmt --env=BOOTC_variant={{variant}} {{_bundled_libostree_env}} --env=BOOTC_target={{base_img}}-coreos:latest {{fedora-coreos}} {{ARGS}}
 
 # Run external container tests against localhost/bootc
 [group('testing')]
@@ -538,6 +562,15 @@ _local-deps-args:
 
 _keygen:
     ./hack/generate-secureboot-keys
+
+# Fail before building anything if bundled_libostree is set wrong
+_check-bundled-libostree:
+    #!/bin/bash
+    case "{{bundled_libostree}}:{{variant}}" in
+        0:*|1:composefs*) ;;
+        1:*) echo "bundled_libostree=1 only supports variant=composefs" >&2; exit 1 ;;
+        *) echo "bundled_libostree must be 0 or 1" >&2; exit 1 ;;
+    esac
 
 _build-upgrade-image:
     #!/bin/bash
