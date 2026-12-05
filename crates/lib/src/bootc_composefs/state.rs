@@ -225,6 +225,18 @@ pub(crate) fn update_boot_digest_in_origin(
     )
 }
 
+/// Formats the origin's image reference with its signature verification, which
+/// later updates read back and enforce.
+fn origin_container_ref(imgref: &ImageReference) -> Result<String> {
+    // Parsed first, so a reference the image proxy rejects returns an error before the conversion
+    // below unwraps its transport.
+    let proxy_ref = imgref.to_image_proxy_ref()?;
+    Ok(format!(
+        "{}:{proxy_ref}",
+        ostree_ext::container::OstreeImageReference::from(imgref.clone()).sigverify
+    ))
+}
+
 /// Creates and populates the composefs state directory for a deployment.
 ///
 /// This function sets up the state directory structure and configuration files
@@ -288,14 +300,9 @@ pub(crate) async fn write_composefs_state(
     )?;
 
     let target_imgref = target_imgref.unwrap_or(source_imgref);
-    let imgref = target_imgref.to_image_proxy_ref()?;
     let mut config = tini::Ini::new()
         .section("origin")
-        // TODO (Johan-Liebert1): The image won't always be unverified
-        .item(
-            ORIGIN_CONTAINER,
-            format!("ostree-unverified-image:{imgref}"),
-        );
+        .item(ORIGIN_CONTAINER, origin_container_ref(target_imgref)?);
 
     if source_imgref != target_imgref {
         config = config.section(crate::deploy::ORIGIN_BOOTC).item(
@@ -400,5 +407,46 @@ pub(crate) fn get_usr_overlay_status() -> Result<Option<FilesystemOverlay>> {
         }))
     } else {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::ImageSignature;
+    use ostree_ext::container::OstreeImageReference;
+
+    #[test]
+    fn test_origin_container_ref() {
+        let cases = [
+            (
+                None,
+                "ostree-unverified-image:docker://quay.io/example/os:latest",
+                None,
+            ),
+            (
+                Some(ImageSignature::Insecure),
+                "ostree-unverified-image:docker://quay.io/example/os:latest",
+                None,
+            ),
+            (
+                Some(ImageSignature::ContainerPolicy),
+                "ostree-image-signed:docker://quay.io/example/os:latest",
+                Some(ImageSignature::ContainerPolicy),
+            ),
+        ];
+        for (signature, expected, read_back) in cases {
+            let imgref = ImageReference {
+                image: "quay.io/example/os:latest".into(),
+                transport: "registry".into(),
+                signature,
+            };
+            let origin = origin_container_ref(&imgref).unwrap();
+            assert_eq!(origin, expected);
+            let parsed = ImageReference::from(origin.parse::<OstreeImageReference>().unwrap());
+            assert_eq!(parsed.signature, read_back);
+            assert_eq!(parsed.image, imgref.image);
+            assert_eq!(parsed.transport, imgref.transport);
+        }
     }
 }

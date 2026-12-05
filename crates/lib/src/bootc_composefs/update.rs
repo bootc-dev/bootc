@@ -15,6 +15,7 @@ use ostree_ext::container::ManifestDiff;
 
 use crate::bootc_composefs::finalize::get_etc_diff;
 use crate::bootc_composefs::gc::GCOpts;
+use crate::bootc_composefs::repo::check_host_sigverify;
 use crate::boundimage::pull_bound_images_composefs;
 use crate::delta::Delta;
 use crate::install::UkiAddonOpts;
@@ -628,6 +629,11 @@ pub(crate) async fn upgrade_composefs(
 
     // Preserve the selected source when discarding a failed staged switch.
     let update_image = host.spec.image.clone();
+    if !opts.download_opts.from_downloaded
+        && let Some(image) = &update_image
+    {
+        check_host_sigverify(image, opts.from_delta.is_some())?;
+    }
     if !opts.check
         && !opts.download_opts.from_downloaded
         && discard_failed_aboot_update(storage, &host)?

@@ -315,3 +315,8 @@ check:
     enabled: false
     because: these tests require features only available in image mode
   test: nu booted/test-selinux-install-t-error.nu
+
+/test-72-switch-enforce-sigpolicy:
+  summary: Switch with --enforce-container-sigpolicy records and enforces the policy
+  duration: 20m
+  test: nu booted/test-switch-enforce-sigpolicy.nu

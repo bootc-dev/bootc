@@ -199,12 +199,12 @@ pub async fn copy(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use cap_std_ext::cap_tempfile;
 
     // Default value as of the Fedora 34 containers-common-1-21.fc34.noarch package.
-    const DEFAULT_POLICY: &str = indoc::indoc! {r#"
+    pub(crate) const DEFAULT_POLICY: &str = indoc::indoc! {r#"
     {
         "default": [
             {
@@ -222,7 +222,7 @@ mod tests {
     "#};
 
     // Stripped down copy from the manual.
-    const REASONABLY_LOCKED_DOWN: &str = indoc::indoc! { r#"
+    pub(crate) const REASONABLY_LOCKED_DOWN: &str = indoc::indoc! { r#"
     {
         "default": [{"type": "reject"}],
         "transports": {
