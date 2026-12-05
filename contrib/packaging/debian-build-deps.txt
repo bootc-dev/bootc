@@ -1,0 +1,18 @@
+# Packages needed to build bootc with WITH_BUNDLED_LIBOSTREE=1 on Debian
+# derivatives. The image must already have a Rust toolchain.
+make
+pkgconf
+libclang-dev
+libssl-dev
+libzstd-dev
+# These are for libostree
+autoconf
+automake
+bison
+libext2fs-dev
+libglib2.0-dev
+liblzma-dev
+libmount-dev
+libselinux1-dev
+libtool
+zlib1g-dev

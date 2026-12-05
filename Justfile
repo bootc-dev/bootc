@@ -53,6 +53,9 @@ baseconfigs := env("BOOTC_baseconfigs", "")
 base := env("BOOTC_base", "quay.io/centos-bootc/centos-bootc:stream10")
 # Buildroot base image
 buildroot_base := env("BOOTC_buildroot_base", "quay.io/centos/centos:stream10")
+# Base image to build with the bundled libostree. The result needs a glibc and
+# OpenSSL at least as new as the ones here, so this is an older distribution.
+bundled_libostree_base := env("BOOTC_bundled_libostree_base", "docker.io/library/rust:1-slim-bookworm")
 # Optional: path to extra source (e.g. composefs-rs) for local development
 # DEPRECATED: Use [patch] sections in Cargo.toml instead, which are auto-detected
 extra_src := env("BOOTC_extra_src", "")
@@ -303,6 +306,17 @@ test-upgrade *ARGS: build _build-upgrade-source-image
 validate:
     cargo xtask update-generated direct --check
     podman build {{base_buildargs}} --target validate-post-build .
+
+# The build image has no libostree of its own, so bootc only starts if it finds
+# the bundled one. Needs `git submodule update --init --recursive`.
+# Build bootc with the bundled libostree on Debian, and check that it runs
+[group('testing')]
+test-bundled-libostree:
+    podman build {{base_buildargs}} --build-arg=base={{bundled_libostree_base}} --build-arg=WITH_BUNDLED_LIBOSTREE=1 \
+        --build-context=libostree-src=third_party/ostree --target make-install -t localhost/bootc-make-install .
+    podman run --rm localhost/bootc-make-install sh -c 'set -e; cp -a /out/. /; \
+        ldd /usr/bin/bootc | grep -F "libostree-1.so.1 => /usr/lib/bootc/lib/libostree-1.so.1"; \
+        bootc --version | grep -E "^bootc [0-9]"'
 
 # Test container export via Anaconda liveimg install in a QEMU VM
 [group('testing')]

@@ -245,6 +245,19 @@ jobs:
         run: just build-mdbook
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  # Build bootc with the libostree from our git submodule
+  bundled-libostree:
+    if: needs.compute-ci-level.outputs.run_heavy == 'true'
+    needs: compute-ci-level
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Bootc Ubuntu Setup
+        uses: bootc-dev/actions/bootc-ubuntu-setup@main
+      - name: Build and run
+        run: just test-bundled-libostree
   # Build packages for each test OS
   package:
     if: needs.compute-ci-level.outputs.run_heavy == 'true'
@@ -725,7 +738,7 @@ jobs:
   # rather than being skipped along with it.
   required-checks-heavy:
     if: ${{ always() && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.compute-ci-level.outputs.merge_queue_enabled != 'true')) }}
-    needs: [compute-ci-level, cargo-deny, validate, install-tests, docs, package, test-integration, test-upgrade, test-baseconfigs, test-container-export, test-ukiboot]
+    needs: [compute-ci-level, cargo-deny, validate, install-tests, docs, bundled-libostree, package, test-integration, test-upgrade, test-baseconfigs, test-container-export, test-ukiboot]
     # Cheap aggregation (jq only) — no need for a full VM.
     runs-on: ubuntu-slim
     steps:
