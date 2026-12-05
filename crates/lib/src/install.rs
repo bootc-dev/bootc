@@ -1104,12 +1104,25 @@ async fn initialize_ostree_root(state: &State, root_setup: &RootSetup) -> Result
 
     let stateroot = state.stateroot();
 
+    let sysroot = {
+        let path = format!(
+            "/proc/{}/fd/{}",
+            process::id(),
+            rootfs_dir.as_fd().as_raw_fd()
+        );
+        ostree::Sysroot::new(Some(&gio::File::for_path(path)))
+    };
+
     let has_ostree = rootfs_dir.try_exists("ostree/repo")?;
     if !has_ostree {
-        Task::new("Initializing ostree layout", "ostree")
-            .args(["admin", "init-fs", "--modern", "."])
-            .cwd(rootfs_dir)?
-            .run()?;
+        println!("Initializing ostree layout");
+        // This is what `ostree admin init-fs --modern` does
+        rootfs_dir
+            .create_dir_all(BOOT)
+            .with_context(|| format!("Creating {BOOT}"))?;
+        sysroot
+            .ensure_initialized(cancellable)
+            .context("Initializing ostree layout")?;
     } else {
         println!("Reusing extant ostree layout");
 
@@ -1153,14 +1166,6 @@ async fn initialize_ostree_root(state: &State, root_setup: &RootSetup) -> Result
         .chain(ostree_opts)
         .collect();
 
-    let sysroot = {
-        let path = format!(
-            "/proc/{}/fd/{}",
-            process::id(),
-            rootfs_dir.as_fd().as_raw_fd()
-        );
-        ostree::Sysroot::new(Some(&gio::File::for_path(path)))
-    };
     sysroot.load(cancellable)?;
     let repo = &sysroot.repo();
     set_repo_config(repo, &repo_config)?;
