@@ -35,97 +35,25 @@ def initial_build [] {
 
     bootc image copy-to-storage
 
-    # copy-to-storage does not copy repo file
-    # but OSCI gating test needs repo to install package
-    let os = open /usr/lib/os-release
-        | lines
-        | filter {|l| $l != "" and not ($l | str starts-with "#") }
-        | parse "{key}={value}"
-        | reduce {|it, acc|
-            $acc | upsert $it.key ($it.value | str trim -c '"')
-    }
-    mut repo_copy = ""
-
-    if $os.ID == "rhel" {
-        cp /etc/yum.repos.d/rhel.repo .
-        $repo_copy = "COPY rhel.repo /etc/yum.repos.d/"
-    } else if $os.ID == "centos" {
-        let gpgkey = (
-            open /etc/yum.repos.d/centos.repo
-            | lines
-            | find --regex '^gpgkey='
-            | first
-            | split row "="
-            | last
-        )
-
-        if ($gpgkey | is-empty) {
-            print -e "Error: Could not find gpgkey in /etc/yum.repos.d/centos.repo"
-            exit 1
-        }
-
-        # Enable latest repos to avoid version skew between
-        # installed image and building image
-        let repo_content = $"[compose-baseos]
-name=CentOS Stream $releasever Compose BaseOS
-baseurl=https://composes.stream.centos.org/stream-$releasever/production/latest-CentOS-Stream/compose/BaseOS/$basearch/os/
-gpgcheck=1
-enabled=1
-priority=1
-gpgkey=($gpgkey)
-exclude=kernel-debug* kernel-uki-virt*
-
-[compose-appstream]
-name=CentOS Stream $releasever Compose AppStream
-baseurl=https://composes.stream.centos.org/stream-$releasever/production/latest-CentOS-Stream/compose/AppStream/$basearch/os/
-gpgcheck=1
-enabled=1
-priority=1
-gpgkey=($gpgkey)
-exclude=kernel-debug* kernel-uki-virt*
-"
-        $repo_content | save --force centos-compose.repo
-
-        $repo_copy = "COPY centos-compose.repo /etc/yum.repos.d/"
-    }
-
-    # Create a derived container that installs a custom SELinux policy module
-    # Installing a policy module will change the compiled policy checksum
-    # Following Colin's suggestion and the composefs-rs example
-    # We create a minimal policy module and install it
-    (tap make_uki_containerfile $"
+    # Derive an image whose compiled SELinux policy differs from the booted
+    # one. bootc compares a hash of the compiled policy, so installing any
+    # module is enough. A one-line CIL module only needs semodule (from
+    # policycoreutils), which every base image ships, so the build installs
+    # no packages and needs no network.
+    (tap make_uki_containerfile "
 FROM localhost/bootc as base
-($repo_copy)
-
-# Install tools needed to build and install SELinux policy modules
-RUN dnf install -y selinux-policy-devel checkpolicy policycoreutils
-
-# Create a minimal SELinux policy module that will change the policy checksum
-# We install it to ensure it's part of the deployment filesystem
 RUN <<EORUN
     set -eux
-    mkdir -p /tmp/bootc-test-policy
-    cd /tmp/bootc-test-policy
-    echo 'module bootc_test_policy 1.0;' > bootc_test_policy.te
-    echo 'require {' >> bootc_test_policy.te
-    echo '    type unconfined_t;' >> bootc_test_policy.te
-    echo '    class file { read write };' >> bootc_test_policy.te
-    echo '}' >> bootc_test_policy.te
-    echo 'type bootc_test_t;' >> bootc_test_policy.te
-    checkmodule -M -m -o bootc_test_policy.mod bootc_test_policy.te
-    semodule_package -o bootc_test_policy.pp -m bootc_test_policy.mod
-    semodule -i bootc_test_policy.pp
-    rm -rf /tmp/bootc-test-policy
-    # Clean up dnf cache and logs, and SELinux policy generation artifacts to satisfy lint checks
-    dnf clean all
-    rm -rf /var/log/dnf* /var/log/hawkey.log /var/log/rhsm
-    rm -rf /var/cache/dnf /var/lib/dnf
-    rm -rf /var/lib/sepolgen /var/lib/rhsm /var/cache/ldconfig
+    td=$(mktemp -d)
+    echo '(type bootc_test_t)' > $td/bootc_test_policy.cil
+    semodule -i $td/bootc_test_policy.cil
+    rm -rf $td
 EORUN
 ") | save Dockerfile
-    
-    # Build the derived image
-    podman build --quiet -t localhost/bootc-derived-policy .
+
+    # Build the derived image. Forbid network access so the test can't
+    # depend on a package mirror again.
+    podman build --network=none --pull=never --quiet -t localhost/bootc-derived-policy .
     
     # Verify soft reboot preparation hasn't happened yet
     assert (not ("/run/nextroot" | path exists))
