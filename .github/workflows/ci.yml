@@ -376,6 +376,10 @@ jobs:
           echo "BOOTC_boot_type=${{ matrix.boot_type }}" >> $GITHUB_ENV
           echo "BOOTC_seal_state=${{ matrix.seal_state }}" >> $GITHUB_ENV
 
+          # Use the RPMs from the package job in every step. The TMT step
+          # depends on `build` too, and would otherwise rebuild them from source.
+          echo "BOOTC_SKIP_PACKAGE=1" >> "$GITHUB_ENV"
+
       - name: Download package artifacts
         uses: actions/download-artifact@v8
         with:
@@ -383,25 +387,22 @@ jobs:
           path: target/packages/
 
       - name: Fetch external dependencies (with retry)
-        run: BOOTC_SKIP_PACKAGE=1 just build-fetch
+        run: just build-fetch
 
       - name: Build container
         run: |
-          BOOTC_SKIP_PACKAGE=1 just bootloader=$BOOTC_bootloader build
+          just bootloader=$BOOTC_bootloader build
 
           # Extra cross-check (duplicating the integration test) that we're using the right base
           used_vid=$(podman run --rm localhost/bootc bash -c '. /usr/lib/os-release && echo ${ID}-${VERSION_ID}')
           test ${{ matrix.test_os }} = "${used_vid}"
 
       - name: Container integration tests
-        run: BOOTC_SKIP_PACKAGE=1 just test-container-integration
+        run: just test-container-integration
 
       - name: Validate composefs digest (UKI only)
         if: matrix.boot_type == 'uki'
         run: just validate-composefs-digest
-
-      - name: Reclaim disk space before TMT
-        run: podman builder prune -af
 
       - name: Run TMT integration tests
         run: |
