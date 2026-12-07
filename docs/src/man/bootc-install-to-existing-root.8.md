@@ -16,6 +16,38 @@ host root filesystem\'s `/boot` partition will be wiped, but the
 content of the existing root will otherwise be retained, and will need
 to be cleaned up if desired when rebooted into the new root.
 
+The experimental `--preserve-var` option copies the running system's `/var` into
+the new deployment before rebooting. It requires `--experimental` and the OSTree
+backend, uses reflinks
+when supported, and otherwise performs a full copy. Reflinks are created per
+file. Each new entry is staged and renamed into place atomically for namespace
+visibility, but the migration is not a tree-wide point-in-time snapshot or a
+global all-or-nothing transaction: it proceeds over time, and a later failure
+can leave a partial migration. The copy is not a consistent snapshot of live
+data; stop stateful services or use a consistent snapshot before copying live
+database data. There is no crash-durability guarantee: copied content and
+renames are not guaranteed to survive sudden power loss or a kernel failure.
+Do not combine `--preserve-var` with `--replace=wipe`, which would erase the
+source `/var` before it can be copied. An interrupted migration may leave
+hidden `.bootc-preserve-var.*` staging directories in the new `/var`; they are
+not automatically cleaned up, so make sure no migration is still running and
+verify an individual directory is abandoned before removing it.
+The paths `tmp`, `cache`, `log/journal`, and `lib/containers` are always excluded. Repeat
+`--preserve-var-skip` to exclude additional paths relative to `/var`; each path
+may contain at most one slash, for example `lib/rpm`.
+
+Existing destination entries are never overwritten: matching directories merge
+recursively, while other collisions keep the destination entry, skip the source
+entry, and report the collision in the install output. An incompatible
+destination type for a nested mountpoint placeholder fails preservation. The
+preservation copy itself does not modify the old system's source `/var`. If
+`--cleanup` is also specified, cleanup of the previous install is scheduled for
+the next boot only after the preservation copy succeeds. Verify important state
+before separately cleaning the old system.
+
+See the [experimental preserve-var guide](../bootc-experimental-preserve-var.7.md)
+for usage details and limitations.
+
 ## Managing configuration: before and after reboot
 
 When using `to-existing-root`, there are two distinct scenarios for managing
@@ -23,6 +55,85 @@ configuration files:
 
 1. **Before rebooting**: Injecting new configuration into the newly installed system
 2. **After rebooting**: Migrating configuration from the old system to the new system
+
+By default, the old host `/etc` is not migrated into the new deployment. The
+ostree-only `--merge-etc` option reconciles it before the first reboot. Image-only
+paths remain and host-only paths are added. For ordinary differing same-path leaves,
+the complete host entry wins and the displaced image leaf is saved in an adjacent
+`<filename>.bootc_<sha256>` backup. Top-level `/etc/passwd`, `group`, `shadow`, and
+`gshadow` are merged by record: image-only records remain, host-only records are
+added, and same-name host records win. Matching `passwd` names must have equal
+UID/GID and matching `group` names equal GID; otherwise the merge fails. Shared
+directory metadata remains image-owned.
+Regular-file backups retain only owner read/write permission bits (at most mode
+`0600`);
+group/world and set-id/sticky bits are removed. The digest covers regular-file
+contents or, for a symlink, the raw link-target bytes.
+
+The merge assumes the conversion is intended to preserve the functionality of
+the existing package-mode system; the existing host `/etc` therefore wins the
+conflicts the merge can reconcile. For the smoothest conversion, use a first
+image that closely mirrors the existing package-mode system, built with a tool
+or manually, so the initial merge has little to reconcile. After that first
+installation, upgrades follow the usual bootc `/etc` merge semantics for image
+upgrades.
+
+The immutable source image includes both its root `/etc` and `/usr/etc` trees:
+`/usr/etc` wins overlapping leaves and supplies metadata for shared directories,
+while root `/etc` supplies fallback paths missing from `/usr/etc`. Preflight does not
+use the installer's runtime `/etc`. Existing image or host `/etc/fstab` paths, and
+`/etc/tmpfiles.d/bootc-root-ssh.conf` when root SSH keys are configured, conflict
+because installation rewrites or generates those paths. This option requires
+alongside mode and cannot be used with `--source-imgref`, because its exact image
+tree is unavailable for preflight.
+
+The fatal `/etc/fstab` conflict is intentional. For a host conflict, record and
+recreate non-`/boot` entries (such as data filesystems, swap, or NFS mounts) before
+removing the old file and retrying. An image-provided `/etc/fstab` requires using an
+image without that file.
+
+`--merge-etc-report` writes a versioned JSON audit report with the outcome, phase,
+reconciliation state, stable status and conflict codes, source image manifest digest
+(`source_digest`), and categorized path/action records. Schema version 3 separates
+intended actions in `plan` from successfully applied actions in `completed`; completed
+actions remain empty unless reconciliation commits. `reconciliation_state` is
+`not_started`, `committed`, `rolled_back`, or `rollback_incomplete`. The report
+excludes file contents, account records, per-file hashes, symlink targets, and raw
+error messages. Preflight conflicts include safe paths and codes when known; other
+failures remain generic. Image `/usr/lib/passwd` and `/usr/lib/group` databases are
+validated only when effective `nsswitch.conf` enables the corresponding `altfiles`
+source and are never copied into `/etc`. Malformed or oversized active databases
+use `altfiles_account_conflict` and identify `/usr/lib/passwd` or `/usr/lib/group`;
+`account_conflict` identifies errors in the `/etc` account files. The report is
+diagnostic, not a recovery journal.
+
+Audit paths must be UTF-8 and cannot contain control characters. An `/etc` path
+with either property that must be included in the report currently causes the merge
+to fail before installation; this is a known limitation.
+
+The default path is unique beneath `var/lib/bootc/install-merge-etc/` and includes
+a UTC timestamp and source digest. `--merge-etc-report PATH` overrides it; PATH must
+be relative beneath `var/`, cannot contain `..` or control characters, and different
+existing reports are never overwritten. Reports are not pruned. Preflight failures
+use the existing target's `/var`; successful reports use the physical stateroot's
+`/var`. Later failures prefer that stateroot, then the deployment root, and otherwise
+fall back to the target root. The stdout summary prints the relative report path and
+its `scope`. Failure to publish an explicitly requested report is fatal; failure to
+publish a default report is a warning. A success-report publication error can occur
+after the deployment is already applied.
+
+The apply step syncs regular-file data and metadata before publication and syncs
+the containing directory after namespace changes. This is not a crash-atomic
+multi-path transaction: a power loss can leave hidden `.bootc-etc-*` staging or
+undo entries in the deployment's `/etc` (symlink metadata cannot be synced via a
+file descriptor). After interruption, back up the affected `/etc` and inspect
+the report and each artifact alongside its visible path and any
+`<filename>.bootc_<sha256>` sidecar. An `.stage.*` entry can be the displaced image
+file from an exchange; `.backup.*` can be an unpublished sidecar, and
+`.directory.*` is a temporary directory. Do not broadly delete `.bootc-etc-*`
+entries. Remove one only after confirming it is redundant or empty and preserving
+any displaced data; if its role is ambiguous, leave it in place and seek help
+before retrying or cleaning up.
 
 ### Before reboot: Injecting new configuration
 
@@ -76,9 +187,9 @@ After rebooting into the new bootc system, the previous root filesystem data
 is accessible at `/sysroot` (the "physical root"). This allows you to migrate
 data from the old system to the new one.
 
-**Important:** Any configuration data from `/etc` that you want to use in the
-new system must be **manually copied** from `/sysroot/etc` to `/etc` after
-rebooting. There is currently no automated mechanism for migrating this data.
+With the default installation behavior, configuration data from the old `/etc`
+remains at `/sysroot/etc` and is not applied to the new system. Copy or merge any
+needed configuration manually after reboot, unless `--merge-etc` was used.
 
 For example, to migrate configuration after rebooting:
 
@@ -99,8 +210,8 @@ vipw  # Carefully review and merge users from /sysroot/etc/passwd
 ```
 
 This applies to network configurations, user accounts, application settings,
-and other system configuration stored in `/etc`. Review files in `/sysroot/etc`
-and manually copy or merge what you need into `/etc`.
+and other system configuration stored in `/etc` when `--merge-etc` was not used.
+Review files in `/sysroot/etc` and manually copy or merge what you need into `/etc`.
 
 **Note:** A generated `/etc/resolv.conf` should not normally be copied or
 edited directly. It may be a dangling symlink after reboot or contain only a
@@ -235,6 +346,26 @@ of migrating the fstab entries. See the "Injecting kernel arguments" section abo
 **--global-uki-addon**=*GLOBAL*
 
     Experimental. Name of the global UKI addons to install without the ".addon.efi" suffix. This option can be provided multiple times if multiple addons are to be installed (composefs backend only). On upgrade and switch, global addons already installed are carried forward; passing this flag adds further addons on top
+
+**--experimental**
+
+    Acknowledge that this feature is experimental
+
+**--preserve-var**
+
+    Experimental. Requires `--experimental`; preserve the running system's `/var` data into the new bootc deployment
+
+**--preserve-var-skip**=*PATH*
+
+    Relative paths below `/var` to leave out while preserving `/var`. Requires `--preserve-var`
+
+**--merge-etc**
+
+    Reconcile package-mode host `/etc` with the image before first boot. Host-only entries are added, image-only entries remain, and the host wins differing ordinary files. Top-level `passwd`, `group`, `shadow`, and `gshadow` merge by name; host records win, but matching `passwd` UID/GID and `group` GID must agree or preflight fails. Shared directories keep image metadata. Requires OSTree and `--replace=alongside`; does not support `--source-imgref`
+
+**--merge-etc-report**=*PATH*
+
+    Write a machine-readable audit report for `--merge-etc`
 
 <!-- END GENERATED OPTIONS -->
 

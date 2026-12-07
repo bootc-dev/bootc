@@ -1,0 +1,62 @@
+summary: Test package-mode to-existing-root --merge-etc migration
+provision:
+  how: virtual
+  image: $@{test_disk_image}
+  user: root
+prepare:
+  - how: install
+    package:
+      - podman
+      - jq
+      - bootc
+  - how: shell
+    script: |
+      set -eu
+      archive_relative=${PACKAGE_MODE_IMAGE_ARCHIVE:?PACKAGE_MODE_IMAGE_ARCHIVE is required}
+      case "$archive_relative" in
+        tmt/plans/.package-mode-local.*/bootc.oci) ;;
+        *) echo "Unexpected package-mode archive path: $archive_relative" >&2; exit 1 ;;
+      esac
+      tree_root=$(realpath -e -- "${TMT_TREE:?TMT_TREE is required}")
+      archive_path=$(realpath -e -- "$tree_root/$archive_relative")
+      case "$archive_path" in
+        "$tree_root"/tmt/plans/.package-mode-local.*/bootc.oci) ;;
+        *) echo "Package-mode archive resolves outside tmt/plans: $archive_path" >&2; exit 1 ;;
+      esac
+      podman --remote=false load --input "$archive_path"
+      podman --remote=false image exists localhost/bootc
+      podman --remote=false pull quay.io/curl/curl:latest
+      podman --remote=false pull quay.io/curl/curl-base:latest
+      podman --remote=false pull registry.access.redhat.com/ubi9/podman:latest
+      workdir=$(mktemp -d)
+      trap 'rm -rf -- "$workdir"' EXIT
+      cat > "$workdir/Containerfile" <<'EOF'
+      FROM localhost/bootc
+      RUN remove_dhcpcd() { \
+            passwd_file=$1; \
+            if [ -f "$passwd_file" ]; then \
+              awk -F: '$1 != "dhcpcd" { print }' "$passwd_file" > "$passwd_file.tmp" && \
+              cat "$passwd_file.tmp" > "$passwd_file" && rm "$passwd_file.tmp"; \
+            fi; \
+          }; \
+          remove_dhcpcd /etc/passwd && \
+          if [ -f /usr/etc/passwd ]; then remove_dhcpcd /usr/etc/passwd; fi
+      RUN test ! -L /etc/group && \
+          test ! -e /usr/etc/group && test ! -L /usr/etc/group && \
+          printf '%s\n' 'root:x:0:' 'bootc-image-only:x:62001:' > /etc/group && \
+          rm -f /etc/fstab /usr/etc/fstab /etc/shadow /etc/gshadow /usr/etc/shadow /usr/etc/gshadow && \
+          mkdir -p /etc/bootc-tmt-merge /usr/etc/bootc-tmt-merge && \
+          printf '%s\n' root-layer > /etc/bootc-tmt-merge/root-layer.conf && \
+          printf '%s\n' image-default > /usr/etc/bootc-tmt-merge/default.conf && \
+          printf '%s\n' image-conflict > /usr/etc/bootc-tmt-merge/conflict.conf && \
+          printf '%s\n' image-only > /usr/etc/bootc-tmt-merge/image-only.conf
+      EOF
+      podman --remote=false build -t localhost/bootc-to-existing-root-merge-etc:latest "$workdir"
+      podman --remote=false image exists localhost/bootc-to-existing-root-merge-etc:latest
+execute:
+  how: tmt
+discover:
+  how: fmf
+  prune: true
+  test:
+    - /tmt/tests/test-50-to-existing-root-merge-etc

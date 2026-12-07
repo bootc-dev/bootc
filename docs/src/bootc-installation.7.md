@@ -295,6 +295,77 @@ and data from the old system (now accessible at `/sysroot`) to the new system. T
 useful for preserving network settings, user accounts, or application data from the
 previous installation.
 
+With the OSTree backend, the experimental `--preserve-var` option copies the
+old `/var` into the new deployment before rebooting. See the
+[experimental `/var` preservation guide](bootc-experimental-preserve-var.7.md)
+for its usage, exclusions, configuration, and limitations.
+
+The OSTree-only `--merge-etc` option requires alongside replacement mode and
+reconciles the existing package-mode system's `/etc` with the image before the
+first reboot. The reconciliation assumes the conversion is intended to preserve
+the functionality of the existing package-mode system, so where the two sides
+disagree and the merge can reconcile them, the existing system's configuration
+wins. At a high level, each path is handled as follows:
+
+```mermaid
+flowchart TD
+    A[Image configuration: /usr/etc plus image /etc fallback] --> C{Compare each path}
+    B[Existing package-mode system's /etc] --> C
+    C -->|Non-account path: image only| D[Keep the image entry]
+    C -->|Non-account path: host only| E[Add the host entry]
+    C -->|Non-account file or symlink: identical| F[Keep the entry]
+    C -->|Non-account file or symlink: different| G[Use the host entry; preserve the image entry as a backup]
+    C -->|Top-level passwd, group, shadow, or gshadow| H[Merge records instead of choosing a whole file]
+    H --> I[Keep image-only; add host-only; same-name host records win]
+    I --> J[passwd UID/GID and group GID must match; otherwise merge fails]
+```
+
+For non-account paths, host-only entries are added and image-only entries remain;
+host absence does not delete image content. Identical entries stay unchanged. If a
+regular file or symlink differs, the host entry wins and the image entry is kept as
+`<name>.bootc_<sha256>`. Shared directories merge their children and retain image
+metadata.
+
+The top-level `/etc/passwd`, `group`, `shadow`, and `gshadow` files merge by record.
+Image-only records remain and host-only records are added. Same-name host records
+win; `passwd` UID/GID and `group` GID must match, or the merge fails.
+When the effective `nsswitch.conf` enables `altfiles` for `passwd` or `group`, the
+corresponding image `/usr/lib` database is validated against the account files but
+is not copied into `/etc`.
+
+The image baseline uses `/usr/etc` first and image root `/etc` as fallback; the
+installer’s runtime `/etc` is not used. `--merge-etc` requires the OSTree backend
+and alongside mode and does not support `--source-imgref`. Existing image or host
+`/etc/fstab` paths always conflict; `/etc/tmpfiles.d/bootc-root-ssh.conf` conflicts
+when root SSH keys are configured. These conflicts are fatal during preflight, before
+boot changes.
+
+Because the existing system's configuration is favored in the merge, the
+recommended first conversion uses an image that closely mirrors the existing
+package-mode system, built with a tool or by hand, so the initial merge has
+little to reconcile. After that first installation, the system upgrades like
+any bootc system: local `/etc` changes are preserved while new image defaults
+are adopted.
+
+**Known limitations:** A host `/etc/fstab` conflict requires recording and
+recreating its non-boot mounts before removing the old file and retrying; an image
+`/etc/fstab` conflict requires using an image without that file. A non-UTF-8 or
+control-character `/etc` path that must appear in the audit report currently makes
+the merge fail.
+
+An audit report and count summary are written by default; `--merge-etc-report PATH`
+overrides the report location. Version 3 separates the preflight `plan` from
+`completed` actions. `reconciliation_state` is `not_started`, `committed`,
+`rolled_back`, or `rollback_incomplete`.
+The final summary prints the report path and its `scope`; the JSON report contains
+the same scope and safe path/action codes, but no file contents, account records,
+per-file hashes, symlink targets, or raw errors. Malformed or oversized active image
+altfiles databases identify their `/usr/lib/passwd` or `/usr/lib/group` source with
+the `altfiles_account_conflict` code; `/etc` account-data conflicts use
+`account_conflict`. See the
+[bootc-install-to-existing-root(8)](man/bootc-install-to-existing-root.8.md) man
+page for report locations and failure behavior.
+
 ##### Before reboot: Injecting new configuration
 
 After running `bootc install to-existing-root`, you may want to inject
@@ -343,11 +414,10 @@ After rebooting into the new bootc system, the previous root filesystem is
 mounted at `/sysroot`. You can then migrate configuration and data from the
 old system to the new one.
 
-**Important:** Any data from `/etc` that you want to use in the new system must be
-manually copied from `/sysroot/etc` to `/etc` after rebooting into the new system.
-There is currently no automated mechanism for migrating this configuration data.
-This applies to network configurations, user accounts, application settings, and other
-system configuration stored in `/etc`.
+Without `--merge-etc`, configuration data from the old `/etc` remains at
+`/sysroot/etc` and is not applied to the new system. Manually copy or merge any data
+you need after rebooting. This applies to network configurations, user accounts,
+application settings, and other system configuration stored in `/etc`.
 
 For example, after rebooting:
 
@@ -363,6 +433,14 @@ A special case is using the `--root-ssh-authorized-keys` flag during installatio
 to automatically inherit root's SSH keys (which may have been injected from e.g.
 cloud instance userdata via a tool like `cloud-init`). To do this, add
 `--root-ssh-authorized-keys /target/root/.ssh/authorized_keys` to the install command.
+
+This only preserves root's **authorized keys** for inbound access; SSH host keys
+from the old `/etc/ssh` are not migrated. Provision host keys for the new system
+before rebooting, or arrange for the new system to generate them on first boot.
+If `/var/lib/cloud` is preserved, cloud-init may consider its initialization
+already complete and skip first-boot key generation. An image that relies on
+cloud-init for SSH host keys can therefore boot without usable SSH service
+credentials unless they are provisioned separately.
 
 See also the [bootc-install-to-existing-root(8)](man/bootc-install-to-existing-root.8.md)
 man page for more details.

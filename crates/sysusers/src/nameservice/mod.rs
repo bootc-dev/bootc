@@ -5,4 +5,5 @@
 pub mod group;
 pub mod gshadow;
 pub mod passwd;
+pub mod reconcile;
 pub mod shadow;

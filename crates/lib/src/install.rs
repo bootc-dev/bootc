@@ -144,6 +144,7 @@ mod aleph;
 pub(crate) mod baseline;
 pub(crate) mod completion;
 pub(crate) mod config;
+pub(crate) mod migrate;
 mod osbuild;
 pub(crate) mod osconfig;
 
@@ -646,6 +647,60 @@ pub(crate) struct InstallToExistingRootOpts {
 
     #[clap(flatten)]
     pub(crate) composefs_opts: InstallComposefsOpts,
+
+    /// Acknowledge that this feature is experimental.
+    #[clap(long)]
+    pub(crate) experimental: bool,
+
+    /// Experimental. Requires `--experimental`; preserve the running system's `/var` data into the
+    /// new bootc deployment.
+    ///
+    /// Non-excluded content is copied with reflinks where individual files
+    /// support them, falling back to ordinary copies as needed. Reflinks are
+    /// created per file and are not a snapshot; stop stateful services or use
+    /// a consistent snapshot before copying live database data.
+    ///
+    /// `/var/tmp`, `/var/cache`, `/var/log/journal`, and `/var/lib/containers`
+    /// are always excluded. Repeat `--preserve-var-skip` to add paths relative
+    /// to `/var`. Nested mountpoints are represented by empty directories.
+    ///
+    /// Do not combine this with `--replace=wipe`: wiping the target would erase
+    /// the source `/var` before it can be copied. An abrupt termination may
+    /// leave hidden `.bootc-preserve-var.*` staging directories in the new
+    /// `/var`; they are not automatically removed later. Verify an individual
+    /// entry is an abandoned migration artifact before manually removing it.
+    /// Staged publication is atomic for visibility, but is not guaranteed
+    /// durable across sudden power loss.
+    #[clap(long, requires = "experimental")]
+    pub(crate) preserve_var: bool,
+
+    /// Relative paths below `/var` to leave out while preserving `/var`.
+    /// Requires `--preserve-var`.
+    #[clap(
+        long = "preserve-var-skip",
+        value_name = "PATH",
+        requires = "preserve_var"
+    )]
+    pub(crate) preserve_var_skip: Vec<String>,
+
+    /// Reconcile package-mode host `/etc` with the image before first boot.
+    /// Host-only entries are added, image-only entries remain, and the host
+    /// wins differing ordinary files. Top-level `passwd`, `group`, `shadow`,
+    /// and `gshadow` merge by name; host records win, but matching `passwd`
+    /// UID/GID and `group` GID must agree or preflight fails. Shared directories
+    /// keep image metadata. Requires OSTree and `--replace=alongside`; does not
+    /// support `--source-imgref`.
+    #[clap(long)]
+    pub(crate) merge_etc: bool,
+
+    /// Write a machine-readable audit report for `--merge-etc`.
+    ///
+    /// PATH must be relative and beneath `var/` in the root selected for
+    /// publication, so reports cannot add unplanned files under `/etc`. It must
+    /// not contain `..` or control characters. By default, bootc writes a unique
+    /// JSON report under `var/lib/bootc/install-merge-etc/`.
+    #[clap(long, value_name = "PATH")]
+    pub(crate) merge_etc_report: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, clap::Parser, PartialEq, Eq)]
@@ -734,7 +789,8 @@ pub(crate) struct State {
     pub(crate) root_ssh_authorized_keys: Option<String>,
     #[allow(dead_code)]
     pub(crate) host_is_container: bool,
-    /// The root filesystem of the running container
+    /// The running installer container's root filesystem, which may include
+    /// writable-layer changes and is not the immutable image `/etc` baseline.
     pub(crate) container_root: Dir,
     pub(crate) tempdir: TempDir,
 
@@ -1497,6 +1553,25 @@ fn require_boot_uuid(spec: &MountSpec) -> Result<&str> {
         .ok_or_else(|| anyhow!("/boot is not specified via UUID= (this is currently required)"))
 }
 
+/// Resolve the physical sysroot when `root_path` points at an OSTree deployment root.
+fn physical_sysroot_path(root_path: &std::path::Path) -> std::path::PathBuf {
+    let possible_sysroot = root_path.join("sysroot");
+    if possible_sysroot.join("ostree").exists() {
+        possible_sysroot
+    } else {
+        root_path.to_owned()
+    }
+}
+
+fn write_destructive_cleanup_marker(root_path: &std::path::Path) -> Result<()> {
+    let physical_root = physical_sysroot_path(root_path);
+    let sysroot = Dir::open_ambient_dir(&physical_root, cap_std::ambient_authority())
+        .with_context(|| format!("Opening physical sysroot {physical_root:?}"))?;
+    tracing::debug!("Writing {DESTRUCTIVE_CLEANUP}");
+    sysroot.atomic_write(DESTRUCTIVE_CLEANUP, b"")?;
+    Ok(())
+}
+
 impl RootSetup {
     /// Get the UUID= mount specifier for the /boot filesystem; if there isn't one, the root UUID will
     /// be returned.
@@ -2105,7 +2180,7 @@ async fn install_with_sysroot(
     boot_uuid: &str,
     bound_images: BoundImages,
     has_ostree: bool,
-) -> Result<()> {
+) -> Result<camino::Utf8PathBuf> {
     let ostree = storage.get_ostree()?;
     let c_storage = storage.get_ensure_imgstore()?;
 
@@ -2172,7 +2247,7 @@ async fn install_with_sysroot(
         }
     }
 
-    Ok(())
+    Ok(camino::Utf8PathBuf::from(deployment_path.to_string()))
 }
 
 #[derive(Debug)]
@@ -2184,35 +2259,44 @@ pub enum BoundImages {
 
 impl BoundImages {
     pub(crate) async fn from_state(state: &State) -> Result<Self> {
-        let bound_images = match state.config_opts.bound_images {
-            BoundImagesOpt::Skip => BoundImages::Skip,
-            others => {
-                let queried_images = crate::boundimage::query_bound_images(&state.container_root)?;
-                match others {
-                    BoundImagesOpt::Stored => {
-                        // Verify each bound image is present in the container storage
-                        let mut r = Vec::with_capacity(queried_images.len());
-                        for image in queried_images {
-                            let resolved = ResolvedBoundImage::from_image(&image).await?;
-                            tracing::debug!("Resolved {}: {}", resolved.image, resolved.digest);
-                            r.push(resolved)
-                        }
-                        BoundImages::Resolved(r)
-                    }
-                    BoundImagesOpt::Pull => {
-                        // No need to resolve the images, we will pull them into the target later
-                        BoundImages::Unresolved(queried_images)
-                    }
-                    BoundImagesOpt::Skip => anyhow::bail!("unreachable error"),
-                }
-            }
-        };
+        Self::from_config(state.config_opts.bound_images, &state.container_root).await
+    }
 
-        Ok(bound_images)
+    async fn from_config(bound_images_opt: BoundImagesOpt, root: &Dir) -> Result<Self> {
+        if bound_images_opt == BoundImagesOpt::Skip {
+            return Ok(BoundImages::Skip);
+        }
+
+        let queried_images = crate::boundimage::query_bound_images(root)?;
+        Self::from_queried(bound_images_opt, queried_images).await
+    }
+
+    async fn from_queried(
+        bound_images_opt: BoundImagesOpt,
+        queried_images: Vec<BoundImage>,
+    ) -> Result<Self> {
+        match bound_images_opt {
+            BoundImagesOpt::Stored => {
+                let mut resolved_images = Vec::with_capacity(queried_images.len());
+                for image in queried_images {
+                    let resolved = ResolvedBoundImage::from_image(&image).await?;
+                    tracing::debug!("Resolved {}: {}", resolved.image, resolved.digest);
+                    resolved_images.push(resolved);
+                }
+                Ok(BoundImages::Resolved(resolved_images))
+            }
+            BoundImagesOpt::Pull => Ok(BoundImages::Unresolved(queried_images)),
+            BoundImagesOpt::Skip => Ok(BoundImages::Skip),
+        }
     }
 }
 
-async fn ostree_install(state: &State, rootfs: &RootSetup, cleanup: Cleanup) -> Result<()> {
+async fn ostree_install(
+    state: &State,
+    rootfs: &RootSetup,
+    cleanup: Cleanup,
+    pre_resolved_bound_images: Option<BoundImages>,
+) -> Result<camino::Utf8PathBuf> {
     // We verify this upfront because it's currently required by bootupd
     let boot_uuid = rootfs
         .get_boot_uuid()?
@@ -2220,14 +2304,17 @@ async fn ostree_install(state: &State, rootfs: &RootSetup, cleanup: Cleanup) -> 
         .ok_or_else(|| anyhow!("No uuid for boot/root"))?;
     tracing::debug!("boot uuid={boot_uuid}");
 
-    let bound_images = BoundImages::from_state(state).await?;
+    let bound_images = match pre_resolved_bound_images {
+        Some(bound_images) => bound_images,
+        None => BoundImages::from_state(state).await?,
+    };
 
     // Initialize the ostree sysroot (repo, stateroot, etc.)
 
-    {
+    let deployment_path = {
         let (sysroot, has_ostree) = initialize_ostree_root(state, rootfs).await?;
 
-        install_with_sysroot(
+        let deployment_path = install_with_sysroot(
             state,
             rootfs,
             &sysroot,
@@ -2250,19 +2337,22 @@ async fn ostree_install(state: &State, rootfs: &RootSetup, cleanup: Cleanup) -> 
 
         // We must drop the sysroot here in order to close any open file
         // descriptors.
+        deployment_path
     };
 
     // Run this on every install as the penultimate step
     install_finalize(&rootfs.physical_root_path).await?;
 
-    Ok(())
+    Ok(deployment_path)
 }
 
 async fn install_to_filesystem_impl(
     state: &State,
     rootfs: &mut RootSetup,
     cleanup: Cleanup,
-) -> Result<()> {
+    pre_resolved_bound_images: Option<BoundImages>,
+    skip_relabel: Option<(u64, u64)>,
+) -> Result<Option<camino::Utf8PathBuf>> {
     if matches!(state.selinux_state, SELinuxFinalState::ForceTargetDisabled) {
         rootfs.kargs.extend(&Cmdline::from("selinux=0"));
     }
@@ -2284,7 +2374,7 @@ async fn install_to_filesystem_impl(
         }
     }
 
-    if state.composefs_options.composefs_backend {
+    let deployment_path = if state.composefs_options.composefs_backend {
         let fetch_ref = state.source.composefs_fetch_reference();
         let (manifest, _) = get_container_manifest_and_config(&fetch_ref).await?;
         // A capable filesystem gets a strict provisional repository.  The
@@ -2396,12 +2486,14 @@ async fn install_to_filesystem_impl(
             )
             .context("SELinux labeling of composefs objects")?;
         }
-
         // Ensure the image storage is SELinux-labeled. This must happen
         // after all image pulls are complete.
         storage.ensure_imgstore_labeled()?;
+
+        None
     } else {
-        ostree_install(state, rootfs, cleanup).await?;
+        let deployment_path =
+            ostree_install(state, rootfs, cleanup, pre_resolved_bound_images).await?;
 
         // For s390x, we set zipl as the bootloader
         // this needs to be done after the ostree commit is deployed,
@@ -2420,7 +2512,8 @@ async fn install_to_filesystem_impl(
                 .run_capture_stderr()
                 .context("Setting bootloader config to zipl")?;
         }
-    }
+        Some(deployment_path)
+    };
 
     // As the very last step before filesystem finalization, do a full SELinux
     // relabel of the physical root filesystem.  Any files that are already
@@ -2428,8 +2521,13 @@ async fn install_to_filesystem_impl(
     if let Some(policy) = state.load_policy()? {
         tracing::info!("Performing final SELinux relabeling of physical root");
         let mut path = Utf8PathBuf::from("");
-        crate::lsm::ensure_dir_labeled_recurse(&rootfs.physical_root, &mut path, &policy, None)
-            .context("Final SELinux relabeling of physical root")?;
+        crate::lsm::ensure_dir_labeled_recurse(
+            &rootfs.physical_root,
+            &mut path,
+            &policy,
+            skip_relabel.map(|(dev, ino)| (dev as libc::dev_t, ino as libc::ino64_t)),
+        )
+        .context("Final SELinux relabeling of physical root")?;
     } else {
         tracing::debug!("Skipping final SELinux relabel (SELinux is disabled)");
     }
@@ -2442,7 +2540,7 @@ async fn install_to_filesystem_impl(
         }
     }
 
-    Ok(())
+    Ok(deployment_path)
 }
 
 fn installation_complete() {
@@ -2524,7 +2622,7 @@ pub(crate) async fn install_to_disk(mut opts: InstallToDiskOpts) -> Result<()> {
         (rootfs, loopback_dev)
     };
 
-    install_to_filesystem_impl(&state, &mut rootfs, Cleanup::Skip).await?;
+    install_to_filesystem_impl(&state, &mut rootfs, Cleanup::Skip, None, None).await?;
 
     // Drop all data about the root except the bits we need to ensure any file descriptors etc. are closed.
     let (root_path, luksdev) = rootfs.into_storage();
@@ -2800,7 +2898,49 @@ pub(crate) async fn install_to_filesystem(
     opts: InstallToFilesystemOpts,
     targeting_host_root: bool,
     cleanup: Cleanup,
-) -> Result<()> {
+    require_ostree_backend: bool,
+    merge_etc: bool,
+    audit_path: Option<&Path>,
+    audit_state: &mut Option<migrate::MergeEtcAuditState>,
+) -> Result<Option<camino::Utf8PathBuf>> {
+    let result = install_to_filesystem_inner(
+        opts,
+        targeting_host_root,
+        cleanup,
+        require_ostree_backend,
+        merge_etc,
+        audit_path,
+        audit_state,
+    )
+    .await;
+    finish_install_to_filesystem_result(result, audit_state)
+}
+
+pub(crate) fn finish_install_to_filesystem_result<T>(
+    result: Result<T>,
+    audit_state: &mut Option<migrate::MergeEtcAuditState>,
+) -> Result<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => match audit_state.as_mut() {
+            Some(audit) => {
+                migrate::record_apply_failure(audit, &error);
+                Err(audit.finish_failed_preserving_error(error, true))
+            }
+            None => Err(error),
+        },
+    }
+}
+
+async fn install_to_filesystem_inner(
+    opts: InstallToFilesystemOpts,
+    targeting_host_root: bool,
+    cleanup: Cleanup,
+    require_ostree_backend: bool,
+    merge_etc: bool,
+    audit_path: Option<&Path>,
+    audit_state: &mut Option<migrate::MergeEtcAuditState>,
+) -> Result<Option<camino::Utf8PathBuf>> {
     // Log the installation operation to systemd journal
     const INSTALL_FILESYSTEM_JOURNAL_ID: &str = "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3";
     let source_image = opts
@@ -2824,21 +2964,8 @@ pub(crate) async fn install_to_filesystem(
     // And the last bit of state here is the fsopts, which we also destructure now.
     let mut fsopts = opts.filesystem_opts;
 
-    // If we're doing an alongside install, automatically set up the host rootfs
-    // mount if it wasn't done already.
-    if targeting_host_root
-        && fsopts.root_path.as_str() == ALONGSIDE_ROOT_MOUNT
-        && !fsopts.root_path.try_exists()?
-    {
-        tracing::debug!("Mounting host / to {ALONGSIDE_ROOT_MOUNT}");
-        std::fs::create_dir(ALONGSIDE_ROOT_MOUNT)?;
-        bootc_mount::bind_mount_from_pidns(
-            bootc_mount::PID1,
-            "/".into(),
-            ALONGSIDE_ROOT_MOUNT.into(),
-            true,
-        )
-        .context("Mounting host / to {ALONGSIDE_ROOT_MOUNT}")?;
+    if targeting_host_root {
+        mount_alongside_root_if_needed(&fsopts.root_path)?;
     }
 
     let target_root_path = fsopts.root_path.clone();
@@ -2912,6 +3039,104 @@ pub(crate) async fn install_to_filesystem(
     )
     .await?;
 
+    // Preflight every /etc collision before replacement or boot-directory
+    // cleanup. Read the baseline from a verified mount of the exact host image
+    // imported by install, not from the running container's writable layer.
+    let etc_merge = if merge_etc {
+        ensure!(
+            matches!(fsopts.replace, Some(ReplaceMode::Alongside)),
+            "--merge-etc requires --replace=alongside"
+        );
+        ensure!(
+            state.source.in_host_mountns,
+            "--merge-etc cannot be used with --source-imgref because the exact source image /usr/etc is unavailable"
+        );
+        let image_id =
+            state.source.host_image_id.as_deref().ok_or_else(|| {
+                anyhow!("Missing host container image ID for --merge-etc preflight")
+            })?;
+        let digest = state
+            .source
+            .digest
+            .as_deref()
+            .ok_or_else(|| anyhow!("Missing source image digest for --merge-etc preflight"))?;
+        let mut audit = migrate::MergeEtcAuditState::new(audit_path, digest)?;
+        audit.set_target_root(&target_rootfs_fd)?;
+        *audit_state = Some(audit);
+        let mut source_image = crate::podman::MountedImage::mount(image_id, digest)?;
+        let preflight = (|| -> Result<_> {
+            let image_root = source_image.open_root()?;
+            let root_etc = source_image.open_root_etc()?;
+            let usr_etc = source_image.open_etc()?;
+            let host_etc = target_rootfs_fd
+                .open_dir("etc")
+                .context("Opening target /etc for --merge-etc preflight")?;
+            let preflight = migrate::preflight_etc_host_priority_layered_with_image_root(
+                &root_etc,
+                &usr_etc,
+                &host_etc,
+                &image_root,
+                state.root_ssh_authorized_keys.is_some(),
+                fsopts.root_path.as_std_path(),
+                &rootfs_fd,
+            );
+            if let Err(error) = &preflight {
+                let conflicts = migrate::audit_preflight_conflicts(error);
+                if let Some(audit) = audit_state.as_mut() {
+                    audit.fail("preflight", conflicts);
+                }
+            }
+            if state.selinux_state.enabled()
+                && let Ok(preflight) = &preflight
+            {
+                validate_host_priority_selinux_labels(
+                    &image_root,
+                    preflight,
+                    audit_state.as_mut(),
+                )?;
+            }
+            if let Ok(preflight) = &preflight
+                && let Some(audit) = audit_state.as_mut()
+            {
+                // Keep the plan once all preflight validation (including
+                // SELinux label validation) succeeds, before unmount can fail.
+                audit.set_preflight(preflight)?;
+            }
+            // Do not keep an open directory handle into the cloned mount while
+            // explicitly unmounting either the local clone or Podman's mount.
+            drop(usr_etc);
+            drop(root_etc);
+            drop(image_root);
+            preflight
+        })();
+        let unmount = source_image.unmount();
+        let preflight = combine_preflight_and_unmount(preflight, unmount)?;
+        Some(preflight)
+    } else {
+        None
+    };
+
+    if let Some(audit) = audit_state.as_mut() {
+        audit.phase("install");
+    }
+
+    // The image can select the composefs backend during preparation, so defer
+    // this compatibility check until that choice is resolved. Keep it before
+    // replacement and boot-directory cleanup mutations below.
+    validate_migration_backend(
+        require_ostree_backend,
+        state.composefs_options.composefs_backend,
+    )?;
+
+    // Migrations that need OSTree resolve stored bound images before any
+    // replacement or boot-directory cleanup mutates the existing root. Pull
+    // mode remains unresolved here; its actual pull happens during deployment.
+    let pre_resolved_bound_images = if targeting_host_root && require_ostree_backend {
+        Some(BoundImages::from_state(&state).await?)
+    } else {
+        None
+    };
+
     // Check to see if this happens to be the real host root
     if !fsopts.acknowledge_destructive {
         warn_on_host_root(&target_rootfs_fd)?;
@@ -2921,8 +3146,10 @@ pub(crate) async fn install_to_filesystem(
         Some(ReplaceMode::Wipe) => {
             let rootfs_fd = rootfs_fd.try_clone()?;
             println!("Wiping contents of root");
-            tokio::task::spawn_blocking(move || remove_all_in_dir_no_xdev(&rootfs_fd, true))
-                .await??;
+            tokio::task::spawn_blocking(move || {
+                wipe_install_target(&rootfs_fd, require_ostree_backend)
+            })
+            .await??;
         }
         Some(ReplaceMode::Alongside) => {
             clean_boot_directories(&target_rootfs_fd, &target_root_path, is_already_ostree)?
@@ -3074,17 +3301,195 @@ pub(crate) async fn install_to_filesystem(
         skip_finalize,
     };
 
-    install_to_filesystem_impl(&state, &mut rootfs, cleanup).await?;
+    let staging_identity = etc_merge
+        .as_ref()
+        .map(migrate::EtcHostPriorityPreflight::staging_identity);
+    let deployment_path = install_to_filesystem_impl(
+        &state,
+        &mut rootfs,
+        cleanup,
+        pre_resolved_bound_images,
+        staging_identity,
+    )
+    .await?;
+
+    if let Some(audit) = audit_state.as_mut() {
+        audit.phase("apply");
+    }
+
+    if let Some(preflight) = etc_merge {
+        println!();
+        println!("Reconciling running /etc into new deployment...");
+        let deployment_path = deployment_path
+            .as_ref()
+            .context("--merge-etc install did not produce an ostree deployment")?;
+        let deployment = rootfs
+            .physical_root
+            .open_dir(deployment_path.as_str())
+            .context("Opening new deployment for --merge-etc")?;
+        let stateroot_path = deployment_stateroot_path(deployment_path.as_path())?;
+        let stateroot = rootfs
+            .physical_root
+            .open_dir(stateroot_path)
+            .context("Opening physical OSTree stateroot for --merge-etc audit report")?;
+        if let Some(audit) = audit_state.as_mut() {
+            audit.set_stateroot_root(&stateroot)?;
+            audit.set_deployment_root(&deployment)?;
+        }
+        let deploy_etc = deployment
+            .open_dir("etc")
+            .context("Opening new deployment /etc for --merge-etc")?;
+        migrate::merge_etc_host_priority(
+            &preflight,
+            &deployment,
+            &deploy_etc,
+            state.selinux_state.enabled(),
+        )
+        .context("Post-install host-priority /etc reconciliation")?;
+        if let Some(audit) = audit_state.as_mut() {
+            audit.reconciliation_committed();
+        }
+    }
 
     // Drop all data about the root except the path to ensure any file descriptors etc. are closed.
     drop(rootfs);
 
-    installation_complete();
+    if !merge_etc {
+        installation_complete();
+    }
 
+    Ok(deployment_path)
+}
+
+/// Set up the host root mount for the default alongside target if it has not
+/// already been provided by the caller (e.g. with `-v /:/target`).
+fn mount_alongside_root_if_needed(root_path: &Utf8Path) -> Result<()> {
+    if root_path.as_str() == ALONGSIDE_ROOT_MOUNT && !root_path.try_exists()? {
+        tracing::debug!("Mounting host / to {ALONGSIDE_ROOT_MOUNT}");
+        std::fs::create_dir(ALONGSIDE_ROOT_MOUNT)?;
+        bootc_mount::bind_mount_from_pidns(
+            bootc_mount::PID1,
+            "/".into(),
+            ALONGSIDE_ROOT_MOUNT.into(),
+            true,
+        )
+        .context("Mounting host / to {ALONGSIDE_ROOT_MOUNT}")?;
+    }
     Ok(())
 }
 
+fn validate_migration_backend(require_ostree_backend: bool, composefs_backend: bool) -> Result<()> {
+    anyhow::ensure!(
+        !require_ostree_backend || !composefs_backend,
+        "--preserve-var and --merge-etc require the ostree backend"
+    );
+    Ok(())
+}
+
+/// Resolve skip paths only for preserve-var installs. The loader is deferred
+/// so an unrelated to-existing-root install never validates these options.
+fn resolve_preserve_var_skip(
+    preserve_var: bool,
+    mut cli_skip: Vec<String>,
+    load_config_skip: impl FnOnce() -> Result<Option<Vec<String>>>,
+) -> Result<Vec<String>> {
+    if !preserve_var {
+        return Ok(Vec::new());
+    }
+    if let Some(config_skip) = load_config_skip()? {
+        cli_skip.extend(config_skip);
+    }
+    migrate::validate_exclusions(&cli_skip)
+}
+
+fn validate_preserve_var_replace(preserve_var: bool, replace: Option<ReplaceMode>) -> Result<()> {
+    anyhow::ensure!(
+        !(preserve_var && matches!(replace, Some(ReplaceMode::Wipe))),
+        "--preserve-var cannot be used with --replace=wipe: wiping the target would erase the source /var before it can be copied"
+    );
+    Ok(())
+}
+
+fn wipe_install_target(rootfs: &Dir, preserve_var: bool) -> Result<()> {
+    validate_preserve_var_replace(preserve_var, Some(ReplaceMode::Wipe))?;
+    remove_all_in_dir_no_xdev(rootfs, true)?;
+    Ok(())
+}
+
+/// Validate target-policy labels for every staged host winner, merged account
+/// file, and displaced-image backup before boot cleanup can begin.
+fn validate_host_priority_selinux_labels(
+    image_root: &Dir,
+    preflight: &migrate::EtcHostPriorityPreflight,
+    audit: Option<&mut migrate::MergeEtcAuditState>,
+) -> Result<()> {
+    validate_host_priority_selinux_labels_with(
+        preflight.labels(),
+        || {
+            crate::lsm::new_sepolicy_at(image_root)?.ok_or_else(|| {
+                anyhow!("SELinux is enabled, but the source image has no SELinux policy")
+            })
+        },
+        |policy, path, mode| crate::lsm::require_label(policy, path, mode).map(|_| ()),
+        audit,
+    )
+}
+
+fn validate_host_priority_selinux_labels_with<P>(
+    labels: &[(std::path::PathBuf, u32)],
+    load_policy: impl FnOnce() -> Result<P>,
+    mut require_label: impl FnMut(&P, &Utf8Path, u32) -> Result<()>,
+    mut audit: Option<&mut migrate::MergeEtcAuditState>,
+) -> Result<()> {
+    if labels.is_empty() {
+        return Ok(());
+    }
+    // A failure to load the image-wide policy is not attributable to any one
+    // path. Leave the initialized preflight report generic in that case.
+    let policy = load_policy()?;
+    for (path, mode) in labels {
+        let relpath = Utf8Path::from_path(path)
+            .ok_or_else(|| anyhow!("Non-UTF-8 planned /etc path: {path:?}"))?;
+        let policy_path = etc_policy_path(relpath);
+        if let Err(error) = require_label(&policy, &policy_path, *mode) {
+            if let Some(audit) = audit.as_deref_mut() {
+                audit.fail_selinux_label(path)?;
+            }
+            return Err(error).with_context(|| {
+                format!("SELinux policy cannot label planned /etc path {path:?}")
+            });
+        }
+    }
+    Ok(())
+}
+
+fn combine_preflight_and_unmount<T>(preflight: Result<T>, unmount: Result<()>) -> Result<T> {
+    match (preflight, unmount) {
+        (Ok(preflight), Ok(())) => Ok(preflight),
+        (Err(preflight_error), Ok(())) => Err(preflight_error),
+        (Ok(_), Err(unmount_error)) => Err(unmount_error),
+        (Err(preflight_error), Err(unmount_error)) => Err(preflight_error.context(format!(
+            "Additionally failed to unmount source image: {unmount_error:#}"
+        ))),
+    }
+}
+
+fn etc_policy_path(relpath: &Utf8Path) -> Utf8PathBuf {
+    Utf8Path::new("/etc").join(relpath)
+}
+
+fn deployment_stateroot_path(deployment_path: &Utf8Path) -> Result<&Utf8Path> {
+    deployment_path
+        .parent()
+        .and_then(|deploy_dir| deploy_dir.parent())
+        .context("Deployment path is not beneath an OSTree stateroot")
+}
+
 pub(crate) async fn install_to_existing_root(opts: InstallToExistingRootOpts) -> Result<()> {
+    // Reject this before configuration loading, mounting, preparation, or any
+    // target changes: a wipe would destroy the running source /var.
+    validate_preserve_var_replace(opts.preserve_var, opts.replace)?;
+
     // Log the existing root installation operation to systemd journal
     const INSTALL_EXISTING_ROOT_JOURNAL_ID: &str = "7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1";
     let source_image = opts
@@ -3114,7 +3519,45 @@ pub(crate) async fn install_to_existing_root(opts: InstallToExistingRootOpts) ->
         false => Cleanup::Skip,
     };
 
-    let opts = InstallToFilesystemOpts {
+    let preserve_var = opts.preserve_var;
+    // Extract migration flags before opts is consumed.
+    let merge_etc = opts.merge_etc;
+    let audit_path = opts.merge_etc_report;
+    anyhow::ensure!(
+        merge_etc || audit_path.is_none(),
+        "--merge-etc-report requires --merge-etc"
+    );
+    if let Some(path) = audit_path.as_deref() {
+        // Validate before installation mutates the target root.
+        migrate::MergeEtcAuditState::new(Some(path), "validation")?;
+    }
+    let mut audit_state = None;
+    let defer_cleanup = opts.cleanup && (preserve_var || merge_etc);
+    let root_path = std::path::PathBuf::from(opts.root_path.as_str());
+    let preserve_var_skip =
+        resolve_preserve_var_skip(preserve_var, opts.preserve_var_skip, || {
+            Ok(config::load_config()?.and_then(|config| config.preserve_var_skip))
+        })?;
+    let require_ostree_backend = preserve_var || merge_etc;
+    validate_migration_backend(
+        require_ostree_backend,
+        opts.composefs_opts.composefs_backend,
+    )?;
+
+    // Inspect source /var before installation can remove or replace the old
+    // system's bootable state. The actual copy runs afterward and can still
+    // fail, for example from concurrent changes or insufficient space.
+    let var_migration = if preserve_var {
+        mount_alongside_root_if_needed(&opts.root_path)?;
+        Some(migrate::VarMigrationPlan::prepare(
+            &root_path.join("var"),
+            &preserve_var_skip,
+        )?)
+    } else {
+        None
+    };
+
+    let fs_opts = InstallToFilesystemOpts {
         filesystem_opts: InstallTargetFilesystemOpts {
             root_path: opts.root_path,
             root_mount_spec: None,
@@ -3129,7 +3572,65 @@ pub(crate) async fn install_to_existing_root(opts: InstallToExistingRootOpts) ->
         composefs_opts: opts.composefs_opts,
     };
 
-    install_to_filesystem(opts, true, cleanup).await
+    let deployment_path = install_to_filesystem(
+        fs_opts,
+        true,
+        if defer_cleanup {
+            Cleanup::Skip
+        } else {
+            cleanup
+        },
+        require_ostree_backend,
+        merge_etc,
+        audit_path.as_deref(),
+        &mut audit_state,
+    )
+    .await?;
+
+    if let Some(var_migration) = var_migration {
+        println!();
+        println!("Preserving /var...");
+        let deployment_path = deployment_path
+            .as_ref()
+            .context("Install did not produce an ostree deployment")?;
+        let physical_root = physical_sysroot_path(&root_path);
+        let deploy_dir = physical_root.join(deployment_path);
+        let new_var = migrate::deployment_var_path(&deploy_dir)?;
+        let sysroot = Dir::open_ambient_dir(&physical_root, cap_std::ambient_authority())
+            .with_context(|| format!("Opening physical sysroot {physical_root:?}"))?;
+        let deployment_dir = sysroot
+            .open_dir(deployment_path)
+            .with_context(|| format!("Opening installed deployment {deployment_path:?}"))?;
+        let target_policy = crate::lsm::new_sepolicy_at(&deployment_dir)?;
+        migrate::preserve_var(&var_migration, &new_var, target_policy.as_ref())
+            .context("Post-install /var preservation")?;
+    }
+
+    // Run all remaining operations before marking the report successful.
+    let post_install = async {
+        if defer_cleanup {
+            write_destructive_cleanup_marker(&root_path)?;
+        }
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+
+    if let Err(error) = post_install {
+        if let Some(audit) = audit_state.as_mut() {
+            audit.fail("post_install", Vec::new());
+            return Err(audit.finish_failed_preserving_error(error, true));
+        }
+        return Err(error);
+    }
+
+    if let Some(audit) = audit_state.as_mut() {
+        audit.success();
+        audit.publish_success()?;
+        installation_complete();
+        println!("{}", audit.summary());
+    }
+
+    Ok(())
 }
 
 /// Read the /boot entry from /etc/fstab, if it exists
@@ -3311,6 +3812,200 @@ pub(crate) async fn install_finalize(target: &Utf8Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn preflight_error_remains_primary_when_unmount_also_fails() -> Result<()> {
+        let preflight = Err(anyhow!("preflight failed"));
+        let unmount = Err(anyhow!("unmount failed"));
+        let error = combine_preflight_and_unmount::<()>(preflight, unmount).unwrap_err();
+        let chain = format!("{error:#}");
+        assert_eq!(
+            error.chain().last().unwrap().to_string(),
+            "preflight failed"
+        );
+        assert!(chain.contains("preflight failed"));
+        assert!(chain.contains("unmount failed"));
+
+        let error = combine_preflight_and_unmount::<()>(Ok(()), Err(anyhow!("unmount failed")))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("unmount failed"));
+
+        let temp = tempfile::tempdir()?;
+        std::fs::create_dir_all(temp.path().join("var/audit"))?;
+        let target = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority())?;
+        let mut audit = migrate::MergeEtcAuditState::new(
+            Some(Path::new("var/audit/preflight-and-unmount.json")),
+            "sha256:test-digest",
+        )?;
+        audit.set_target_root(&target)?;
+        audit.fail("preflight", Vec::new());
+        let primary = combine_preflight_and_unmount::<()>(
+            Err(anyhow!("preflight failed")),
+            Err(anyhow!("unmount failed")),
+        )
+        .unwrap_err();
+        let primary = audit.finish_failed_preserving_error(primary, false);
+        assert_eq!(
+            primary.chain().last().unwrap().to_string(),
+            "preflight failed"
+        );
+        let report: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            temp.path().join("var/audit/preflight-and-unmount.json"),
+        )?)?;
+        assert_eq!(report["code"], "preflight_failed");
+        assert_eq!(report["phase"], "preflight");
+        assert_eq!(report["reconciliation_state"], "not_started");
+        assert_eq!(
+            report["completed"],
+            serde_json::json!({
+                "counts": {
+                    "added_host_only_paths": 0,
+                    "host_wins_replacements": 0,
+                    "account_file_merges": 0,
+                    "backups": 0
+                },
+                "added_host_only_paths": [],
+                "host_wins_replacements": [],
+                "account_file_merges": [],
+                "backups": []
+            })
+        );
+        assert!(
+            report["plan"]["added_host_only_paths"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unmount_only_failure_report_retains_successful_preflight_plan() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_root_path = temp.path().join("image");
+        let root_etc_path = image_root_path.join("etc");
+        let usr_etc_path = image_root_path.join("usr/etc");
+        let host_etc_path = temp.path().join("host/etc");
+        for path in [&root_etc_path, &usr_etc_path, &host_etc_path] {
+            std::fs::create_dir_all(path)?;
+        }
+        std::fs::write(host_etc_path.join("host-only.conf"), "host value\n")?;
+        std::fs::create_dir_all(temp.path().join("var/audit"))?;
+
+        let image_root = Dir::open_ambient_dir(&image_root_path, cap_std::ambient_authority())?;
+        let root_etc = Dir::open_ambient_dir(&root_etc_path, cap_std::ambient_authority())?;
+        let usr_etc = Dir::open_ambient_dir(&usr_etc_path, cap_std::ambient_authority())?;
+        let host_etc = Dir::open_ambient_dir(&host_etc_path, cap_std::ambient_authority())?;
+        let target = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority())?;
+        let preflight = migrate::preflight_etc_host_priority_layered_with_image_root(
+            &root_etc,
+            &usr_etc,
+            &host_etc,
+            &image_root,
+            false,
+            temp.path(),
+            &target,
+        )?;
+
+        let mut audit = migrate::MergeEtcAuditState::new(
+            Some(Path::new("var/audit/unmount-only.json")),
+            "sha256:test-digest",
+        )?;
+        audit.set_target_root(&target)?;
+        // This is the pre-unmount point in the install flow: the fully
+        // validated plan is audited before the unmount outcome is combined.
+        audit.set_preflight(&preflight)?;
+        let combined = combine_preflight_and_unmount(
+            Ok(preflight),
+            Err(anyhow!("injected source image unmount failure")),
+        );
+        let error = match combined {
+            Ok(_) => anyhow::bail!("injected source image unmount failure was ignored"),
+            Err(error) => error,
+        };
+        assert!(format!("{error:#}").contains("injected source image unmount failure"));
+        let _ = audit.finish_failed_preserving_error(error, false);
+
+        let report: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            temp.path().join("var/audit/unmount-only.json"),
+        )?)?;
+        assert_eq!(report["code"], "preflight_failed");
+        assert_eq!(report["phase"], "preflight");
+        assert_eq!(report["reconciliation_state"], "not_started");
+        assert_eq!(report["plan"]["counts"]["added_host_only_paths"], 1);
+        assert_eq!(
+            report["plan"]["added_host_only_paths"][0]["path"],
+            "/etc/host-only.conf"
+        );
+        assert_eq!(
+            report["completed"],
+            serde_json::json!({
+                "counts": {
+                    "added_host_only_paths": 0,
+                    "host_wins_replacements": 0,
+                    "account_file_merges": 0,
+                    "backups": 0
+                },
+                "added_host_only_paths": [],
+                "host_wins_replacements": [],
+                "account_file_merges": [],
+                "backups": []
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn selinux_policy_load_failure_is_generic_but_path_lookup_failure_is_conflict() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority())?;
+        let labels = vec![(std::path::PathBuf::from("settings"), 0o100644)];
+
+        let mut global_failure = migrate::MergeEtcAuditState::new(
+            Some(Path::new("var/audit/global.json")),
+            "sha256:test-digest",
+        )?;
+        global_failure.set_target_root(&target)?;
+        assert!(
+            validate_host_priority_selinux_labels_with(
+                &labels,
+                || Err::<(), _>(anyhow!("injected policy load failure")),
+                |_, _, _| Ok(()),
+                Some(&mut global_failure),
+            )
+            .is_err()
+        );
+        global_failure.finish_failed(false)?;
+        let global_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(temp.path().join("var/audit/global.json"))?)?;
+        assert_eq!(global_json["outcome"], "failed");
+        assert_eq!(global_json["code"], "preflight_failed");
+        assert!(global_json["conflicts"].as_array().unwrap().is_empty());
+
+        let mut path_failure = migrate::MergeEtcAuditState::new(
+            Some(Path::new("var/audit/path.json")),
+            "sha256:test-digest",
+        )?;
+        path_failure.set_target_root(&target)?;
+        assert!(
+            validate_host_priority_selinux_labels_with(
+                &labels,
+                || Ok(()),
+                |_, _, _| Err(anyhow!("injected path label failure")),
+                Some(&mut path_failure),
+            )
+            .is_err()
+        );
+        path_failure.finish_failed(false)?;
+        let path_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(temp.path().join("var/audit/path.json"))?)?;
+        assert_eq!(path_json["outcome"], "conflict");
+        assert_eq!(path_json["code"], "preflight_conflict");
+        assert_eq!(path_json["conflicts"][0]["path"], "/etc/settings");
+        assert_eq!(path_json["conflicts"][0]["code"], "selinux_label_conflict");
+        Ok(())
+    }
 
     #[test]
     fn test_have_selinux_from_repo() -> Result<()> {
@@ -3434,6 +4129,24 @@ mod tests {
             Bootloader::Grub
         );
         Ok(())
+    }
+
+    #[test]
+    fn audit_root_is_the_physical_stateroot_not_deployment_var() -> Result<()> {
+        let deployment = Utf8Path::new("ostree/deploy/default/deploy/commit.0");
+        assert_eq!(
+            deployment_stateroot_path(deployment)?,
+            "ostree/deploy/default"
+        );
+        assert!(deployment_stateroot_path(Utf8Path::new("deployment")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn etc_policy_path_includes_etc_prefix() {
+        let relpath = Utf8Path::new("ssh/sshd_config");
+        assert_eq!(etc_policy_path(relpath), "/etc/ssh/sshd_config");
+        assert_eq!(relpath, "ssh/sshd_config");
     }
 
     #[test]
@@ -3703,6 +4416,171 @@ UUID=boot-uuid /boot ext4 defaults 0 0
         assert!(!result.contains("debug"));
         assert!(result.contains("foo=baz"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_migration_backend_compatibility() {
+        let cases = [
+            (false, false, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ];
+        for (require_ostree_backend, composefs_backend, valid) in cases {
+            assert_eq!(
+                validate_migration_backend(require_ostree_backend, composefs_backend).is_ok(),
+                valid,
+                "require_ostree_backend={require_ostree_backend}, composefs_backend={composefs_backend}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserve_var_requires_experimental_and_skip_requires_preserve_var() {
+        assert!(InstallToExistingRootOpts::try_parse_from(["bootc"]).is_ok());
+        assert!(
+            InstallToExistingRootOpts::try_parse_from(["bootc", "--preserve-var-skip", "lib/rpm"])
+                .is_err()
+        );
+        assert!(InstallToExistingRootOpts::try_parse_from(["bootc", "--preserve-var"]).is_err());
+        assert!(
+            InstallToExistingRootOpts::try_parse_from([
+                "bootc",
+                "--preserve-var",
+                "--experimental"
+            ])
+            .is_ok()
+        );
+        assert!(
+            InstallToExistingRootOpts::try_parse_from([
+                "bootc",
+                "--preserve-var",
+                "--preserve-var-skip",
+                "lib/rpm"
+            ])
+            .is_err()
+        );
+        assert!(
+            InstallToExistingRootOpts::try_parse_from([
+                "bootc",
+                "--experimental",
+                "--preserve-var-skip",
+                "lib/rpm"
+            ])
+            .is_err()
+        );
+        assert!(
+            InstallToExistingRootOpts::try_parse_from([
+                "bootc",
+                "--experimental",
+                "--preserve-var",
+                "--preserve-var-skip",
+                "lib/rpm"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn preserve_var_skip_config_is_ignored_unless_preserving_var() -> Result<()> {
+        let mut config_loaded = false;
+        let ordinary = resolve_preserve_var_skip(false, Vec::new(), || {
+            config_loaded = true;
+            Ok(Some(vec!["../invalid".to_string()]))
+        })?;
+        assert!(ordinary.is_empty());
+        assert!(
+            !config_loaded,
+            "ordinary installs must not load skip config"
+        );
+
+        let error = resolve_preserve_var_skip(true, Vec::new(), || {
+            Ok(Some(vec!["../invalid".to_string()]))
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("invalid /var exclusion"));
+
+        assert_eq!(
+            resolve_preserve_var_skip(true, vec!["lib/cli".to_string()], || {
+                Ok(Some(vec!["lib/config".to_string()]))
+            })?,
+            ["lib/cli", "lib/config"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preserve_var_rejects_wipe_before_target_contents_can_be_removed() -> Result<()> {
+        let target = tempfile::tempdir()?;
+        let sentinel = target.path().join("var/state.db");
+        std::fs::create_dir_all(sentinel.parent().unwrap())?;
+        std::fs::write(&sentinel, b"must remain untouched")?;
+
+        let rootfs = Dir::open_ambient_dir(target.path(), cap_std::ambient_authority())?;
+        let error = wipe_install_target(&rootfs, true).unwrap_err();
+
+        assert!(error.to_string().contains("--preserve-var"));
+        assert_eq!(std::fs::read(&sentinel)?, b"must remain untouched");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_bound_images_pull_mode_stays_unresolved() {
+        let queried_images = vec![BoundImage {
+            image: "quay.io/example/app:latest".to_string(),
+            auth_file: None,
+        }];
+
+        let bound_images = BoundImages::from_queried(BoundImagesOpt::Pull, queried_images)
+            .await
+            .unwrap();
+        let BoundImages::Unresolved(images) = bound_images else {
+            panic!("pull mode should defer bound image resolution until deployment");
+        };
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].image, "quay.io/example/app:latest");
+    }
+
+    #[tokio::test]
+    async fn test_bound_images_skip_does_not_query_malformed_directory() -> Result<()> {
+        let root = cap_std_ext::cap_tempfile::TempDir::new(cap_std::ambient_authority())?;
+        root.create_dir_all(crate::boundimage::BOUND_IMAGE_DIR)?;
+        root.write(
+            format!("{}/broken.image", crate::boundimage::BOUND_IMAGE_DIR),
+            b"not a symlink or valid bound-image file",
+        )?;
+
+        let bound_images = BoundImages::from_config(BoundImagesOpt::Skip, &root).await?;
+        assert!(matches!(bound_images, BoundImages::Skip));
+        Ok(())
+    }
+
+    #[test]
+    fn test_destructive_cleanup_marker_uses_physical_sysroot() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let deployment_root = td.path();
+        let physical_sysroot = deployment_root.join("sysroot");
+        std::fs::create_dir_all(deployment_root.join("etc"))?;
+        std::fs::create_dir_all(physical_sysroot.join("ostree"))?;
+        std::fs::create_dir_all(physical_sysroot.join("etc"))?;
+
+        write_destructive_cleanup_marker(deployment_root)?;
+
+        assert!(physical_sysroot.join(DESTRUCTIVE_CLEANUP).is_file());
+        assert!(!deployment_root.join(DESTRUCTIVE_CLEANUP).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_destructive_cleanup_marker_uses_root_without_nested_sysroot() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = td.path();
+        std::fs::create_dir_all(root.join("etc"))?;
+
+        write_destructive_cleanup_marker(root)?;
+
+        assert!(root.join(DESTRUCTIVE_CLEANUP).is_file());
         Ok(())
     }
 }
