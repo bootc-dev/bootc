@@ -1007,9 +1007,9 @@ impl Storage {
             return Ok(imgstore);
         }
 
-        let (sysroot_dir, sepolicy) = if let Ok(ostree) = self.get_ostree() {
-            let sysroot_dir = crate::utils::sysroot_dir(ostree)?;
-            let sepolicy = if ostree.booted_deployment().is_none() {
+        let sysroot_dir = self.imgstore_sysroot_dir()?;
+        let sepolicy = if let Ok(ostree) = self.get_ostree() {
+            if ostree.booted_deployment().is_none() {
                 tracing::trace!("falling back to container root's selinux policy");
                 let container_root = Dir::open_ambient_dir("/", cap_std::ambient_authority())?;
                 lsm::new_sepolicy_at(&container_root)?
@@ -1018,21 +1018,43 @@ impl Storage {
                 let dep = ostree.booted_deployment().unwrap();
                 let dep_fs = deployment_fd(ostree, &dep)?;
                 lsm::new_sepolicy_at(&dep_fs)?
-            };
-            (sysroot_dir, sepolicy)
+            }
         } else {
-            // Composefs-only: ostree is not initialized. Use the physical
-            // root directly and load SELinux policy from the host root.
-            let sysroot_dir = self.physical_root.try_clone()?;
+            // Composefs-only: load the SELinux policy from the host root.
             let root = Dir::open_ambient_dir("/", cap_std::ambient_authority())?;
-            let sepolicy = lsm::new_sepolicy_at(&root)?;
-            (sysroot_dir, sepolicy)
+            lsm::new_sepolicy_at(&root)?
         };
 
         tracing::trace!("sepolicy in get_ensure_imgstore: {sepolicy:?}");
 
         let imgstore = CStorage::create(&sysroot_dir, &self.run, sepolicy.as_ref())?;
         Ok(self.imgstore.get_or_init(|| imgstore))
+    }
+
+    /// Access the image storage only if it already exists. Creating it runs
+    /// podman, so a caller with no image to store uses this in place of
+    /// `get_ensure_imgstore`.
+    pub(crate) fn get_imgstore_if_exists(&self) -> Result<Option<&CStorage>> {
+        if self.imgstore.get().is_none() {
+            let subpath = CStorage::subpath();
+            let exists = self
+                .imgstore_sysroot_dir()?
+                .try_exists(&subpath)
+                .with_context(|| format!("Querying {subpath}"))?;
+            if !exists {
+                return Ok(None);
+            }
+        }
+        self.get_ensure_imgstore().map(Some)
+    }
+
+    /// The directory that holds the image storage: the ostree sysroot, or the
+    /// physical root on composefs-only systems, where ostree isn't initialized.
+    fn imgstore_sysroot_dir(&self) -> Result<Dir> {
+        match self.get_ostree() {
+            Ok(ostree) => crate::utils::sysroot_dir(ostree),
+            Err(_) => Ok(self.physical_root.try_clone()?),
+        }
     }
 
     /// Ensure the image storage is properly SELinux-labeled. This should be

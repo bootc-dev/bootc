@@ -315,3 +315,8 @@ check:
     enabled: false
     because: these tests require features only available in image mode
   test: nu booted/test-selinux-install-t-error.nu
+
+/test-73-upgrade-without-podman:
+  summary: Verify upgrade and switch on an image without podman or bound images
+  duration: 30m
+  test: nu booted/test-upgrade-without-podman.nu

@@ -74,9 +74,11 @@ Requires: composefs
 # it automatically
 Requires: ostree
 Requires: skopeo
-Requires: podman
 Requires: util-linux-core
 Requires: /usr/bin/chcon
+# bootc runs podman only for logically bound images and unified storage, and
+# reports a missing podman when one of those needs it
+Recommends: podman
 # For bootloader updates
 Recommends: bootupd
 
