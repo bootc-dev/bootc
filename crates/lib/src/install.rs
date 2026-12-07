@@ -144,8 +144,11 @@ mod aleph;
 pub(crate) mod baseline;
 pub(crate) mod completion;
 pub(crate) mod config;
+pub(crate) mod oci_arch;
 mod osbuild;
 pub(crate) mod osconfig;
+
+use ocidir::oci_spec::image::Arch;
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -394,6 +397,30 @@ pub(crate) struct InstallConfigOpts {
     #[clap(long)]
     #[serde(default)]
     pub(crate) bootloader: Option<Bootloader>,
+
+    /// The OCI architecture of the image being installed, such as `amd64`
+    /// or `arm64` (as with `podman run --arch`). Defaults to the
+    /// architecture bootc runs on. Installing for another architecture is
+    /// supported for `install to-disk` with the composefs backend,
+    /// systemd-boot and `--block-setup direct`, from an `oci:` directory or
+    /// uncompressed `oci-archive:` source, and needs systemd >= 252. With
+    /// `--run-repart` it needs systemd >= 254, and the repart.d definitions
+    /// still come from the environment bootc runs in, not from the image.
+    #[clap(long, value_name = "ARCH")]
+    #[serde(default)]
+    pub(crate) oci_arch: Option<Arch>,
+}
+
+impl InstallConfigOpts {
+    /// The OCI architecture this install targets.
+    pub(crate) fn oci_arch(&self) -> Arch {
+        self.oci_arch.clone().unwrap_or_else(oci_arch::host)
+    }
+
+    /// Whether this install targets an architecture other than the host's.
+    pub(crate) fn is_cross_arch(&self) -> bool {
+        !oci_arch::is_host(&self.oci_arch())
+    }
 }
 
 #[derive(Debug, Default, Clone, clap::Parser, Serialize, Deserialize, PartialEq, Eq)]
@@ -1888,6 +1915,28 @@ async fn prepare_install(
         config_opts.stateroot.as_deref(),
         config_stateroot,
     )?;
+    oci_arch::check_supported(
+        &config_opts.oci_arch(),
+        disk_install,
+        composefs_options.composefs_backend,
+        target_opts.unified_storage_exp,
+        config_opts.bootloader.as_ref(),
+        source.imageref.transport,
+    )?;
+    if config_opts.is_cross_arch() {
+        let arch = config_opts.oci_arch();
+        if source.imageref.transport == ostree_container::Transport::OciArchive {
+            oci_arch::check_uncompressed_archive(&arch, &source.imageref.name)?;
+        }
+        // Every supported cross install installs systemd-boot from the image,
+        // so check here rather than once the disk has been partitioned.
+        let systemd_version = crate::bootloader::systemd_version()?;
+        ensure!(
+            systemd_version >= crate::bootloader::BOOTCTL_CROSS_ARCH_MIN_VERSION,
+            "Installing systemd-boot for {arch} requires systemd >= {}, found {systemd_version}",
+            crate::bootloader::BOOTCTL_CROSS_ARCH_MIN_VERSION
+        );
+    }
 
     if !composefs_options.composefs_backend
         && (composefs_options.uki_addon_opts.scoped.is_some()
@@ -2286,7 +2335,13 @@ async fn install_to_filesystem_impl(
 
     if state.composefs_options.composefs_backend {
         let fetch_ref = state.source.composefs_fetch_reference();
-        let (manifest, _) = get_container_manifest_and_config(&fetch_ref).await?;
+        // Size the target's image, which is the one the pull below selects.
+        let oci_arch = state
+            .config_opts
+            .is_cross_arch()
+            .then(|| state.config_opts.oci_arch());
+        let (manifest, _) =
+            get_container_manifest_and_config(&fetch_ref, oci_arch.as_ref()).await?;
         // A capable filesystem gets a strict provisional repository.  The
         // imported image is inspected below; only a fresh repository may then
         // atomically adopt the image's explicit relaxed policy.

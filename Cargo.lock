@@ -394,7 +394,7 @@ dependencies = [
  "linux-kernel-cmdline",
  "nom 8.0.0",
  "oci-delta",
- "ocidir 0.9.0",
+ "ocidir",
  "openssl",
  "ostree-ext",
  "percent-encoding",
@@ -782,9 +782,9 @@ checksum = "55b672471b4e9f9e95499ea597ff64941a309b2cdbffcc46f2cc5e2d971fd335"
 
 [[package]]
 name = "composefs"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d7e1513737dcf10ea93c116fe1de51f5160d782cdb78cd4399895069338f47b"
+checksum = "3139d5ef5d26fd0c4b4d188c24b6c810464bcd26c2f99e3672838f0a4be0fd3c"
 dependencies = [
  "anyhow",
  "composefs-ioctls",
@@ -810,9 +810,9 @@ dependencies = [
 
 [[package]]
 name = "composefs-boot"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cae88df3ad0f69be4b615b4921fd639c6a1fd1519209f780fd61a8c692fa5ca"
+checksum = "cb349c4dcc91908fc12e551a3bc30f2c34abb74b31f9e8ad1836f0406d0f6ec8"
 dependencies = [
  "anyhow",
  "composefs",
@@ -826,9 +826,9 @@ dependencies = [
 
 [[package]]
 name = "composefs-ctl"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0bf6a54f7f6e3db14b83f035a2f8625ad9826de188c861be5c9307e3e503314"
+checksum = "21e92639d5d3b5d83baff98994103ea69c70ee5baf72a5a6d23d3efefc5ff5c1"
 dependencies = [
  "anyhow",
  "cap-std-ext",
@@ -856,9 +856,9 @@ dependencies = [
 
 [[package]]
 name = "composefs-fuse"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93d031d10f125a677778f3c359295e5046b19a96cb7cf64915a79b24b2da12a7"
+checksum = "44e902c76c966503e92b9d702c4273e3a6d08af7ac151a074eba68143289ad50"
 dependencies = [
  "anyhow",
  "composefs",
@@ -872,9 +872,9 @@ dependencies = [
 
 [[package]]
 name = "composefs-ioctls"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d1e1dbf64a4a2dda8db3cbdb3109d29274b0cbeedc1ee68fdc8ccfdefc17cb9"
+checksum = "3c332ffff39978ac2b1bcd0e8ad3e8129ab5f2456a94f209ca89c66c7b9f4db7"
 dependencies = [
  "rustix",
  "thiserror 2.0.21",
@@ -882,9 +882,9 @@ dependencies = [
 
 [[package]]
 name = "composefs-oci"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6402e698c01b839294a2787128a2357c47886054d6d249136a54c80693fdad22"
+checksum = "38436a0686d5fc73cda0bcdbe1b51bcdd9b3eb7a53b54e7a04aeae0c4bc6445b"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -901,7 +901,7 @@ dependencies = [
  "hex",
  "indicatif",
  "oci-delta",
- "ocidir 0.8.0",
+ "ocidir",
  "rustix",
  "serde",
  "serde_json",
@@ -918,9 +918,9 @@ dependencies = [
 
 [[package]]
 name = "composefs-splitdirfdstream"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d9847c8dd85e017d2615c41c46b9af9e7ce3e4f4021b841c6603cc62e184083"
+checksum = "6cbf4039890d198625527662a2e22bb7e4197f7f27b4dce0e0a1c998475e89c1"
 dependencies = [
  "openssl",
  "rand 0.10.4",
@@ -932,9 +932,9 @@ dependencies = [
 
 [[package]]
 name = "composefs-storage"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "390fac98c3953f41ec4e65aefc303b1a3e5a2c0e739898471b9ea0cc478f5152"
+checksum = "87f2f8a348e952bc2ba7b29afc246d9249eb44aa78fab4a7549127cf62d81ecc"
 dependencies = [
  "anyhow",
  "base64 0.23.0",
@@ -1347,7 +1347,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1996,7 +1996,7 @@ version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "82cb6a9f675da968c63b6208c641b9dca58fc0133ae53375736b1767b0cab8bd"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2369,7 +2369,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2440,26 +2440,6 @@ dependencies = [
  "serde_json",
  "strum",
  "strum_macros",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "ocidir"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a778b15397a580c0b7343969fd4b2a26abc5de08cdfd713d36f65b94803c9226"
-dependencies = [
- "camino",
- "canon-json",
- "cap-std-ext",
- "chrono",
- "flate2",
- "hex",
- "oci-spec",
- "openssl",
- "serde",
- "serde_json",
- "tar",
  "thiserror 2.0.21",
 ]
 
@@ -2588,7 +2568,7 @@ dependencies = [
  "io-lifetimes 3.0.1",
  "libc",
  "libsystemd",
- "ocidir 0.9.0",
+ "ocidir",
  "openssl",
  "ostree",
  "ostree-ext",
@@ -3066,7 +3046,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3536,10 +3516,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3549,7 +3529,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4109,7 +4089,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
