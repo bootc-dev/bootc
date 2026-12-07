@@ -526,4 +526,11 @@ execute:
     enabled: false
     because: these tests require features only available in image mode
   extra-fixme_skip_if_composefs: true
+
+/plan-73-upgrade-without-podman:
+  summary: Verify upgrade and switch on an image without podman or bound images
+  discover:
+    how: fmf
+    test:
+      - /tmt/tests/tests/test-73-upgrade-without-podman
 # END GENERATED PLANS

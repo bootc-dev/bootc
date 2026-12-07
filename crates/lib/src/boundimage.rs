@@ -199,11 +199,14 @@ pub(crate) async fn pull_images(
     sysroot: &Storage,
     bound_images: Vec<crate::boundimage::BoundImage>,
 ) -> Result<()> {
-    // Always initialize the img store to ensure labels are set when upgrading
-    let imgstore = sysroot.get_ensure_imgstore()?;
     if bound_images.is_empty() {
+        // Open an existing image storage to ensure labels are set when
+        // upgrading. A missing one stays missing, so only an image with bound
+        // images needs podman.
+        sysroot.get_imgstore_if_exists()?;
         return Ok(());
     }
+    let imgstore = sysroot.get_ensure_imgstore()?;
     pull_images_impl(imgstore, bound_images).await
 }
 

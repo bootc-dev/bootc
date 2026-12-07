@@ -439,8 +439,12 @@ async fn handle_layer_progress_print(mut config: LayerProgressConfig) {
         .await;
 }
 
-/// Prune the image store, keeping the host and bound images of live deployments.
+/// Prune the image store if it exists, keeping the host and bound images of
+/// live deployments.
 pub(crate) async fn prune_container_store(sysroot: &Storage) -> Result<()> {
+    let Some(imgstore) = sysroot.get_imgstore_if_exists()? else {
+        return Ok(());
+    };
     let ostree = sysroot.get_ostree()?;
     let repo = ostree.repo();
     let mut host_roots = HashSet::new();
@@ -461,8 +465,7 @@ pub(crate) async fn prune_container_store(sysroot: &Storage) -> Result<()> {
     }
     let host_roots = host_roots.iter().map(String::as_str).collect();
     let bound_roots = bound_roots.iter().map(String::as_str).collect();
-    let pruned = sysroot
-        .get_ensure_imgstore()?
+    let pruned = imgstore
         .prune_except_roots(&host_roots, &bound_roots)
         .await?;
     tracing::debug!("Pruned images: {}", pruned.len());
@@ -677,12 +680,15 @@ pub(crate) async fn pull_delta(
 /// (e.g., from a previous `bootc image set-unified` or LBI pull), we can use
 /// the unified storage path for faster imports.
 ///
-/// Returns true if the image exists in bootc storage.
+/// Returns true if the image exists in bootc storage, and false if the storage
+/// was never created.
 pub(crate) async fn image_exists_in_unified_storage(
     store: &Storage,
     imgref: &ImageReference,
 ) -> Result<bool> {
-    let imgstore = store.get_ensure_imgstore()?;
+    let Some(imgstore) = store.get_imgstore_if_exists()? else {
+        return Ok(false);
+    };
     let image_ref_str = imgref.to_transport_image()?;
     imgstore.exists(&image_ref_str).await
 }
@@ -699,7 +705,10 @@ pub(crate) async fn deployment_uses_unified_storage(
     let id = deployment
         .container_image_id(store)?
         .context("No container image associated with deployment")?;
-    store.get_ensure_imgstore()?.exists(&id).await
+    let Some(imgstore) = store.get_imgstore_if_exists()? else {
+        return Ok(false);
+    };
+    imgstore.exists(&id).await
 }
 
 /// Unified approach: Use bootc's CStorage to pull the image, then prepare from containers-storage.
