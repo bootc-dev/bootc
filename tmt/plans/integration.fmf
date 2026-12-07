@@ -99,7 +99,7 @@ execute:
   extra-try_bind_storage: true
 
 /plan-25-soft-reboot:
-  summary: Execute soft reboot test
+  summary: Verify soft-reboot preparation
   discover:
     how: fmf
     test:

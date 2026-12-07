@@ -1385,18 +1385,38 @@ where
     Ok(())
 }
 
-/// Handle soft reboot for staged deployments (used by upgrade and switch)
+/// Handle soft reboot for an unlocked staged deployment (the
+/// `--from-downloaded` path). The `download_only` gate and test-injectable
+/// executor live in `handle_staged_soft_reboot_with`.
 #[context("Handling staged soft reboot")]
 fn handle_staged_soft_reboot(
     booted_ostree: &BootedOstree<'_>,
     soft_reboot_mode: Option<SoftRebootMode>,
     host: &crate::spec::Host,
 ) -> Result<()> {
+    handle_staged_soft_reboot_with(false, soft_reboot_mode, host, || {
+        soft_reboot_staged(booted_ostree.sysroot)
+    })
+}
+
+fn handle_staged_soft_reboot_with<F>(
+    download_only: bool,
+    soft_reboot_mode: Option<SoftRebootMode>,
+    host: &crate::spec::Host,
+    execute_soft_reboot: F,
+) -> Result<()>
+where
+    F: FnOnce() -> Result<()>,
+{
+    if download_only {
+        return Ok(());
+    }
+
     handle_soft_reboot(
         soft_reboot_mode,
         host.status.staged.as_ref(),
         "staged",
-        || soft_reboot_staged(booted_ostree.sysroot),
+        execute_soft_reboot,
     )
 }
 
@@ -1674,7 +1694,12 @@ async fn upgrade(
                 println!("Staged update present, not changed");
             }
 
-            handle_staged_soft_reboot(booted_ostree, opts.soft_reboot, &host)?;
+            handle_staged_soft_reboot_with(
+                opts.download_opts.download_only,
+                opts.soft_reboot,
+                &host,
+                || soft_reboot_staged(booted_ostree.sysroot),
+            )?;
             if opts.apply {
                 crate::reboot::reboot()?;
             }
@@ -1710,7 +1735,12 @@ async fn upgrade(
             // At this point we have new staged deployment and the host definition has changed.
             // We need the updated host status before we check if we can prepare the soft-reboot.
             let updated_host = crate::status::get_status(booted_ostree)?.1;
-            handle_staged_soft_reboot(booted_ostree, opts.soft_reboot, &updated_host)?;
+            handle_staged_soft_reboot_with(
+                opts.download_opts.download_only,
+                opts.soft_reboot,
+                &updated_host,
+                || soft_reboot_staged(booted_ostree.sysroot),
+            )?;
         }
 
         if opts.apply {
@@ -1769,6 +1799,61 @@ pub(crate) fn handle_unchanged_switch(opts: &SwitchOpts, host: &Host) -> Result<
         );
         crate::reboot::reboot()?;
     }
+    println!("Image specification is unchanged.");
+    Ok(())
+}
+
+/// OSTree unchanged-spec switch fast path: the requested target is already
+/// staged, so mirror the regular staging flow and prepare it for soft reboot
+/// before the optional apply reboot (`auto` falls back to a regular reboot,
+/// `required` errors when incapable). Download-only stages are never prepared:
+/// explicit `--download-only` skips soft-reboot handling, while a locked stage
+/// rejects `required` (see `--from-downloaded`) and `--apply`. The injected
+/// callbacks keep the logic testable without a sysroot.
+fn handle_unchanged_ostree_switch<F, R>(
+    apply: bool,
+    download_only: bool,
+    soft_reboot_mode: Option<SoftRebootMode>,
+    host: &Host,
+    prepare_soft_reboot: F,
+    reboot: R,
+) -> Result<()>
+where
+    F: FnOnce() -> Result<()>,
+    R: FnOnce() -> Result<()>,
+{
+    if let Some(staged) = &host.status.staged {
+        if apply {
+            anyhow::ensure!(
+                !staged.download_only,
+                "Staged deployment is download-only; use bootc switch --from-downloaded --apply"
+            );
+        }
+
+        if !download_only {
+            if staged.download_only {
+                if soft_reboot_mode == Some(SoftRebootMode::Required) {
+                    anyhow::bail!(
+                        "Soft reboot was required but the staged deployment is download-only; use \
+                        `bootc switch --from-downloaded --soft-reboot=required` to unlock it before preparing"
+                    );
+                }
+            } else {
+                handle_soft_reboot(
+                    soft_reboot_mode,
+                    Some(staged),
+                    "staged",
+                    prepare_soft_reboot,
+                )?;
+            }
+        }
+
+        if apply {
+            reboot()?;
+            return Ok(());
+        }
+    }
+
     println!("Image specification is unchanged.");
     Ok(())
 }
@@ -1867,7 +1952,14 @@ async fn switch_ostree(
             current_origin,
             current_delivery_source.as_ref(),
         )? {
-            return handle_unchanged_switch(&opts, &host);
+            return handle_unchanged_ostree_switch(
+                opts.apply,
+                opts.download_opts.download_only,
+                opts.soft_reboot,
+                &host,
+                || soft_reboot_staged(booted_ostree.sysroot),
+                crate::reboot::reboot,
+            );
         }
     }
 
@@ -3127,6 +3219,216 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_unchanged_ostree_switch_soft_reboot() {
+        use std::cell::Cell;
+
+        fn run(
+            staged: Option<crate::spec::BootEntry>,
+            apply: bool,
+            download_only: bool,
+            soft_reboot_mode: Option<SoftRebootMode>,
+        ) -> (Result<()>, usize, usize) {
+            let mut host = Host::default();
+            host.status.staged = staged;
+            let prepared = Cell::new(0);
+            let rebooted = Cell::new(0);
+            let result = handle_unchanged_ostree_switch(
+                apply,
+                download_only,
+                soft_reboot_mode,
+                &host,
+                || {
+                    prepared.set(prepared.get() + 1);
+                    Ok(())
+                },
+                || {
+                    rebooted.set(rebooted.get() + 1);
+                    Ok(())
+                },
+            );
+            (result, prepared.get(), rebooted.get())
+        }
+
+        fn staged_entry(soft_reboot_capable: bool, download_only: bool) -> crate::spec::BootEntry {
+            crate::spec::BootEntry {
+                image: None,
+                cached_update: None,
+                incompatible: false,
+                pinned: false,
+                soft_reboot_capable,
+                download_only,
+                store: None,
+                ostree: None,
+                composefs: None,
+            }
+        }
+
+        // Without --apply, a capable staged deployment is prepared for a soft
+        // reboot, but is not restarted immediately.
+        let (result, prepared, rebooted) = run(
+            Some(staged_entry(true, false)),
+            false,
+            false,
+            Some(SoftRebootMode::Auto),
+        );
+        assert!(result.is_ok());
+        assert_eq!((prepared, rebooted), (1, 0));
+
+        // With --apply, prepare the capable deployment before the normal
+        // reboot request is issued.
+        let (result, prepared, rebooted) = run(
+            Some(staged_entry(true, false)),
+            true,
+            false,
+            Some(SoftRebootMode::Auto),
+        );
+        assert!(result.is_ok());
+        assert_eq!((prepared, rebooted), (1, 1));
+
+        // auto falls back to a regular reboot for an incapable staged target.
+        let (result, prepared, rebooted) = run(
+            Some(staged_entry(false, false)),
+            true,
+            false,
+            Some(SoftRebootMode::Auto),
+        );
+        assert!(result.is_ok());
+        assert_eq!((prepared, rebooted), (0, 1));
+
+        // required refuses an incapable target without rebooting.
+        let (result, prepared, rebooted) = run(
+            Some(staged_entry(false, false)),
+            true,
+            false,
+            Some(SoftRebootMode::Required),
+        );
+        assert!(
+            format!("{:#}", result.unwrap_err())
+                .contains("staged deployment is not soft-reboot capable")
+        );
+        assert_eq!((prepared, rebooted), (0, 0));
+
+        // Preserve the existing no-staged behavior, even with --apply.
+        let (result, prepared, rebooted) = run(None, true, false, Some(SoftRebootMode::Required));
+        assert!(result.is_ok());
+        assert_eq!((prepared, rebooted), (0, 0));
+
+        // Without an explicit --download-only, auto skips the locked stage.
+        let (result, prepared, rebooted) = run(
+            Some(staged_entry(true, true)),
+            false,
+            false,
+            Some(SoftRebootMode::Auto),
+        );
+        assert!(result.is_ok());
+        assert_eq!((prepared, rebooted), (0, 0));
+
+        // Required reports how to unlock a locked stage before preparing it.
+        let (result, prepared, rebooted) = run(
+            Some(staged_entry(true, true)),
+            false,
+            false,
+            Some(SoftRebootMode::Required),
+        );
+        assert!(
+            format!("{:#}", result.unwrap_err())
+                .contains("bootc switch --from-downloaded --soft-reboot=required")
+        );
+        assert_eq!((prepared, rebooted), (0, 0));
+
+        // An explicit --download-only skips soft-reboot handling for either mode.
+        for mode in [SoftRebootMode::Auto, SoftRebootMode::Required] {
+            let (result, prepared, rebooted) =
+                run(Some(staged_entry(true, true)), false, true, Some(mode));
+            assert!(result.is_ok());
+            assert_eq!((prepared, rebooted), (0, 0));
+        }
+
+        // An explicit --download-only also skips soft-reboot handling for an
+        // already-unlocked stage.
+        for mode in [SoftRebootMode::Auto, SoftRebootMode::Required] {
+            let (result, prepared, rebooted) =
+                run(Some(staged_entry(true, false)), false, true, Some(mode));
+            assert!(result.is_ok());
+            assert_eq!((prepared, rebooted), (0, 0));
+        }
+
+        // Preserve the download-only rejection before soft-reboot preparation.
+        let (result, prepared, rebooted) = run(
+            Some(staged_entry(true, true)),
+            true,
+            false,
+            Some(SoftRebootMode::Auto),
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Staged deployment is download-only")
+        );
+        assert_eq!((prepared, rebooted), (0, 0));
+    }
+
+    #[test]
+    fn test_upgrade_staged_soft_reboot_download_only_gating() {
+        use std::cell::Cell;
+
+        fn run(
+            download_only: bool,
+            soft_reboot_mode: SoftRebootMode,
+            soft_reboot_capable: bool,
+        ) -> (Result<()>, usize) {
+            let mut host = Host::default();
+            host.status.staged = Some(crate::spec::BootEntry {
+                image: None,
+                cached_update: None,
+                incompatible: false,
+                pinned: false,
+                soft_reboot_capable,
+                download_only,
+                store: None,
+                ostree: None,
+                composefs: None,
+            });
+            let prepared = Cell::new(0);
+            let result = handle_staged_soft_reboot_with(
+                download_only,
+                Some(soft_reboot_mode),
+                &host,
+                || {
+                    prepared.set(prepared.get() + 1);
+                    Ok(())
+                },
+            );
+            (result, prepared.get())
+        }
+
+        // Both the unchanged-staged and newly-staged upgrade paths use this
+        // gate. Auto would prepare a capable deployment; required would fail
+        // for an incapable one if either path ignored --download-only.
+        for path in ["unchanged staged image", "newly staged image"] {
+            for (mode, capable) in [
+                (SoftRebootMode::Auto, true),
+                (SoftRebootMode::Required, false),
+            ] {
+                let (result, prepared) = run(true, mode, capable);
+                assert!(result.is_ok(), "{path}, {mode:?}");
+                assert_eq!(prepared, 0, "{path}, {mode:?}");
+            }
+        }
+
+        // Ordinary upgrade continues to prepare, and --from-downloaded uses
+        // the same handler with the gate disabled after unlocking the stage.
+        for path in ["ordinary upgrade", "--from-downloaded"] {
+            for mode in [SoftRebootMode::Auto, SoftRebootMode::Required] {
+                let (result, prepared) = run(false, mode, true);
+                assert!(result.is_ok(), "{path}, {mode:?}");
+                assert_eq!(prepared, 1, "{path}, {mode:?}");
+            }
+        }
+    }
 
     #[test]
     fn test_switch_target_imgref() -> Result<()> {

@@ -1,9 +1,9 @@
 # number: 25
 # tmt:
-#   summary: Execute soft reboot test
+#   summary: Verify soft-reboot preparation
 #   duration: 30m
 #
-# Verify that soft reboot works (on by default)
+# Verify soft-reboot preparation for a new target and for an already-staged target
 use std assert
 use tap.nu
 
@@ -35,7 +35,9 @@ RUN echo test content > /usr/share/testfile-for-soft-reboot.txt
     podman build -t localhost/bootc-derived .
 
     assert (not ("/run/nextroot" | path exists))
-    
+
+    # First switch to the changed target: stages the deployment and prepares
+    # the soft reboot.
     bootc switch --soft-reboot=auto --transport containers-storage localhost/bootc-derived
     let st = bootc status --json | from json
     assert $st.status.staged.softRebootCapable
@@ -43,7 +45,19 @@ RUN echo test content > /usr/share/testfile-for-soft-reboot.txt
     assert ("/run/nextroot" | path exists)
 
     if not (tap is_composefs) {
-        # See ../bug-soft-reboot.md - TMT cannot handle systemd soft-reboots
+        assert ("/run/ostree/nextroot-booted" | path exists) "OSTree soft-reboot preparation metadata should exist"
+        # See ../../bug-soft-reboot.md - plain tmt-reboot cannot detect soft-reboots
+        ostree admin prepare-soft-reboot --reset
+
+        # Switching again with the same target takes the unchanged-spec path
+        # with the already-staged deployment; it must prepare the soft reboot
+        # again. The command output proves the fast path ran the preparation,
+        # independent of leftover state from the reset above.
+        # https://github.com/bootc-dev/bootc/issues/2741
+        let unchanged = (bootc switch --soft-reboot=auto --transport containers-storage localhost/bootc-derived | complete)
+        assert ($unchanged.exit_code == 0) "same-target switch should succeed"
+        assert ($unchanged.stdout | str contains "preparing for soft-reboot") "same-target switch must prepare the soft reboot"
+        assert ("/run/nextroot" | path exists)
         ostree admin prepare-soft-reboot --reset
     } else {
         bootc internals prep-soft-reboot --reset
@@ -56,8 +70,8 @@ RUN echo test content > /usr/share/testfile-for-soft-reboot.txt
 # The second boot; verify we're in the derived image
 def second_boot [] {
     assert ("/usr/share/testfile-for-soft-reboot.txt" | path exists)
-    # See ../bug-soft-reboot.md - we can't verify SoftRebootsCount due to TMT limitation
-    #assert equal (systemctl show -P SoftRebootsCount) "1"
+    # See ../../bug-soft-reboot.md: this test verifies preparation, then
+    # resets it so plain tmt-reboot can detect the following full reboot.
 
     # A new derived with new kargs which should stop the soft reboot.
     let dockerfile = $"FROM localhost/bootc as base

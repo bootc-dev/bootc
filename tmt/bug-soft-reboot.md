@@ -1,35 +1,43 @@
-# TMT soft-reboot limitation
+# TMT and systemd soft reboots
 
-TMT does not currently support systemd soft-reboots. It detects reboots by checking
-if the `/proc/stat` btime (boot time) field changes, which does not happen during
-a systemd soft-reboot.
+Plain `tmt-reboot` detects a reboot by checking whether `/proc/stat`'s `btime`
+(boot time) changes. A systemd soft reboot does not change `btime`, so this
+reboot mode cannot detect or wait for a soft reboot.
 
-See: <https://github.com/teemtee/tmt/issues/3143>
+TMT 1.63.0 added an explicit soft-reboot mode, `tmt-reboot -s`, for
+systemd-managed guests. Availability depends on the TMT version and guest
+support; this repository does not assume the Testing Farm runner provides it.
+See the
+[TMT 1.63.0 release notes](https://tmt.readthedocs.io/en/1.63.0/releases/index.html)
+and [reboot during test](https://tmt.readthedocs.io/en/stable/stories/features.html#reboot-during-test).
 
-Note: This same issue affects Testing Farm as documented in `plans/integration.fmf`
-where `test-27-custom-selinux-policy` is disabled for Packit (AWS) testing.
+## Testing bootc soft-reboot preparation
 
-## Impact on bootc testing
+Tests can verify that bootc prepared a soft reboot by checking the staged
+deployment's `softRebootCapable` status and `/run/nextroot`. For OSTree,
+`/run/ostree/nextroot-booted` records the prepared deployment.
 
-This means that when testing `bootc switch --soft-reboot=auto` or `bootc upgrade --soft-reboot=auto`:
-
-1. The bootc commands will correctly prepare for a soft-reboot (staging the deployment in `/run/nextroot`)
-2. However, TMT cannot detect or properly handle the soft-reboot
-3. Tests must explicitly reset the soft-reboot preparation before calling `tmt-reboot`
-
-## Workaround
-
-After calling bootc with `--soft-reboot=auto`, use:
+When a test uses plain `tmt-reboot` to continue after this check, it must clear
+the prepared soft reboot first so that the next reboot is a full reboot TMT can
+detect:
 
 ```nushell
+# OSTree
 ostree admin prepare-soft-reboot --reset
+
+# Composefs
+bootc internals prep-soft-reboot --reset
+
 tmt-reboot
 ```
 
-This forces a full reboot instead of a soft-reboot, which TMT can properly detect.
+This verifies soft-reboot preparation, not that systemd completed a soft reboot.
+To test the actual systemd transition, use `tmt-reboot -s` only when the TMT
+version and guest systemd support its `SoftRebootsCount` tracking.
 
-## Testing environments
+## Testing Farm
 
-- **testcloud**: Accidentally worked because libvirt forced a full VM power cycle, overriding systemd's soft-reboot attempt
-- **bcvk**: Exposes the real issue because it allows actual systemd soft-reboots
-- **Production (AWS, bare metal, etc.)**: Not affected - TMT is purely a testing framework; soft-reboots work correctly in production
+This repository's Packit/Testing Farm configuration does not pin the TMT
+version. Tests should not assume `tmt-reboot -s` is available there without
+verifying the runner and guest versions. The reset-and-full-reboot pattern is
+portable for tests that only need to verify preparation.
