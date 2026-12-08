@@ -2200,6 +2200,8 @@ pub(crate) struct MountedImageRoot {
     // `findmnt`-based scans (like bootupd's), causing it to pick the wrong
     // filesystem UUID.
     esp_device: Utf8PathBuf,
+    // The other ESPs on the root's disks, for `with_each_esp()`
+    other_esp_devices: Vec<Utf8PathBuf>,
     // Tracks whether the ESP is currently mounted, i.e. whether we're
     // inside a call to `with_esp()`. Guards `open_esp_dir()` against
     // returning the wrong thing: without this, calling it while the ESP
@@ -2214,9 +2216,8 @@ pub(crate) struct MountedImageRoot {
 }
 
 impl MountedImageRoot {
-    /// Find the ESP on `device`, attach the composefs image to a tmpdir, and
-    /// mount the ESP and a scratch tmpfs inside it.
-    // TODO: install to all ESPs on multi-device setups
+    /// Find the ESPs on `device`, attach the composefs image to a tmpdir, and
+    /// mount a scratch tmpfs inside it.
     #[context("Preparing image root for bootloader installation")]
     pub(crate) fn new(
         composefs_mnt_fd: std::os::fd::OwnedFd,
@@ -2231,6 +2232,12 @@ impl MountedImageRoot {
             }
         }
         let esp_part = esp_part.ok_or_else(|| anyhow!("ESP partition not found"))?;
+        let other_esp_devices =
+            super::boot_sync::usable_esps(device.find_colocated_esps()?.unwrap_or_default())
+                .into_iter()
+                .filter(|esp| esp.path() != esp_part.path())
+                .map(|esp| esp.path().into())
+                .collect();
 
         // Attach the detached composefs fsmount fd to a real tmpdir path so
         // that mount(2) and bootctl --root can work with it.
@@ -2258,6 +2265,7 @@ impl MountedImageRoot {
 
         Ok(Self {
             esp_device: esp_part.path().into(),
+            other_esp_devices,
             esp_mounted: Cell::new(false),
             _tmp: tmp,
             composefs,
@@ -2298,9 +2306,28 @@ impl MountedImageRoot {
     /// can safely do so without risking this mount being shadowed/duplicated
     /// by that tooling's own mount-namespace setup.
     pub(crate) fn with_esp<T>(&self, f: impl FnOnce(&Dir) -> Result<T>) -> Result<T> {
+        self.with_esp_device(&self.esp_device, f)
+    }
+
+    /// Like [`Self::with_esp`], for each ESP on the root's disks in turn, the
+    /// first one first.
+    pub(crate) fn with_each_esp(&self, mut f: impl FnMut(&Dir) -> Result<()>) -> Result<()> {
+        self.with_esp(&mut f)?;
+        for device in &self.other_esp_devices {
+            self.with_esp_device(device, &mut f)
+                .with_context(|| format!("On ESP {device}"))?;
+        }
+        Ok(())
+    }
+
+    fn with_esp_device<T>(
+        &self,
+        device: &Utf8Path,
+        f: impl FnOnce(&Dir) -> Result<T>,
+    ) -> Result<T> {
         let esp_path = self.root_path().join(self.esp_subdir);
-        let _guard = mount_esp_at(self.esp_device.as_str(), esp_path)
-            .context("Mounting ESP into composefs root")?;
+        let _guard =
+            mount_esp_at(device.as_str(), esp_path).context("Mounting ESP into composefs root")?;
 
         self.esp_mounted.set(true);
         // Reset `esp_mounted` when we return, including via `?` or panic,
@@ -2745,8 +2772,9 @@ fn install_composefs_bootloader(
                 .context("removing grub2")?;
 
             // install_via_bootupd above has already returned, so it's safe
-            // to mount the ESP here for the duration of this cleanup.
-            mounted_root.with_esp(|esp_dir| {
+            // to mount the ESPs here for the duration of this cleanup. bootupd
+            // installed GRUB on each of them.
+            mounted_root.with_each_esp(|esp_dir| {
                 let (os_id, ..) = parse_os_release(mounted_root.dir())?
                     .ok_or_else(|| anyhow::anyhow!("Failed to parse os-release"))?;
 
@@ -2779,7 +2807,9 @@ fn install_composefs_bootloader(
             })?;
         }
     } else {
-        mounted_root.with_esp(|_esp_dir| {
+        // On every ESP, so that every disk can boot, through the removable
+        // media path; `boot_sync` keeps their entries in step.
+        mounted_root.with_each_esp(|_esp_dir| {
             crate::bootloader::install_systemd_boot(
                 &mounted_root,
                 &state.config_opts,
