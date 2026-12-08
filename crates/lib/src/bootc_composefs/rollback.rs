@@ -306,6 +306,9 @@ pub(crate) async fn composefs_rollback(
                 rollback_composefs_entries(&host, boot_dir, rollback_entry.bootloader.clone())?;
             }
         }
+
+        // A rollback runs no GC, which would copy the entries to the other ESPs.
+        super::boot_sync::sync_booted(storage, false)?;
     }
 
     if reverting {

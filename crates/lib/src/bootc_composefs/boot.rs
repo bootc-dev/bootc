@@ -2941,6 +2941,18 @@ pub(crate) async fn setup_composefs_boot(
         )?;
     }
 
+    if boot_type != BootType::Aboot {
+        let esp_part = root_setup.device_info.find_first_colocated_esp()?;
+        let boot_partition =
+            BootPartition::for_install(esp_part.path().into(), postfetch.detected_bootloader)?;
+        super::boot_sync::sync_installed(
+            &root_setup.physical_root,
+            &boot_partition,
+            postfetch.detected_bootloader,
+            &deploy_id.to_hex(),
+        )?;
+    }
+
     Ok(())
 }
 
