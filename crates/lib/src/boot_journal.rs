@@ -11,9 +11,9 @@
 //! composefs repository, through [`Storage::open_booted_composefs_readonly`].
 //!
 //! The entry is written with [`libsystemd::logging::journal_send`] rather
-//! than `tracing`, because the tracing journald layer prefixes every custom
-//! field with `F_`. Writing directly gives a standard `MESSAGE_ID` field that
-//! `journalctl MESSAGE_ID=...` matches.
+//! than `tracing`, which would add `TARGET`, `CODE_FILE` and `CODE_LINE`. The
+//! entry then has exactly the fields that `bootc-log-boot.service(5)`
+//! documents, and the unit tests check that list.
 
 use anyhow::{Context, Result};
 use bootc_utils::journal_ids::{BACKEND_COMPOSEFS, BOOT_JOURNAL_ID};

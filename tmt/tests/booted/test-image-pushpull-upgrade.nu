@@ -16,6 +16,8 @@ const kargsv0 = ["testarg=foo", "othertestkarg", "thirdkarg=bar"]
 const kargsv1 = ["testarg=foo", "thirdkarg=baz"]
 let removed = ($kargsv0 | filter { not ($in in $kargsv1) })
 const quoted_karg = '"thisarg=quoted with spaces"'
+# MESSAGE_ID of `bootc switch`, from crates/utils/src/journal_ids.rs
+const switch_message_id = "4f8b4059a182402ab8fc4de10601a829"
 
 # This code runs on *each* boot.
 # Here we just capture information.
@@ -75,6 +77,15 @@ RUN echo test content > /usr/share/blah.txt
     # nushell doesn't do fd passing right now either, so run via bash
     bash -c $"bootc switch --progress-fd 3 --transport containers-storage localhost/bootc-derived 3>($progress_fifo)"
 
+    # Verify that we logged the switch to the journal, with the same image
+    # fields on both backends
+    let entries = tap journal_entries $switch_message_id
+    assert equal ($entries | length) 1 $"Expected one journal entry with MESSAGE_ID=($switch_message_id)"
+    let entry = $entries | first
+    assert equal $entry.BOOTC_BACKEND (if $is_composefs { "composefs" } else { "ostree" })
+    assert equal $entry.BOOTC_NEW_IMAGE_REFERENCE "localhost/bootc-derived"
+    assert equal $entry.BOOTC_NEW_IMAGE_TRANSPORT "containers-storage"
+
     # Composefs installation right now do not share progress
     # See https://github.com/containers/composefs-rs/issues/140
     if not $is_composefs {
@@ -85,9 +96,6 @@ RUN echo test content > /usr/share/blah.txt
         # Check that /run/reboot-required exists and is not empty
         let rr_meta = (ls /run/reboot-required | first)
         assert ($rr_meta.size > 0b)
-
-        # Verify that we logged to the journal
-        journalctl _MESSAGE_ID=3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7
 
         # The mtime should change on modification
         let new_root_mtime = ls -Dl /ostree/bootc | get modified

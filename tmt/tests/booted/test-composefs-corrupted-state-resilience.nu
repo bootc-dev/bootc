@@ -49,8 +49,9 @@ def first_boot [] {
     bootc status
 
     assert (
-        journalctl F_MESSAGE_ID=d264f924dadb4c31bff0412107d391fb
-        | str contains $"No origin file for deployment ($missing_verity)"
+        tap journal_entries d264f924dadb4c31bff0412107d391fb
+        | get MESSAGE
+        | any {|m| $m | str contains $"No origin file for deployment ($missing_verity)" }
     )
 
     # Create a simple derived image to switch to
@@ -97,8 +98,9 @@ def second_boot [] {
     bootc status
 
     assert (
-        journalctl F_MESSAGE_ID=d264f924dadb4c31bff0412107d391fb
-        | str contains $"No origin file for deployment ($staged_verity)"
+        tap journal_entries d264f924dadb4c31bff0412107d391fb
+        | get MESSAGE
+        | any {|m| $m | str contains $"No origin file for deployment ($staged_verity)" }
     )
 
     # Switch again and it should work
