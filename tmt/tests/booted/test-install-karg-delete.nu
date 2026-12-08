@@ -69,36 +69,41 @@ COPY 99-karg-delete.toml /usr/lib/bootc/install/
     podman build --format oci -t $IMAGE $td
     rm -rf $td
 
+    # Install with the booted bootloader, which tells us where the entries are:
+    # on the ESP with systemd-boot, and under /boot on the root partition with GRUB.
+    let bootloader = (bootc status --json | from json).status.booted.composefs.bootloader | str downcase
+    let target = match $bootloader {
+        "systemd" => { label: "EFI-SYSTEM", entries: "loader/entries" },
+        "grub" => { label: "root", entries: "boot/loader/entries" },
+        $o => { error make { msg: $"unexpected bootloader ($o)" } },
+    }
+
     truncate -s 15G $DISK
     (podman run --rm --privileged --pid=host
         --security-opt label=type:unconfined_t
         -v /dev:/dev -v /var/lib/containers:/var/lib/containers -v /var/tmp:/var/tmp
         $IMAGE
         bootc install to-disk --disable-selinux --via-loopback --filesystem ext4
-        --composefs-backend --karg-delete localtestkarg --karg-delete kargsd-test
+        --composefs-backend --bootloader $bootloader
+        --karg-delete localtestkarg --karg-delete kargsd-test
         --karg clitestkarg=1 $DISK)
 
-    # The entries are on the ESP with systemd-boot and under /boot with GRUB,
-    # so look at every partition that mounts.
-    let parts = sfdisk --json $DISK | from json | get partitiontable
-    let sector = $parts.sectorsize? | default 512
+    # blkid -p reads the label from the superblock rather than the udev cache
+    let loop = losetup --find --show --partscan $DISK | str trim
+    udevadm settle
+    let part = lsblk --json --list --paths --output PATH,TYPE $loop | from json
+        | get blockdevices
+        | where type == "part"
+        | where {|p| (do { blkid -p -s LABEL -o value $p.path } | complete).stdout | str trim | $in == $target.label }
+        | get path
+        | first
     mkdir $MNT
-    let options = $parts.partitions | each {|p|
-        let mounted = try {
-            mount -o $"ro,loop,offset=($p.start * $sector),sizelimit=($p.size * $sector)" $DISK $MNT
-            true
-        } catch { false }
-        if $mounted {
-            let found = glob $"($MNT)/loader/entries/*.conf"
-                | append (glob $"($MNT)/boot/loader/entries/*.conf")
-                | each {|f| open $f | lines | where {|l| $l | str starts-with "options " } }
-                | flatten
-            umount $MNT
-            $found
-        } else {
-            []
-        }
-    } | flatten
+    mount -o ro $part $MNT
+    let options = glob $"($MNT)/($target.entries)/*.conf"
+        | each {|f| open $f | lines | where {|l| $l | str starts-with "options " } }
+        | flatten
+    umount $MNT
+    losetup -d $loop
     rm -f $DISK
 
     assert equal ($options | length) 1 "one BLS entry"
