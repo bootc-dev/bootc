@@ -14,6 +14,9 @@
 //! Generate a new ID with `systemd-id128 new`. Never derive one from an
 //! existing ID or type one by hand. The tests below check that every ID is a
 //! version 4 (random) UUID and that no two are equal.
+//!
+//! `docs/src/bootc-journal.7.md` lists every ID for users, and a test checks
+//! that it does.
 
 /// Value of the `bootc.backend` field on the ostree backend.
 pub const BACKEND_OSTREE: &str = "ostree";
@@ -160,6 +163,21 @@ mod tests {
             if let Some(other) = seen.insert(*id, *name) {
                 panic!("{name} and {other} share the ID {id}");
             }
+        }
+    }
+
+    #[test]
+    fn test_ids_are_documented() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/src/bootc-journal.7.md"
+        );
+        let doc = std::fs::read_to_string(path).unwrap();
+        for (name, id) in ALL {
+            assert!(
+                doc.contains(&format!("| `{id}` |")),
+                "{name} ({id}) is missing from the table in {path}"
+            );
         }
     }
 }

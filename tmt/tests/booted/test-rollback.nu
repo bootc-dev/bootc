@@ -21,6 +21,11 @@ let st = bootc status --json | from json
 let booted = $st.status.booted.image
 let is_composefs = (tap is_composefs)
 
+# MESSAGE_IDs from crates/utils/src/journal_ids.rs. bootc-rollback(8) documents
+# the first one.
+const rollback_message_id = "26f3b1eb24464d12aa5e7b544a6b5468"
+const rollback_remove_staged_message_id = "7f44769a86f540dbbe7c9859c0f17554"
+
 def imgsrc [] {
     $env.BOOTC_upgrade_image? | default "localhost/bootc-derived-local"
 }
@@ -112,6 +117,16 @@ def second_boot_rollback [] {
     # ...and a real queued rollback must be reported as one
     assert_rollback_queued true
 
+    # bootc-rollback(8) documents this query, on both backends
+    let logged = tap journal_entries $rollback_message_id
+    assert equal ($logged | length) 1 $"Expected one journal entry with MESSAGE_ID=($rollback_message_id)"
+    let entry = $logged | first
+    assert equal $entry.BOOTC_BACKEND (if $is_composefs { "composefs" } else { "ostree" })
+    assert equal $entry.BOOTC_ROLLBACK_TYPE "rollback"
+    if $is_composefs {
+        assert equal $entry.BOOTC_TARGET_DEPLOYMENT $st.status.rollback.composefs.verity
+    }
+
     print "Rollback initiated, rebooting to previous deployment..."
     tmt-reboot
 }
@@ -143,6 +158,13 @@ def third_boot_verify [] {
     bootc rollback
     assert_rollback_queued false
 
+    # The second rollback reverts the first, so the booted deployment boots next
+    let logged = tap journal_entries $rollback_message_id
+    assert equal ($logged | get BOOTC_ROLLBACK_TYPE) ["rollback", "revert"]
+    if $is_composefs {
+        assert equal ($logged | last | get BOOTC_TARGET_DEPLOYMENT) $st.status.booted.composefs.verity
+    }
+
     # Hosts never updated through bootc have no /sysroot/ostree/bootc, and
     # rollback must still succeed there.
     # https://github.com/bootc-dev/bootc/issues/2687
@@ -171,11 +193,8 @@ def fourth_boot_verify [] {
 
     bootc switch --transport containers-storage localhost/second-stage
 
-    assert (
-        (bootc status --json | from json).status
-        | get staged
-        | is-not-empty
-    )
+    let staged = (bootc status --json | from json).status.staged
+    assert ($staged | is-not-empty)
 
     bootc rollback
 
@@ -184,6 +203,18 @@ def fourth_boot_verify [] {
         | get staged
         | is-empty
     )
+
+    # Discarding the staged deployment has its own ID, not the rollback one
+    let logged = tap journal_entries $rollback_message_id
+    assert equal ($logged | length) 1 $"Expected one journal entry with MESSAGE_ID=($rollback_message_id)"
+    assert not ($logged | first | get MESSAGE | str starts-with "Removing currently staged")
+
+    # Only composefs logs discarding the staged deployment
+    if $is_composefs {
+        let removed = tap journal_entries $rollback_remove_staged_message_id
+        assert equal ($removed | length) 1 $"Expected one journal entry with MESSAGE_ID=($rollback_remove_staged_message_id)"
+        assert ($removed | first | get MESSAGE | str contains $staged.composefs.verity)
+    }
 
     tap ok
 }

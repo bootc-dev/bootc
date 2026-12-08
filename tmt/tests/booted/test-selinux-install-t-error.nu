@@ -40,7 +40,7 @@ assert ($r.exit_code != 0) "Expected wrapped bootc status to fail; does the base
 assert ($r.stderr | str contains "without install_t") $"Expected the install_t explanation, got: ($r.stderr)"
 assert ($r.stderr | str contains "execve: Permission denied") $"Expected the execve failure, got: ($r.stderr)"
 
-let entries = ^journalctl -b -o json $"MESSAGE_ID=($message_id)" | lines | each { from json }
+let entries = tap journal_entries $message_id
 assert (($entries | length) > 0) $"Expected a journal entry with MESSAGE_ID=($message_id)"
 let entry = $entries | last
 assert ($entry.BOOTC_SELINUX_CONTEXT | str contains "unconfined_service_t") $"Expected BOOTC_SELINUX_CONTEXT to name the domain, got: ($entry.BOOTC_SELINUX_CONTEXT)"

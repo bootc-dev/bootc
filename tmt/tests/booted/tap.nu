@@ -14,6 +14,14 @@ export def fail [] {
   print "not ok"
 }
 
+# The journal entries logged this boot with the given MESSAGE_ID, oldest
+# first. journald handles a client's datagrams asynchronously, so flush them
+# before querying.
+export def journal_entries [message_id: string] {
+    ^journalctl --sync
+    ^journalctl -b -o json $"MESSAGE_ID=($message_id)" | lines | each { from json }
+}
+
 export def is_composefs [] {
     let st = bootc status --json | from json
     $st.status.booted.composefs? != null

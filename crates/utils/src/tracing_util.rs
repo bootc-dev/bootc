@@ -7,9 +7,21 @@ pub fn initialize_tracing() {
     // Always try to use journald subscriber if we're running as root;
     // This ensures key messages (info, warn, error) go to the journal
     let journald_layer = if rustix::process::getuid().is_root() {
-        tracing_journald::layer()
-            .ok()
-            .map(|layer| layer.with_filter(tracing_subscriber::filter::LevelFilter::INFO))
+        tracing_journald::layer().ok().map(|layer| {
+            // By default tracing-journald writes every field except `message`
+            // with an `F_` prefix, so `message_id` would become `F_MESSAGE_ID`
+            // and `journalctl MESSAGE_ID=...` would match nothing. Write fields
+            // unprefixed instead.
+            //
+            // An unprefixed field can now duplicate one that journald defines
+            // (see systemd.journal-fields(7)), such as `PRIORITY`, `ERRNO`,
+            // `UNIT` or `SYSLOG_IDENTIFIER`, or one that tracing-journald sets:
+            // `TARGET`, `CODE_FILE` or `CODE_LINE`. The journal then holds both
+            // values. Name custom fields `bootc.*`; they become `BOOTC_*`.
+            layer
+                .with_field_prefix(None)
+                .with_filter(tracing_subscriber::filter::LevelFilter::INFO)
+        })
     } else {
         None
     };
