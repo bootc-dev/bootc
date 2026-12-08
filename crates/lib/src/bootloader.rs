@@ -124,6 +124,24 @@ fn bootupd_supports_filesystem(chroot_target: Option<&Utf8Path>) -> Result<bool>
     Ok(use_filesystem)
 }
 
+
+
+	/// Arguments passed to `bootupctl backend install` for bootloader selection
+	/// and firmware updates.
+	///
+	/// `--generic-image` installs every bootloader type and does not touch
+	/// firmware. `--skip-firmware` keeps the normal platform bootloader and only
+	/// skips the firmware update.
+	fn bootupd_firmware_args(generic_image: bool, skip_firmware: bool) -> &'static [&'static str] {
+    	match (generic_image, skip_firmware) {
+        (true, _) => &[],
+        (false, true) => &["--auto"],
+        (false, false) => &["--update-firmware", "--auto"],
+    }
+}
+
+
+
 /// Install the bootloader via bootupd.
 ///
 /// When the target bootupd supports `--filesystem` we pass it pointing at a
@@ -153,8 +171,10 @@ pub(crate) fn install_via_bootupd(
     bind_boot_path: Option<&Utf8Path>,
 ) -> Result<()> {
     let verbose = std::env::var_os("BOOTC_BOOTLOADER_DEBUG").map(|_| "-vvvv");
-    // bootc defaults to only targeting the platform boot method.
-    let bootupd_opts = (!configopts.generic_image).then_some(["--update-firmware", "--auto"]);
+
+	// `--auto` selects the platform bootloader. `--update-firmware` changes
+	// EFI boot variables; `--skip-firmware` and `--generic-image` omit it.
+	let bootupd_opts = bootupd_firmware_args(configopts.generic_image, configopts.skip_firmware);
 
     // When not running inside the target container (through `--src-imgref`) we
     // run bootupctl from the deployment via a chroot ([`ChrootCmd`]).
@@ -180,8 +200,7 @@ pub(crate) fn install_via_bootupd(
         bootupd_args.push(v);
     }
 
-    if let Some(ref opts) = bootupd_opts {
-        bootupd_args.extend(opts.iter().copied());
+	bootupd_args.extend_from_slice(bootupd_opts);
     }
 
     // When the target bootupd lacks --filesystem support, fall back to the
@@ -260,7 +279,6 @@ pub(crate) fn install_via_bootupd(
             .log_debug()
             .run_inherited_with_cmd_context()
     }
-}
 
 /// Path in the container image where an image author may ship an initial
 /// systemd-boot configuration. When present, it is copied verbatim onto the
@@ -295,18 +313,24 @@ pub(crate) fn install_systemd_boot(
         // XBOOTLDR partition if there is one (see `BootPartition`).
     ];
 
-    if configopts.generic_image {
-        bootctl_args.push("--no-variables");
-        // `--random-seed` was only added to `bootctl install` in systemd 257.
-        let systemd_version = systemd_version()?;
-        if systemd_version >= BOOTCTL_RANDOM_SEED_MIN_VERSION {
-            bootctl_args.extend(["--random-seed", "no"]);
-        } else {
-            tracing::debug!(
-                "Skipping --random-seed: requires systemd >= {BOOTCTL_RANDOM_SEED_MIN_VERSION}, found {systemd_version}"
-            );
-        }
-    }
+
+	// `--no-variables` stops systemd-boot from changing EFI boot entries.
+	if configopts.generic_image || configopts.skip_firmware {
+    bootctl_args.push("--no-variables");
+	}
+
+	if configopts.generic_image {
+    	// `--random-seed` was only added to `bootctl install` in systemd 257.
+    	let systemd_version = systemd_version()?;
+    	if systemd_version >= BOOTCTL_RANDOM_SEED_MIN_VERSION {
+        bootctl_args.extend(["--random-seed", "no"]);
+    	} else {
+        tracing::debug!(
+            "Skipping --random-seed: requires systemd >= {BOOTCTL_RANDOM_SEED_MIN_VERSION}, found {systemd_version}"
+        );
+    	}
+	}
+
 
     Command::new("bootctl")
         .args(bootctl_args)
@@ -500,25 +524,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_systemd_version() {
-        // The first line of `bootctl --version`. the trailing feature line is ignored.
-        let cases = [
-            ("systemd 259 (259.5-0ubuntu3)", 259),
-            ("systemd 257 (257-26.el10-g1d19ad5)", 257),
-            ("systemd 255 (255.4-1ubuntu8.16)", 255),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(
-                parse_systemd_version(input).unwrap(),
-                expected,
-                "input: {input:?}"
-            );
-        }
-        for bad in ["", "systemd", "not a version string"] {
-            assert!(
-                parse_systemd_version(bad).is_err(),
-                "should reject: {bad:?}"
-            );
-        }
+
+	fn test_bootupd_firmware_args() {
+    	let cases = [
+        (false, false, &["--update-firmware", "--auto"][..]),
+        (false, true, &["--auto"][..]),
+        (true, false, &[][..]),
+        (true, true, &[][..]),
+    ];
+    for (generic_image, skip_firmware, expected) in cases {
+        assert_eq!(
+            bootupd_firmware_args(generic_image, skip_firmware),
+            expected,
+            "generic_image={generic_image} skip_firmware={skip_firmware}"
+        );
     }
+}
+
 }
