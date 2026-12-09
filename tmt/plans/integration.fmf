@@ -515,6 +515,19 @@ execute:
     because: This test requires composefs, which is unavailable in Packit's OSTree environment
   extra-skip_if_ostree: true
 
+/plan-70-extensions-separate-var:
+  summary: Merge a systemd-sysext and a systemd-confext on a host whose separate /var starts out empty
+  enabled: false
+  discover:
+    how: fmf
+    test:
+      - /tmt/tests/tests/test-70-extensions-separate-var
+  adjust:
+  - when: distro == centos-9, centos-10 and running_env == image_mode
+    enabled: true
+    because: extensions on the RHEL 9 long tail and on RHEL 10 are the cases to cover, in one matrix cell each
+  extra-fixme_skip_if_composefs: scope choice, not a bug; the CentOS Stream 9 cell is ostree, and one cell per distribution is enough
+
 /plan-71-selinux-install-t-error:
   summary: Verify bootc explains a failure to enter install_t and logs it to the journal
   discover:
