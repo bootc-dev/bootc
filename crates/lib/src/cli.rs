@@ -9,7 +9,7 @@ use std::os::fd::AsFd;
 use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use bootc_utils::journal_ids::SWITCH_JOURNAL_ID;
+use bootc_utils::journal_ids::{BACKEND_OSTREE, SWITCH_JOURNAL_ID};
 use camino::{Utf8Path, Utf8PathBuf};
 use cap_std_ext::cap_std;
 use cap_std_ext::cap_std::fs::Dir;
@@ -1972,6 +1972,7 @@ async fn switch_ostree(
 
     tracing::info!(
         message_id = SWITCH_JOURNAL_ID,
+        bootc.backend = BACKEND_OSTREE,
         bootc.old_image_reference = old_image,
         bootc.new_image_reference = &target.image,
         bootc.new_image_transport = &target.transport,

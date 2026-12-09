@@ -53,8 +53,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use bootc_utils::journal_ids::{
-    CLEANUP_JOURNAL_ID, IMAGE_ALREADY_PRESENT_ID, IMPORT_COMPLETE_JOURNAL_ID, PULLING_NEW_IMAGE_ID,
-    ROLLBACK_JOURNAL_ID, STAGE_JOURNAL_ID, SWITCH_INPLACE_JOURNAL_ID,
+    BACKEND_OSTREE, CLEANUP_JOURNAL_ID, IMAGE_ALREADY_PRESENT_ID, IMPORT_COMPLETE_JOURNAL_ID,
+    PULLING_NEW_IMAGE_ID, ROLLBACK_JOURNAL_ID, STAGE_JOURNAL_ID, SWITCH_INPLACE_JOURNAL_ID,
 };
 use bootc_utils::skopeo_bin;
 use cap_std::fs::{Dir, MetadataExt};
@@ -1467,18 +1467,6 @@ pub(crate) async fn rollback(sysroot: &Storage) -> Result<()> {
         .as_ref()
         .and_then(|b| b.query_image(repo).ok()?);
 
-    tracing::info!(
-        message_id = ROLLBACK_JOURNAL_ID,
-        bootc.manifest_digest = rollback_image.manifest_digest.as_ref(),
-        bootc.ostree_commit = &rollback_image.merge_commit,
-        bootc.rollback_type = if reverting { "revert" } else { "rollback" },
-        bootc.current_manifest_digest = current_image
-            .as_ref()
-            .map(|i| i.manifest_digest.as_ref())
-            .unwrap_or("none"),
-        "Rolling back to image: {}",
-        rollback_image.manifest_digest
-    );
     // SAFETY: If there's a rollback status, then there's a deployment
     let rollback_deployment = deployments.rollback.expect("rollback deployment");
     let new_deployments = if reverting {
@@ -1494,6 +1482,21 @@ pub(crate) async fn rollback(sysroot: &Storage) -> Result<()> {
     booted_ostree
         .sysroot
         .write_deployments(&new_deployments, gio::Cancellable::NONE)?;
+    // Log only after the new boot order is written, so that this entry
+    // means the rollback happened.
+    tracing::info!(
+        message_id = ROLLBACK_JOURNAL_ID,
+        bootc.backend = BACKEND_OSTREE,
+        bootc.manifest_digest = rollback_image.manifest_digest.as_ref(),
+        bootc.ostree_commit = &rollback_image.merge_commit,
+        bootc.rollback_type = if reverting { "revert" } else { "rollback" },
+        bootc.current_manifest_digest = current_image
+            .as_ref()
+            .map(|i| i.manifest_digest.as_ref())
+            .unwrap_or("none"),
+        "Rolling back to image: {}",
+        rollback_image.manifest_digest
+    );
     if reverting {
         println!("Next boot: current deployment");
     } else {
