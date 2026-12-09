@@ -162,6 +162,9 @@ use std::time::Duration;
 use aleph::InstallAleph;
 use anyhow::{Context, Result, anyhow, ensure};
 use bootc_utils::CommandRunExt;
+use bootc_utils::journal_ids::{
+    INSTALL_EXISTING_ROOT_JOURNAL_ID, INSTALL_FILESYSTEM_JOURNAL_ID, INSTALL_FINALIZE_JOURNAL_ID,
+};
 use camino::Utf8Path;
 use camino::Utf8PathBuf;
 use canon_json::CanonJsonSerialize;
@@ -2519,8 +2522,10 @@ fn installation_complete() {
 #[context("Installing to disk")]
 #[cfg(feature = "install-to-disk")]
 pub(crate) async fn install_to_disk(mut opts: InstallToDiskOpts) -> Result<()> {
+    // Only this feature-gated function uses the ID, so import it here.
+    use bootc_utils::journal_ids::INSTALL_DISK_JOURNAL_ID;
+
     // Log the disk installation operation to systemd journal
-    const INSTALL_DISK_JOURNAL_ID: &str = "8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2";
     let source_image = opts
         .source_opts
         .source_imgref
@@ -2871,7 +2876,6 @@ pub(crate) async fn install_to_filesystem(
     validate_preserve_var_replace(require_ostree_backend, opts.filesystem_opts.replace)?;
 
     // Log the installation operation to systemd journal
-    const INSTALL_FILESYSTEM_JOURNAL_ID: &str = "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3";
     let source_image = opts
         .source_opts
         .source_imgref
@@ -3238,7 +3242,6 @@ pub(crate) async fn install_to_existing_root(opts: InstallToExistingRootOpts) ->
     validate_preserve_var_replace(opts.preserve_var, opts.replace)?;
 
     // Log the existing root installation operation to systemd journal
-    const INSTALL_EXISTING_ROOT_JOURNAL_ID: &str = "7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1";
     let source_image = opts
         .source_opts
         .source_imgref
@@ -3489,8 +3492,6 @@ pub(crate) async fn install_reset(opts: InstallResetOpts) -> Result<()> {
 /// Implementation of `bootc install finalize`.
 pub(crate) async fn install_finalize(target: &Utf8Path) -> Result<()> {
     // Log the installation finalization operation to systemd journal
-    const INSTALL_FINALIZE_JOURNAL_ID: &str = "6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0";
-
     tracing::info!(
         message_id = INSTALL_FINALIZE_JOURNAL_ID,
         bootc.target_path = target.as_str(),

@@ -52,6 +52,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use bootc_utils::journal_ids::{
+    CLEANUP_JOURNAL_ID, IMAGE_ALREADY_PRESENT_ID, IMPORT_COMPLETE_JOURNAL_ID, PULLING_NEW_IMAGE_ID,
+    ROLLBACK_JOURNAL_ID, STAGE_JOURNAL_ID, SWITCH_INPLACE_JOURNAL_ID,
+};
 use bootc_utils::skopeo_bin;
 use cap_std::fs::{Dir, MetadataExt};
 use cap_std_ext::cap_std;
@@ -784,7 +788,6 @@ pub(crate) async fn prepare_for_pull_unified(
     let prepared_image = prepared_import_meta(imp, prep).await?;
 
     // Log that we're importing a new image from containers-storage
-    const PULLING_NEW_IMAGE_ID: &str = "6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0";
     tracing::info!(
         message_id = PULLING_NEW_IMAGE_ID,
         bootc.image.reference = &imgref.image,
@@ -812,7 +815,6 @@ pub(crate) async fn pull_unified(
     match prepare_for_pull_unified(repo, imgref, target_imgref, store, booted_deployment).await? {
         PreparedPullResult::AlreadyPresent(existing) => {
             // Log that the image was already present (Debug level since it's not actionable)
-            const IMAGE_ALREADY_PRESENT_ID: &str = "5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9";
             tracing::debug!(
                 message_id = IMAGE_ALREADY_PRESENT_ID,
                 bootc.image.reference = &imgref.image,
@@ -893,8 +895,6 @@ pub(crate) async fn pull_from_prepared(
     // Log successful import completion (skip if using unified storage to avoid double logging)
     let is_unified_path = imgref.transport == "containers-storage";
     if !is_unified_path {
-        const IMPORT_COMPLETE_JOURNAL_ID: &str = "4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8";
-
         tracing::info!(
             message_id = IMPORT_COMPLETE_JOURNAL_ID,
             bootc.image.reference = &imgref.image,
@@ -983,7 +983,6 @@ async fn pull_once(
     match prepare_for_pull(repo, imgref, target_imgref, booted_deployment).await? {
         PreparedPullResult::AlreadyPresent(existing) => {
             // Log that the image was already present (Debug level since it's not actionable)
-            const IMAGE_ALREADY_PRESENT_ID: &str = "5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9";
             tracing::debug!(
                 message_id = IMAGE_ALREADY_PRESENT_ID,
                 bootc.image.reference = &imgref.image,
@@ -998,7 +997,6 @@ async fn pull_once(
             // Check disk space before attempting to pull
             check_disk_space_ostree(repo, &prepared_image_meta, imgref)?;
             // Log that we're pulling a new image
-            const PULLING_NEW_IMAGE_ID: &str = "6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0";
             tracing::info!(
                 message_id = PULLING_NEW_IMAGE_ID,
                 bootc.image.reference = &imgref.image,
@@ -1050,8 +1048,6 @@ pub(crate) async fn wipe_ostree(sysroot: Sysroot) -> Result<()> {
 
 pub(crate) async fn cleanup(sysroot: &Storage) -> Result<()> {
     // Log the cleanup operation to systemd journal
-    const CLEANUP_JOURNAL_ID: &str = "2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6";
-
     tracing::info!(
         message_id = CLEANUP_JOURNAL_ID,
         "Starting cleanup of old images and deployments"
@@ -1289,8 +1285,6 @@ pub(crate) async fn stage(
     source_imgref: Option<&ImageReference>,
 ) -> Result<()> {
     // Log the staging operation to systemd journal with comprehensive upgrade information
-    const STAGE_JOURNAL_ID: &str = "8f7a2b1c3d4e5f6a7b8c9d0e1f2a3b4c";
-
     tracing::info!(
         message_id = STAGE_JOURNAL_ID,
         bootc.image.reference = &spec.image.image,
@@ -1438,8 +1432,6 @@ fn write_reboot_required(image: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) const ROLLBACK_JOURNAL_ID: &str = "26f3b1eb24464d12aa5e7b544a6b5468";
-
 /// Implementation of rollback functionality
 pub(crate) async fn rollback(sysroot: &Storage) -> Result<()> {
     let ostree = sysroot.get_ostree()?;
@@ -1539,8 +1531,6 @@ fn find_newest_deployment_name(deploysdir: &Dir) -> Result<String> {
 // Implementation of `bootc switch --in-place`
 pub(crate) fn switch_origin_inplace(root: &Dir, imgref: &ImageReference) -> Result<String> {
     // Log the in-place switch operation to systemd journal
-    const SWITCH_INPLACE_JOURNAL_ID: &str = "3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7";
-
     tracing::info!(
         message_id = SWITCH_INPLACE_JOURNAL_ID,
         bootc.image.reference = &imgref.image,

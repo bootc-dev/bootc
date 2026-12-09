@@ -15,6 +15,7 @@
 
 use anyhow::{Context, Result, bail};
 use bootc_utils::CommandRunExt;
+use bootc_utils::journal_ids::{SET_UNIFIED_CFS_JOURNAL_ID, SET_UNIFIED_JOURNAL_ID};
 use cap_std_ext::cap_std::{self, fs::Dir};
 use clap::ValueEnum;
 use comfy_table::{Table, presets::NOTHING};
@@ -296,8 +297,6 @@ async fn set_unified_composefs(
 ) -> Result<()> {
     use crate::bootc_composefs::status::get_composefs_status;
 
-    const SET_UNIFIED_CFS_JOURNAL_ID: &str = "2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e";
-
     let host = get_composefs_status(storage, booted_cfs)
         .await
         .context("Getting composefs deployment status")?;
@@ -406,7 +405,6 @@ pub(crate) async fn set_unified(sysroot: &crate::store::Storage) -> Result<()> {
     // Pull the image from its original source into bootc storage using LBI machinery
     let imgstore = sysroot.get_ensure_imgstore()?;
 
-    const SET_UNIFIED_JOURNAL_ID: &str = "1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d";
     tracing::info!(
         message_id = SET_UNIFIED_JOURNAL_ID,
         bootc.image.reference = &imgref_display.image,

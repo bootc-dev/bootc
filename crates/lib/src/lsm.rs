@@ -10,6 +10,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 use bootc_utils::CommandRunExt;
+use bootc_utils::journal_ids::INSTALL_T_JOURNAL_ID;
 use camino::{Utf8Path, Utf8PathBuf};
 use cap_std::fs::Dir;
 use cap_std::fs::{DirBuilder, OpenOptions};
@@ -30,8 +31,6 @@ const SELINUX_XATTR: &[u8] = b"security.selinux\0";
 #[cfg(feature = "selinux")]
 const SELINUX_INITIAL_SID_UNLABELED: &str = "unlabeled";
 const SELF_CURRENT: &str = "/proc/self/attr/current";
-/// Journal `MESSAGE_ID` for a failure to enter `install_t`.
-pub(crate) const INSTALL_T_JOURNAL_ID: &str = "6ef49a449e1140d8835ada26ce80e0b9";
 
 /// Whether SELinux is enabled for the current process.
 ///

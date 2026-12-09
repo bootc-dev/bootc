@@ -39,6 +39,7 @@ use fn_error_context::context;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use bootc_utils::journal_ids::{COMPOSEFS_PULL_JOURNAL_ID, COMPOSEFS_REPO_INIT_JOURNAL_ID};
 
 use composefs::fsverity::{FsVerityHashValue, Sha512HashValue};
 use composefs::repository::{EnsureStatus, RepositoryConfig};
@@ -204,8 +205,6 @@ pub(crate) fn initialize_composefs_repository(
     root_setup: &RootSetup,
     allow_missing_fsverity: bool,
 ) -> Result<InitializedComposefs> {
-    const COMPOSEFS_REPO_INIT_JOURNAL_ID: &str = "5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9";
-
     let rootfs_dir = &root_setup.physical_root;
     let image_name = &state.source.imageref.name;
     let transport = &state.source.imageref.transport;
@@ -534,8 +533,6 @@ pub(crate) async fn pull_composefs_repo(
     quiet: bool,
     prog: ProgressWriter,
 ) -> Result<PullRepoResult> {
-    const COMPOSEFS_PULL_JOURNAL_ID: &str = "4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8";
-
     let imgref = match delta {
         Some(delta) => {
             delta.validate_image_reference(spec_imgref)?;

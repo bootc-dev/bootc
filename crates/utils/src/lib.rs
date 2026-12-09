@@ -8,6 +8,7 @@ mod command;
 pub use command::*;
 mod iterators;
 pub use iterators::*;
+pub mod journal_ids;
 mod path;
 pub use path::*;
 /// Re-execute the current process

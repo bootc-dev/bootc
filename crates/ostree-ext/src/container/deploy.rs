@@ -1,6 +1,7 @@
 //! Perform initial setup for a container image based system root
 
 use anyhow::Result;
+use bootc_utils::journal_ids::DEPLOY_JOURNAL_ID;
 use fn_error_context::context;
 use ostree::glib;
 use std::collections::HashSet;
@@ -61,8 +62,6 @@ pub async fn deploy(
     options: Option<DeployOpts<'_>>,
 ) -> Result<Box<LayeredImageState>> {
     // Log the deployment operation to systemd journal (Debug level since staging already logged the main info)
-
-    const DEPLOY_JOURNAL_ID: &str = "9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3";
 
     tracing::debug!(
         message_id = DEPLOY_JOURNAL_ID,

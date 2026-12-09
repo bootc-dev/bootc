@@ -2,6 +2,7 @@ use std::{io::Read, sync::OnceLock};
 
 use anyhow::{Context, Result, ensure};
 use bootc_mount::inspect_filesystem;
+use bootc_utils::journal_ids::STATUS_JOURNAL_ID;
 use composefs_ctl::composefs::erofs::format::FormatVersion;
 use composefs_ctl::composefs::fsverity::{FsVerityHashValue, Sha512HashValue};
 use composefs_ctl::composefs_boot::cmdline::{
@@ -1115,8 +1116,6 @@ async fn composefs_deployment_status_from(
         let ini = read_origin(&storage.physical_root, &verity_digest)?;
 
         let Some(ini) = ini else {
-            const STATUS_JOURNAL_ID: &str = "d264f924dadb4c31bff0412107d391fb";
-
             tracing::warn!(
                 message_id = STATUS_JOURNAL_ID,
                 bootc.operation = "status",
