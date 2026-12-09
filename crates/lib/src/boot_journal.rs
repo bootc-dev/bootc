@@ -16,7 +16,7 @@
 //! `journalctl MESSAGE_ID=...` matches.
 
 use anyhow::{Context, Result};
-use bootc_utils::journal_ids::BOOT_JOURNAL_ID;
+use bootc_utils::journal_ids::{BACKEND_COMPOSEFS, BOOT_JOURNAL_ID};
 use fn_error_context::context;
 
 use crate::bootc_composefs::state::read_origin;
@@ -80,7 +80,7 @@ pub(crate) fn log_boot() -> Result<()> {
         .with_context(|| format!("No origin file for deployment {digest}"))?;
     let image = image_status_from_origin(&storage, &origin, digest)?;
 
-    let (msg, fields) = boot_record("composefs", digest, image.as_ref());
+    let (msg, fields) = boot_record(BACKEND_COMPOSEFS, digest, image.as_ref());
     libsystemd::logging::journal_send(
         libsystemd::logging::Priority::Info,
         &msg,

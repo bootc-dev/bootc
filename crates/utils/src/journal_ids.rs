@@ -1,8 +1,20 @@
-//! Journal `MESSAGE_ID` values for bootc's structured log entries.
+//! Journal `MESSAGE_ID` values for bootc's structured log entries, and the
+//! values of the fields that several entries share.
 //!
 //! Every `MESSAGE_ID` that bootc writes is defined here, so that a duplicate
 //! is visible in one place. Users and tools match on these values, so treat a
 //! change to one as a change to bootc's interface.
+//!
+//! Rollback, switch and set-unified log the same ID on the ostree and
+//! composefs backends, with a `bootc.backend` field that names the backend:
+//! [`BACKEND_OSTREE`] or [`BACKEND_COMPOSEFS`]. The other fields can differ
+//! between backends.
+
+/// Value of the `bootc.backend` field on the ostree backend.
+pub const BACKEND_OSTREE: &str = "ostree";
+
+/// Value of the `bootc.backend` field on the composefs backend.
+pub const BACKEND_COMPOSEFS: &str = "composefs";
 
 /// Deploying a container image to ostree (`ostree-ext`).
 pub const DEPLOY_JOURNAL_ID: &str = "9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3";
@@ -22,16 +34,17 @@ pub const STAGE_JOURNAL_ID: &str = "8f7a2b1c3d4e5f6a7b8c9d0e1f2a3b4c";
 /// `bootc rollback`. Documented in `bootc-rollback(8)`.
 pub const ROLLBACK_JOURNAL_ID: &str = "26f3b1eb24464d12aa5e7b544a6b5468";
 
-/// Enabling unified storage on a composefs system.
-pub const SET_UNIFIED_CFS_JOURNAL_ID: &str = "2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e";
+/// `bootc rollback` discarding a staged composefs deployment, on GRUB with
+/// BLS entries or on systemd-boot. The aboot and GRUB UKI paths do not log it.
+pub const ROLLBACK_REMOVE_STAGED_JOURNAL_ID: &str = "7f44769a86f540dbbe7c9859c0f17554";
 
-/// Enabling unified storage on an ostree system.
+/// `bootc image set-unified`.
 pub const SET_UNIFIED_JOURNAL_ID: &str = "1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d";
 
 /// Pulling logically bound images.
 pub const BOUND_IMAGES_JOURNAL_ID: &str = "1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5";
 
-/// `bootc switch` (ostree).
+/// `bootc switch`.
 pub const SWITCH_JOURNAL_ID: &str = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1";
 
 /// Cleaning up old images and deployments (ostree).
@@ -81,12 +94,6 @@ pub const COMPOSEFS_REPO_INIT_JOURNAL_ID: &str = "5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b
 
 /// Pulling an image into a composefs repository.
 pub const COMPOSEFS_PULL_JOURNAL_ID: &str = "4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8";
-
-/// `bootc rollback` (composefs).
-pub const COMPOSEFS_ROLLBACK_JOURNAL_ID: &str = "6f5e4d3c2b1a0f9e8d7c6b5a4e3d2c1b0";
-
-/// `bootc switch` (composefs).
-pub const COMPOSEFS_SWITCH_JOURNAL_ID: &str = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1";
 
 /// `bootc upgrade` (composefs).
 pub const COMPOSEFS_UPGRADE_JOURNAL_ID: &str = "9c8d7f6e5a4b3c2d1e0f9a8b7c6d5e4f3";
