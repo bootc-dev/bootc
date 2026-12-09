@@ -16,15 +16,13 @@
 //! `journalctl MESSAGE_ID=...` matches.
 
 use anyhow::{Context, Result};
+use bootc_utils::journal_ids::BOOT_JOURNAL_ID;
 use fn_error_context::context;
 
 use crate::bootc_composefs::state::read_origin;
 use crate::bootc_composefs::status::{composefs_booted, image_status_from_origin};
 use crate::spec::ImageStatus;
 use crate::store::Storage;
-
-/// Journal `MESSAGE_ID` for the record of the booted image.
-pub(crate) const BOOT_JOURNAL_ID: &str = "66797517e29842bfa048064146ec92c2";
 
 /// Build the human-readable message and the structured journal fields that
 /// describe a booted deployment.

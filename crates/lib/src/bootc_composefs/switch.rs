@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use bootc_utils::journal_ids::COMPOSEFS_SWITCH_JOURNAL_ID;
 use fn_error_context::context;
 
 use crate::{
@@ -120,8 +121,6 @@ pub(crate) async fn switch_composefs(
     {
         return handle_unchanged_switch(&opts, &host);
     }
-
-    const COMPOSEFS_SWITCH_JOURNAL_ID: &str = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1";
 
     tracing::info!(
         message_id = COMPOSEFS_SWITCH_JOURNAL_ID,

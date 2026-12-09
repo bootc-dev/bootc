@@ -7,6 +7,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 use bootc_utils::CommandRunExt;
+use bootc_utils::journal_ids::COMPLETION_JOURNAL_ID;
 use camino::Utf8Path;
 use cap_std_ext::{cap_std::fs::Dir, dirext::CapStdExtDirExt};
 use fn_error_context::context;
@@ -277,7 +278,6 @@ pub(crate) async fn impl_completion(
     stateroot: Option<&str>,
 ) -> Result<()> {
     // Log the completion operation to systemd journal
-    const COMPLETION_JOURNAL_ID: &str = "0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4";
     tracing::info!(
         message_id = COMPLETION_JOURNAL_ID,
         bootc.stateroot = stateroot.unwrap_or("default"),

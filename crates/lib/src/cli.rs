@@ -10,6 +10,7 @@ use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, ensure};
+use bootc_utils::journal_ids::SWITCH_JOURNAL_ID;
 use camino::{Utf8Path, Utf8PathBuf};
 use cap_std_ext::cap_std;
 use cap_std_ext::cap_std::fs::Dir;
@@ -1872,7 +1873,6 @@ async fn switch_ostree(
     }
 
     // Log the switch operation to systemd journal
-    const SWITCH_JOURNAL_ID: &str = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1";
     let old_image = host
         .spec
         .image

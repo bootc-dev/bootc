@@ -1,6 +1,7 @@
 use std::{io::Write, path::Path};
 
 use anyhow::{Context, Result};
+use bootc_utils::journal_ids::COMPOSEFS_DELETE_JOURNAL_ID;
 use cap_std_ext::{cap_std::fs::Dir, dirext::CapStdExtDirExt};
 
 use crate::{
@@ -212,8 +213,6 @@ pub(crate) async fn delete_composefs_deployment(
     storage: &Storage,
     booted_cfs: &BootedComposefs,
 ) -> Result<()> {
-    const COMPOSEFS_DELETE_JOURNAL_ID: &str = "2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6";
-
     tracing::info!(
         message_id = COMPOSEFS_DELETE_JOURNAL_ID,
         bootc.operation = "delete",

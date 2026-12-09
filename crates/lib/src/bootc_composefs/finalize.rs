@@ -12,6 +12,7 @@ use crate::store::{BootedComposefs, Storage};
 use anyhow::{Context, Result};
 use bootc_initramfs_setup::mount_composefs_image;
 use bootc_mount::tempmount::TempMount;
+use bootc_utils::journal_ids::COMPOSEFS_FINALIZE_JOURNAL_ID;
 use cap_std_ext::cap_std::{ambient_authority, fs::Dir};
 use cap_std_ext::dirext::CapStdExtDirExt;
 use composefs::generic_tree::{FileSystem, Stat};
@@ -63,8 +64,6 @@ pub(crate) async fn composefs_backend_finalize(
     storage: &Storage,
     booted_cfs: &BootedComposefs,
 ) -> Result<()> {
-    const COMPOSEFS_FINALIZE_JOURNAL_ID: &str = "0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4";
-
     tracing::info!(
         message_id = COMPOSEFS_FINALIZE_JOURNAL_ID,
         bootc.operation = "finalize",

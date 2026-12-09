@@ -16,7 +16,6 @@ use crate::bootc_composefs::status::{get_composefs_status, get_sorted_type1_boot
 use crate::composefs_consts::{
     COMPOSEFS_STAGED_DEPLOYMENT_FNAME, COMPOSEFS_TRANSIENT_STATE_DIR, TYPE1_ENT_PATH_STAGED,
 };
-use crate::deploy::ROLLBACK_JOURNAL_ID;
 use crate::spec::{Bootloader, BootloaderKind, Host};
 use crate::store::{BootedComposefs, Storage};
 use crate::{
@@ -26,6 +25,7 @@ use crate::{
     },
     spec::BootOrder,
 };
+use bootc_utils::journal_ids::{COMPOSEFS_ROLLBACK_JOURNAL_ID, ROLLBACK_JOURNAL_ID};
 
 /// Atomically rename exchange grub user.cfg with the staged version
 /// Performed as the last step in rollback/update/switch operation
@@ -223,8 +223,6 @@ pub(crate) async fn composefs_rollback(
     storage: &Storage,
     booted_cfs: &BootedComposefs,
 ) -> Result<()> {
-    const COMPOSEFS_ROLLBACK_JOURNAL_ID: &str = "6f5e4d3c2b1a0f9e8d7c6b5a4e3d2c1b0";
-
     tracing::info!(
         message_id = COMPOSEFS_ROLLBACK_JOURNAL_ID,
         bootc.operation = "rollback",
