@@ -884,6 +884,38 @@ fn check_varlog(root: &Dir, config: &LintExecutionConfig) -> LintResult {
 }
 
 #[distributed_slice(LINTS)]
+static LINT_VAR_CACHE: Lint = Lint::new_warning(
+    "var-cache",
+    indoc! { r#"
+Check for non-empty regular files in `/var/cache`. Content in `/var` is only applied from the
+initial image; it is not replaced across updates or `bootc switch`, so cached data
+baked into the image grows stale against the new image contents and can break tools
+at runtime. A known case is `/var/cache/ldconfig/aux-cache`, which can make `ldconfig`
+fail after switching between images with different library versions.
+
+Cached data is by definition regenerable: remove it as part of the image build
+(e.g. `dnf clean all`), and let tools recreate their caches at runtime.
+"#},
+    check_var_cache,
+);
+fn check_var_cache(root: &Dir, config: &LintExecutionConfig) -> LintResult {
+    let Some(d) = root.open_dir_optional("var/cache")? else {
+        return lint_ok();
+    };
+    let mut nonempty_regfiles = BTreeSet::new();
+    collect_nonempty_regfiles(&d, "/var/cache".into(), &mut nonempty_regfiles)?;
+
+    if nonempty_regfiles.is_empty() {
+        return lint_ok();
+    }
+
+    let header =
+        "Found cached data in /var/cache that will persist across upgrades and can go stale";
+    let items = nonempty_regfiles.iter().map(PathQuotedDisplay::new);
+    format_lint_err_from_items(config, header, items)
+}
+
+#[distributed_slice(LINTS)]
 static LINT_VAR_TMPFILES: Lint = Lint::new_warning(
     "var-tmpfiles",
     indoc! { r#"
@@ -1392,6 +1424,55 @@ mod tests {
                   /var/log/somefile.log
                   /var/log/someproject/audit.log
                   /var/log/someproject/info.log
+                "# }
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_var_cache() -> Result<()> {
+        let root = &fixture()?;
+        let config = &LintExecutionConfig::default();
+        // No /var/cache at all, then an empty one: both pass.
+        check_var_cache(root, config).unwrap().unwrap();
+        root.create_dir_all("var/cache")?;
+        check_var_cache(root, config).unwrap().unwrap();
+
+        // Empty files and directories hold no cached data.
+        root.create_dir_all("var/cache/ldconfig")?;
+        root.write("var/cache/ldconfig/aux-cache", b"")?;
+        check_var_cache(root, config).unwrap().unwrap();
+
+        // Symlinks are skipped too.
+        root.symlink_contents("../run/cache", "var/cache/runtime")?;
+        check_var_cache(root, config).unwrap().unwrap();
+
+        // The motivating case (BIFROST-1539): a non-empty ldconfig aux cache.
+        root.atomic_write("var/cache/ldconfig/aux-cache", "aux cache data")?;
+        let Err(e) = check_var_cache(root, config).unwrap() else {
+            unreachable!()
+        };
+        similar_asserts::assert_eq!(
+            e.to_string(),
+            indoc! { r#"
+                Found cached data in /var/cache that will persist across upgrades and can go stale:
+                  /var/cache/ldconfig/aux-cache
+                "# }
+        );
+
+        // All findings are reported together, sorted by path.
+        root.create_dir_all("var/cache/dnf")?;
+        root.atomic_write("var/cache/dnf/packages.solv", "solv data")?;
+        let Err(e) = check_var_cache(root, config).unwrap() else {
+            unreachable!()
+        };
+        similar_asserts::assert_eq!(
+            e.to_string(),
+            indoc! { r#"
+                Found cached data in /var/cache that will persist across upgrades and can go stale:
+                  /var/cache/dnf/packages.solv
+                  /var/cache/ldconfig/aux-cache
                 "# }
         );
 
