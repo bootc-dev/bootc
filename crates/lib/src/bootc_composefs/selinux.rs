@@ -1,5 +1,9 @@
+use std::os::fd::AsFd;
+
 use anyhow::{Context, Result};
-use bootc_initramfs_setup::mount_composefs_image;
+use bootc_initramfs_setup::{
+    MountType, build_overlay_fd, get_etc_mount_type, mount_composefs_image,
+};
 use bootc_mount::tempmount::TempMount;
 use bootc_utils::{BindMode, ChrootCmd};
 use camino::Utf8Path;
@@ -162,7 +166,6 @@ pub(crate) fn finalize_selinux_policy(
         return Ok(());
     }
 
-    // TODO: What if we have transient etc?
     let sysroot_fd = storage.physical_root.reopen_as_ownedfd()?;
 
     let composefs_fd = mount_composefs_image(
@@ -172,6 +175,43 @@ pub(crate) fn finalize_selinux_policy(
     )?;
 
     let mounted_staged_depl = TempMount::mount_fd(&composefs_fd)?;
+
+    let staged_state = Utf8Path::new(STATE_DIR_ABS).join(&staged_depl.verity);
+    let staged_etc = staged_state.join("etc");
+    let staged_var = staged_state.join("var");
+
+    let _etc_overlay;
+
+    // Check if /etc is NOT going to be a bind mount, i.e. it's going to be
+    // either a transient mount or a ro mount. In both of the cases recomputing
+    // selinux policy doesn't make sense as the new-etc won't be mounted anyway
+    let etc_bind_src = match get_etc_mount_type(&mounted_staged_depl.fd)? {
+        mt @ (MountType::None | MountType::Transient) => {
+            tracing::info!(
+                "Mount type for staged etc is {mt:?}. Skipping selinux policy finalization"
+            );
+            return Ok(());
+        }
+        MountType::Overlay => {
+            let lower = mounted_staged_depl
+                .fd
+                .open_dir("etc")
+                .context("Opening staged image /etc")?;
+
+            let state = Dir::open_ambient_dir(staged_etc.as_std_path(), ambient_authority())?;
+            let fd = build_overlay_fd(lower.as_fd(), state.as_fd(), "overlay", 0o755.into(), None)?;
+            let tm = TempMount::mount_fd(&fd)?;
+            let path = Utf8Path::from_path(tm.dir.path())
+                .ok_or_else(|| anyhow::anyhow!("overlay mount path not UTF-8"))?
+                .to_owned();
+
+            // make sure they don't drop
+            _etc_overlay = (fd, tm, path);
+
+            &_etc_overlay.2
+        }
+        MountType::Bind => &staged_etc,
+    };
 
     if !mounted_staged_depl.fd.exists(SELINUX_CONFIG_PATH) {
         tracing::debug!("No SeLinux config found in merged etc. Skipping selinux policy rebuild");
@@ -190,13 +230,9 @@ pub(crate) fn finalize_selinux_policy(
     let utf8_chroot_path = Utf8Path::from_path(mounted_staged_depl.dir.path())
         .ok_or_else(|| anyhow::anyhow!("Composefs mount point is not a valid UTF-8 path"))?;
 
-    let staged_state = Utf8Path::new(STATE_DIR_ABS).join(&staged_depl.verity);
-    let staged_etc = staged_state.join("etc");
-    let staged_var = staged_state.join("var");
-
     let chroot_cmd = || {
         ChrootCmd::new(utf8_chroot_path)
-            .bind(&staged_etc, &"/etc", BindMode::Default)
+            .bind(etc_bind_src, &"/etc", BindMode::Default)
             .bind(&staged_var, &"/var", BindMode::Default)
             .set_default_path()
     };

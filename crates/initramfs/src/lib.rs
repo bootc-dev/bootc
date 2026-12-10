@@ -9,6 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use cap_std_ext::dirext::CapStdExtDirExt;
 use clap::Parser;
 use rustix::{
     fs::{CWD, Mode, OFlags, major, minor, mkdirat, openat, stat, symlink},
@@ -138,6 +139,33 @@ pub struct Config {
 
 /// Default path to the setup-root configuration file, relative to the booted root.
 pub const SETUP_ROOT_CONF_PATH: &str = "/usr/lib/composefs/setup-root-conf.toml";
+
+/// Read [`SETUP_ROOT_CONF_PATH`] inside of `root_mnt_path` to get the
+/// mount type for /etc
+pub fn get_etc_mount_type(root_mnt_path: &cap_std_ext::cap_std::fs::Dir) -> Result<MountType> {
+    let text = root_mnt_path
+        .read_to_string_optional(SETUP_ROOT_CONF_PATH.strip_prefix("/").unwrap())
+        .with_context(|| format!("Could not read {SETUP_ROOT_CONF_PATH}"))?;
+
+    let Some(text) = text else {
+        // bind is the default mount type
+        return Ok(MountType::Bind);
+    };
+
+    let config: Config =
+        toml::from_str(&text).with_context(|| format!("Parsing {SETUP_ROOT_CONF_PATH} as toml"))?;
+
+    match config.etc.mount {
+        Some(m_type) => Ok(m_type),
+        None => {
+            if config.etc.transient {
+                Ok(MountType::Transient)
+            } else {
+                Ok(MountType::Bind)
+            }
+        }
+    }
+}
 
 /// Returns `true` if the configuration at `path` requests a transient `/etc`
 /// overlay.  Used by the systemd generator to decide whether to emit the
@@ -273,7 +301,7 @@ fn mount_tmpfs_for_overlay() -> Result<OwnedFd> {
 /// The merged view takes its dir metadata from the upper, hence the explicit
 /// upper mode. The work dir is kernel-internal; 0700 is fine.
 /// See: <https://github.com/composefs/composefs-rs/issues/287>
-fn build_overlay_fd(
+pub fn build_overlay_fd(
     base: impl AsFd,
     state: impl AsFd,
     source: &str,
