@@ -182,6 +182,12 @@ in units.
 As of bootc 1.1.6, the `bootc container lint` command will check for missing `tmpfiles.d`
 entries and warn.
 
+The `bootc container lint` command also checks for cached data in `/var/cache`.  Cached data
+likewise persists unchanged across updates, so a cache baked into an image can go stale and
+break the tools that read it.  A known case is `/var/cache/ldconfig/aux-cache`, which can make
+`ldconfig` fail after switching to an image with different library versions.  Remove cache
+content as part of the image build; tools regenerate their caches at runtime.
+
 Note this is very different from the handling of `/etc`.   The rationale for this is
 that `/etc` is relatively small configuration files, and the expected configuration
 files are often bound to the operating system binaries in `/usr`.
