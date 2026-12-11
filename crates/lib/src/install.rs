@@ -2748,7 +2748,12 @@ fn remove_all_except_loader_dirs(bootdir: &Dir, is_ostree: bool) -> Result<()> {
     Ok(())
 }
 
-/// Remove the bootloader dirs (bootupd/grub, systemd-boot) from the ESP.
+/// bootupd's state file, which it keeps at the root of the ESP when it installs
+/// grub-cc or systemd-boot (for GRUB it lives in `/boot`).
+const BOOTUPD_ESP_STATE_FILE: &str = "bootupd-state.json";
+
+/// Remove the bootloader dirs (bootupd/grub, systemd-boot) from the ESP, and
+/// bootupd's state file, since bootupd refuses to install over an existing one.
 /// Other content, e.g. Asahi's `m1n1/` and `vendorfw/`, may be firmware
 /// or earlier boot stages we cannot recreate, so it is preserved.
 // TODO: be more selective, e.g. keep other OSes' `EFI/<vendor>` and
@@ -2761,11 +2766,95 @@ fn clean_esp_bootloader_dirs(efidir: &Dir) -> Result<()> {
                 .with_context(|| format!("Removing directory: {name}"))?;
         }
     }
+    efidir
+        .remove_file_optional(BOOTUPD_ESP_STATE_FILE)
+        .with_context(|| format!("Removing {BOOTUPD_ESP_STATE_FILE}"))?;
     Ok(())
 }
 
+/// The ESPs among `esps` for [`clean_other_esps`] to clean: those that are
+/// not the one at /boot/efi, whose device number ("MAJ:MIN") is `mounted_esp`,
+/// and that lsblk reports as vfat. Anything else is left alone, an unformatted
+/// ESP partition with a warning, and a RAID member, cleaned through its array
+/// if that is at /boot/efi, without one.
+fn other_esps_to_clean<'a>(
+    esps: &'a [bootc_blockdev::Device],
+    mounted_esp: Option<&str>,
+) -> Vec<&'a bootc_blockdev::Device> {
+    esps.iter()
+        .filter(|esp| mounted_esp.is_none_or(|dev| esp.maj_min.as_deref() != Some(dev)))
+        .filter(|esp| match esp.fstype.as_deref() {
+            Some("vfat") => true,
+            Some("linux_raid_member") => {
+                tracing::debug!("Not cleaning ESP {}: a RAID member", esp.path());
+                false
+            }
+            fstype => {
+                tracing::warn!(
+                    "Not cleaning ESP {}: its filesystem is {}, not vfat",
+                    esp.path(),
+                    fstype.unwrap_or("unknown")
+                );
+                false
+            }
+        })
+        .collect()
+}
+
+/// Remove systemd-boot's `loader/` and bootupd's state file from an ESP other
+/// than the one at /boot/efi. Unlike [`clean_esp_bootloader_dirs`], this
+/// leaves `EFI/`: bootupd replaces its own files there, and the ESP may hold
+/// another operating system's loader.
+#[context("Removing bootloader configuration from EFI system partition")]
+fn clean_other_esp(efidir: &Dir) -> Result<()> {
+    if efidir.try_exists("loader")? {
+        remove_dir_no_xdev(efidir, "loader", false).context("Removing directory: loader")?;
+    }
+    efidir
+        .remove_file_optional(BOOTUPD_ESP_STATE_FILE)
+        .with_context(|| format!("Removing {BOOTUPD_ESP_STATE_FILE}"))?;
+    Ok(())
+}
+
+/// Clean the ESPs on the disks backing `physical_root` other than the one at
+/// /boot/efi, whose device number is `mounted_esp`, and which
+/// [`clean_boot_directories`] cleans through its mount. A root spanning
+/// several disks, such as a RAID1 array, can have an ESP on each, and bootupd
+/// installs to all of them, see [`clean_other_esp`].
+///
+/// Failing to find, mount or clean an ESP only warns, as before these were
+/// cleaned.
+fn clean_other_esps(physical_root: &Dir, mounted_esp: Option<&str>) {
+    let esps = match bootc_blockdev::list_dev_by_dir(physical_root)
+        .and_then(|dev| dev.find_colocated_esps())
+    {
+        Ok(Some(esps)) => esps,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!("Not cleaning other ESPs, finding them failed: {e:#}");
+            return;
+        }
+    };
+    for esp in other_esps_to_clean(&esps, mounted_esp) {
+        let path = esp.path();
+        match crate::bootc_composefs::boot::mount_esp_writable(&path)
+            .and_then(|mount| clean_other_esp(&mount.fd))
+        {
+            Ok(()) => tracing::debug!("Cleaned ESP {path}"),
+            Err(e) => tracing::warn!("Cleaning ESP {path} failed: {e:#}"),
+        }
+    }
+}
+
+/// Empty /boot of `rootfs`, and the ESPs of the disks backing `physical_root`
+/// if there is a /boot/efi.
 #[context("Removing boot directory content")]
-fn clean_boot_directories(rootfs: &Dir, rootfs_path: &Utf8Path, is_ostree: bool) -> Result<()> {
+fn clean_boot_directories(
+    rootfs: &Dir,
+    rootfs_path: &Utf8Path,
+    physical_root: &Dir,
+    is_ostree: bool,
+) -> Result<()> {
     let bootdir =
         crate::utils::open_dir_remount_rw(rootfs, BOOT.into()).context("Opening /boot")?;
 
@@ -2784,6 +2873,17 @@ fn clean_boot_directories(rootfs: &Dir, rootfs_path: &Utf8Path, is_ostree: bool)
             .context("Opening /boot/efi")?
         {
             clean_esp_bootloader_dirs(&efidir)?;
+            let mounted_esp = if efidir.is_mountpoint(".")? == Some(true) {
+                let dev = efidir.dir_metadata()?.dev();
+                Some(format!(
+                    "{}:{}",
+                    rustix::fs::major(dev),
+                    rustix::fs::minor(dev)
+                ))
+            } else {
+                None
+            };
+            clean_other_esps(physical_root, mounted_esp.as_deref());
         }
     }
 
@@ -2997,9 +3097,12 @@ pub(crate) async fn install_to_filesystem(
             })
             .await??;
         }
-        Some(ReplaceMode::Alongside) => {
-            clean_boot_directories(&target_rootfs_fd, &target_root_path, is_already_ostree)?
-        }
+        Some(ReplaceMode::Alongside) => clean_boot_directories(
+            &target_rootfs_fd,
+            &target_root_path,
+            &rootfs_fd,
+            is_already_ostree,
+        )?,
         None => require_empty_rootdir(&rootfs_fd)?,
     }
 
@@ -3570,6 +3673,39 @@ mod tests {
         Ok(())
     }
 
+    /// Every ESP but the mounted one is cleaned, if it is vfat.
+    #[test]
+    fn test_other_esps_to_clean() {
+        let esp = |name: &str, maj_min: &str, fstype: Option<&str>| -> bootc_blockdev::Device {
+            serde_json::from_value(serde_json::json!({
+                "name": name,
+                "path": format!("/dev/{name}"),
+                "size": 1,
+                "maj:min": maj_min,
+                "fstype": fstype,
+            }))
+            .unwrap()
+        };
+        let esps = [
+            esp("sda1", "8:1", Some("vfat")),
+            esp("sdb1", "8:17", Some("vfat")),
+            // unformatted
+            esp("sdc1", "8:33", None),
+            esp("sdd1", "8:49", Some("linux_raid_member")),
+        ];
+        let paths = |mounted| {
+            other_esps_to_clean(&esps, mounted)
+                .iter()
+                .map(|esp| esp.path())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(Some("8:1")), ["/dev/sdb1"]);
+        assert_eq!(paths(Some("8:17")), ["/dev/sda1"]);
+        assert_eq!(paths(None), ["/dev/sda1", "/dev/sdb1"]);
+        // Some other filesystem at /boot/efi
+        assert_eq!(paths(Some("0:42")), ["/dev/sda1", "/dev/sdb1"]);
+    }
+
     #[test]
     fn test_composefs_opts_validate() {
         let addon = || Some(vec!["addon".to_string()]);
@@ -3768,6 +3904,7 @@ mod tests {
         td.write("EFI/BOOT/BOOTAA64.EFI", b"shim")?;
         td.create_dir_all("loader/entries")?;
         td.write("loader/entries/foo.conf", b"entry")?;
+        td.write(BOOTUPD_ESP_STATE_FILE, b"{}")?;
         // Asahi content which must survive
         td.create_dir_all("m1n1")?;
         td.write("m1n1/boot.bin", b"m1n1")?;
@@ -3776,6 +3913,7 @@ mod tests {
         clean_esp_bootloader_dirs(&td)?;
         assert!(!td.exists("EFI"));
         assert!(!td.exists("loader"));
+        assert!(!td.exists(BOOTUPD_ESP_STATE_FILE));
         assert_eq!(td.read("m1n1/boot.bin")?, b"m1n1");
         assert_eq!(td.read("ubootefi.var")?, b"efivars");
 
