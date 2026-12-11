@@ -169,6 +169,18 @@ def with_esp [esp_partition: string, f: closure] {
     $r
 }
 
+# The boot entries, UKIs, kernels and generation file that bootc keeps in step
+# on every ESP, with their paths relative to the ESP and their SHA-256
+def bootc_boot_files [esp_partition: string] {
+    with_esp $esp_partition {|esp|
+        ^find $esp -type f
+        | lines
+        | each {|f| {path: ($f | str replace $esp ""), sha256: (^sha256sum $f | split row " " | first)} }
+        | where {|f| ($f.path | str starts-with "/loader/entries/bootc_") or ($f.path | str starts-with "/loader/entries.staged/") or ($f.path | str starts-with "/EFI/Linux/bootc") or ($f.path == "/loader/bootc-generation") }
+        | sort-by path
+    }
+}
+
 # Run bootc install to-existing-root from within the container image under test
 def run_install [mountpoint: string] {
     (podman run
@@ -286,6 +298,18 @@ def test_dual_esp [] {
         # Validate both ESPs were installed correctly
         validate_esp $"($loop1)p1"
         validate_esp $"($loop2)p1"
+
+        # On composefs, bootc keeps the same boot entries on every ESP for
+        # the bootloaders that read them from there.
+        if (tap is_composefs) {
+            let st = bootc status --json | from json
+            let bootloader = $st.status.booted.composefs.bootloader | str downcase
+            if $bootloader in ["systemd", "grub-cc"] {
+                let first = (bootc_boot_files $"($loop1)p1")
+                assert ("/loader/bootc-generation" in $first.path) $"no bootc generation on ($loop1)p1: ($first)"
+                assert equal $first (bootc_boot_files $"($loop2)p1")
+            }
+        }
     } catch {|e|
         cleanup $vg_name [$loop1, $loop2] $mountpoint
         rm -f $disk1 $disk2
@@ -469,18 +493,6 @@ def main [] {
         print "SKIP: multi-device ESP test requires UEFI boot"
         tap ok
         return
-    }
-
-    # This test exercises bootupd-based bootloader installation which only
-    # supports GRUB today.  Skip when the image uses systemd-boot.
-    if (tap is_composefs) {
-        let st = bootc status --json | from json
-        let bootloader = $st.status.booted.composefs.bootloader | str downcase
-        if $bootloader == "systemd" or $bootloader == "grub-cc" {
-            print $"SKIP: multi-device ESP test not supported with ($bootloader)"
-            tap ok
-            return
-        }
     }
 
     # See https://tmt.readthedocs.io/en/stable/stories/features.html#reboot-during-test

@@ -482,5 +482,14 @@ pub(crate) fn handle_addon_cli_cmd(
         }
     }
 
+    // Adding or removing an addon runs no GC, which would copy the change to
+    // the other ESPs.
+    if matches!(
+        opts,
+        UkiAddonCliOpts::Add { .. } | UkiAddonCliOpts::Remove { .. }
+    ) {
+        super::boot_sync::sync_booted(storage, false)?;
+    }
+
     Ok(())
 }

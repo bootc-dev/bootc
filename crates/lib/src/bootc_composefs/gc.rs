@@ -4,7 +4,7 @@
 //! - We delete the bootloader entry but fail to delete image
 //! - We delete bootloader + image but fail to delete the state/unreferenced objects etc
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use anyhow::{Context, Result};
 use cap_std_ext::{cap_std::fs::Dir, dirext::CapStdExtDirExt};
@@ -31,10 +31,11 @@ use crate::boundimage::query_bound_images_for_composefs_deployment;
 use crate::{
     bootc_composefs::{
         boot::{BOOTC_UKI_DIR, BootType, get_type1_dir_name, get_uki_addon_dir_name, get_uki_name},
+        boot_sync,
         delete::{delete_staged, delete_state_dir},
         repo::bootc_tag_for_manifest,
         state::read_origin,
-        status::{BootloaderEntry, get_composefs_status, list_bootloader_entries},
+        status::{BootloaderEntry, get_composefs_status, get_imginfo, list_bootloader_entries},
     },
     composefs_consts::{
         BOOTC_TAG_PREFIX, ORIGIN_KEY_IMAGE, ORIGIN_KEY_MANIFEST_DIGEST, STATE_DIR_RELATIVE,
@@ -301,10 +302,15 @@ pub(crate) struct GCOpts {
     pub(crate) prune_repo: bool,
 }
 
+/// The state dirs of deployments that are not live: for aboot, not in
+/// `live_deployments`, and otherwise without an entry in
+/// `bootloader_entries`, on the booted boot partition, nor in
+/// `live_elsewhere`, see [`boot_sync::sync_booted`].
 fn orphaned_state_dirs<'a>(
     state_dirs: &'a [String],
     live_deployments: &[&str],
     bootloader_entries: &[BootloaderEntry],
+    live_elsewhere: &BTreeSet<String>,
     is_aboot: bool,
 ) -> Vec<&'a String> {
     state_dirs
@@ -316,6 +322,7 @@ fn orphaned_state_dirs<'a>(
                 !bootloader_entries
                     .iter()
                     .any(|entry| &entry.fsverity == *state)
+                    && !live_elsewhere.contains(*state)
             }
         })
         .collect()
@@ -588,6 +595,17 @@ pub(crate) async fn composefs_gc(
         gc_global_uki_addons(storage, booted_cfs, &gc_opts, &bootloader_entries)?;
     }
 
+    // Staging, finalizing and deleting deployments change the boot entries
+    // and then run this, so this is where those changes reach the other ESPs.
+    // When the booted ESP is stale, or another one has entries it lacks, this
+    // copies nothing, and returns the deployments to keep for them.
+    let live_elsewhere = if is_aboot {
+        BTreeSet::new()
+    } else {
+        boot_sync::sync_booted(storage, gc_opts.dry_run)?
+    };
+    tracing::debug!("live_elsewhere: {live_elsewhere:?}");
+
     if !gc_opts.prune_repo {
         return Ok(GcResult::default());
     }
@@ -617,6 +635,7 @@ pub(crate) async fn composefs_gc(
         &state_dirs,
         &live_deployments,
         &bootloader_entries,
+        &live_elsewhere,
         is_aboot,
     );
 
@@ -670,9 +689,20 @@ pub(crate) async fn composefs_gc(
 
     let mut live_bound_images = vec![];
 
-    for deployment in host.list_deployments() {
-        let verity = &deployment.require_composefs()?.verity;
+    // The deployments in status, and those that only the record or another
+    // ESP keeps live, whose images must survive just the same.
+    let deployments = host.list_deployments();
+    let mut verities = deployments
+        .iter()
+        .map(|deployment| Ok((&deployment.require_composefs()?.verity, Some(*deployment))))
+        .collect::<Result<Vec<_>>>()?;
+    for verity in &live_elsewhere {
+        if state_dirs.contains(verity) && !verities.iter().any(|(v, _)| *v == verity) {
+            verities.push((verity, None));
+        }
+    }
 
+    for (verity, deployment) in verities {
         // Skip deployments that are already being GC'd.
         if all_orphans.contains(&verity) {
             continue;
@@ -705,10 +735,22 @@ pub(crate) async fn composefs_gc(
                 crate::deploy::ORIGIN_SOURCE_IMAGE,
             );
             // A redirected deployment's update origin may not exist in containers-storage.
-            if delivery.is_some()
-                && let Some(id) = deployment.container_image_id(storage)?
-            {
-                live_container_images.insert(id);
+            if delivery.is_some() {
+                let id = match deployment {
+                    Some(deployment) => deployment.container_image_id(storage)?,
+                    None => Some(
+                        get_imginfo(storage, verity)?
+                            .0
+                            .manifest
+                            .config()
+                            .digest()
+                            .digest()
+                            .to_owned(),
+                    ),
+                };
+                if let Some(id) = id {
+                    live_container_images.insert(id);
+                }
             }
             if let Some(container_ref) = delivery.or_else(|| {
                 ini.get::<String>("origin", ostree_ext::container::deploy::ORIGIN_CONTAINER)
@@ -877,18 +919,39 @@ mod tests {
     fn aboot_orphans_only_unreferenced_state() {
         let state = ["booted".into(), "rollback".into(), "invalid".into()];
         let live = ["booted", "rollback"];
-        let orphans = orphaned_state_dirs(&state, &live, &[], true);
+        let orphans = orphaned_state_dirs(&state, &live, &[], &BTreeSet::new(), true);
         assert_eq!(
             orphans.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
             ["invalid"]
         );
 
         let live = ["booted"];
-        let orphans = orphaned_state_dirs(&state, &live, &[], true);
+        let orphans = orphaned_state_dirs(&state, &live, &[], &BTreeSet::new(), true);
         assert_eq!(
             orphans.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
             ["rollback", "invalid"]
         );
+    }
+
+    /// Booted from a stale ESP, the deployments that only the record or
+    /// another ESP has entries for stay live.
+    #[test]
+    fn orphans_spare_deployments_live_elsewhere() {
+        let state = ["a".into(), "b".into(), "c".into(), "gone".into()];
+        let entry = |verity: &str| BootloaderEntry {
+            fsverity: verity.into(),
+            boot_artifact_name: verity.into(),
+        };
+        let entries = [entry("a")];
+        let orphans = |elsewhere: &[&str]| {
+            let elsewhere = elsewhere.iter().map(|s| s.to_string()).collect();
+            orphaned_state_dirs(&state, &[], &entries, &elsewhere, false)
+                .into_iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(orphans(&[]), ["b", "c", "gone"]);
+        assert_eq!(orphans(&["b", "c"]), ["gone"]);
     }
 
     #[tokio::test]
