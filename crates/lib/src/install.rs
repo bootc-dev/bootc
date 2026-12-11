@@ -1423,9 +1423,11 @@ async fn install_container(
     }
 
     let aleph = InstallAleph::new(
-        &src_imageref,
-        &state.target_imgref,
-        &imgstate,
+        &src_imageref.imgref.name,
+        &state.target_imgref.imgref.name,
+        &imgstate.manifest_digest,
+        &imgstate.manifest,
+        &imgstate.configuration,
         &state.selinux_state,
     )?;
     Ok((deployment, aleph))
@@ -2446,6 +2448,30 @@ async fn install_to_filesystem_impl(
             allow_missing_verity,
         )
         .await?;
+
+        // Build the aleph from the image as pulled, so the digest, manifest
+        // and config describe the same image. A source running in a
+        // container gets the pulled manifest's digest in its pullspec.
+        let digest = &pull_result.manifest_digest;
+        let pulled = composefs_ctl::composefs_oci::OciImage::open(&repo, digest, None)
+            .with_context(|| format!("Opening OCI image for manifest {digest}"))?;
+        let config = pulled
+            .config()
+            .ok_or_else(|| anyhow::anyhow!("OCI image {digest} has no config"))?;
+        let src_image = if state.source.in_host_mountns {
+            crate::utils::digested_pullspec(&state.source.imageref.name, &digest.to_string())
+        } else {
+            state.source.imageref.name.clone()
+        };
+        InstallAleph::new(
+            &src_image,
+            &state.target_imgref.imgref.name,
+            digest,
+            pulled.manifest(),
+            config,
+            &state.selinux_state,
+        )?
+        .write_to(&rootfs.physical_root)?;
 
         // Label composefs objects as /usr so they get usr_t rather than
         // default_t (which has no policy match).
