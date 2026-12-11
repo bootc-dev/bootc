@@ -72,6 +72,14 @@ XTASK_PROFILE ?= release
 # invalidate the shared build state.
 CARGO ?= cargo
 
+# Set to 1 to build libostree from the git submodule and link bootc to that,
+# instead of to the system's libostree. `install` then also installs this
+# private copy, which bootc finds through its rpath. Such a build only supports
+# the composefs backend. Set it for both:
+#   make bin WITH_BUNDLED_LIBOSTREE=1
+#   make install WITH_BUNDLED_LIBOSTREE=1
+WITH_BUNDLED_LIBOSTREE ?=
+
 # Build all binaries
 .PHONY: bin
 # The man pages are built first so that the production binary below
@@ -104,6 +112,57 @@ completion:
 		target/release/bootc completion $$shell > target/completion/bootc.$$shell; \
 	done
 
+ifeq ($(WITH_BUNDLED_LIBOSTREE),1)
+libostree_src := third_party/ostree
+libostree_build := $(CURDIR)/target/libostree
+libostree_installdir := $(prefix)/lib/bootc/lib
+
+# Read by the system-deps crate: link to the library in the build directory.
+export SYSTEM_DEPS_OSTREE_1_NO_PKG_CONFIG := 1
+export SYSTEM_DEPS_OSTREE_1_LIB := ostree-1
+export SYSTEM_DEPS_OSTREE_1_SEARCH_NATIVE := $(libostree_build)/.libs
+# Like any RUSTFLAGS, this replaces the rustflags in cargo's config files.
+override RUSTFLAGS += -Clink-arg=-Wl,-rpath,$(libostree_installdir)
+export RUSTFLAGS
+# The build runs bootc, e.g. for `completion`, before its libostree is installed.
+export LD_LIBRARY_PATH := $(libostree_build)/.libs$(if $(LD_LIBRARY_PATH),:$(LD_LIBRARY_PATH))
+
+ifneq ($(SKIP_BUILD),1)
+bin manpages: libostree
+endif
+
+# libglnx and bsdiff are submodules of ostree, so this also catches a missing
+# --recursive. ostree's autogen.sh needs both.
+libostree_submodules := $(libostree_src)/libglnx/README.md $(libostree_src)/bsdiff/README.md
+$(libostree_submodules):
+	$(error $(libostree_src) is incomplete, run: git submodule update --init --recursive)
+
+# autogen.sh writes to the source directory, so build in a copy. `cp -a` keeps
+# the timestamps, so libostree's own make only rebuilds what changed.
+.PHONY: libostree
+libostree: $(libostree_build)/config.status
+	cp -a $(libostree_src)/. $(libostree_build)
+	$(MAKE) -C $(libostree_build)
+
+# This only runs once: to change the options, delete $(libostree_build). The
+# composefs backend doesn't use the disabled features; the ostree backend needs
+# some of them.
+$(libostree_build)/config.status: | $(libostree_submodules)
+	mkdir -p $(libostree_build)
+	cp -a $(libostree_src)/. $(libostree_build)
+	cd $(libostree_build) && NOCONFIGURE=1 ./autogen.sh
+	cd $(libostree_build) && ./configure --prefix=$(prefix) --sysconfdir=/etc \
+		--with-selinux --with-libmount --with-crypto=openssl \
+		--without-curl --without-soup --without-soup3 --without-gpgme --without-avahi \
+		--without-libarchive --without-composefs --without-libsystemd \
+		--disable-rofiles-fuse --disable-man
+
+.PHONY: install-bundled-libostree
+install: install-bundled-libostree
+install-bundled-libostree: completion
+	install -D -m 0755 -t $(DESTDIR)$(libostree_installdir) $(libostree_build)/.libs/libostree-1.so.1
+endif
+
 STORAGE_RELATIVE_PATH ?= $(shell realpath -m -s --relative-to="$(prefix)/lib/bootc/storage" /sysroot/ostree/bootc/storage)
 install: completion
 	install -D -m 0755 -t $(DESTDIR)$(prefix)/bin target/release/bootc
@@ -134,11 +193,9 @@ endif
 	cp -Prf baseimage/dracut $(DESTDIR)$(prefix)/share/doc/bootc/baseimage/dracut
 	cp -Prf baseimage/systemd $(DESTDIR)$(prefix)/share/doc/bootc/baseimage/systemd
 	# Install fedora-bootc-destructive-cleanup in fedora derivatives
-	ID=$$(. /usr/lib/os-release && echo $$ID); \
-	ID_LIKE=$$(. /usr/lib/os-release && echo $$ID_LIKE); \
-	if [ "$$ID" = "fedora" ] || [[ "$$ID_LIKE" == *"fedora"* ]]; then \
-	install -D -m 0755 -t $(DESTDIR)/$(prefix)/lib/bootc contrib/scripts/fedora-bootc-destructive-cleanup; \
-	fi
+	case "$$(. /usr/lib/os-release && echo "$$ID $$ID_LIKE")" in *fedora*) \
+	install -D -m 0755 -t $(DESTDIR)/$(prefix)/lib/bootc contrib/scripts/fedora-bootc-destructive-cleanup;; \
+	esac
 	install -D -m 0644 -t $(DESTDIR)/usr/lib/systemd/system crates/initramfs/*.service
 	install -D -m 0755 target/release/bootc-initramfs-setup $(DESTDIR)/usr/lib/bootc/initramfs-setup
 	install -D -m 0755 -t $(DESTDIR)/usr/lib/dracut/modules.d/51bootc crates/initramfs/dracut/module-setup.sh

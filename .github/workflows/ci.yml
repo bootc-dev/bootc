@@ -350,10 +350,22 @@ jobs:
             boot_type: uki
             seal_state: unsealed
 
+        # One composefs cell also runs a bootc that bundles libostree
+        include:
+          - test_os: centos-10
+            variant: composefs
+            filesystem: xfs
+            bootloader: grub
+            boot_type: bls
+            seal_state: unsealed
+            libostree: bundled
+
     runs-on: ubuntu-26.04
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: ${{ matrix.libostree == 'bundled' && 'recursive' || 'false' }}
       - name: Bootc Ubuntu Setup
         uses: bootc-dev/actions/bootc-ubuntu-setup@main
         with:
@@ -375,6 +387,7 @@ jobs:
           echo "BOOTC_bootloader=${{ matrix.bootloader }}" >> $GITHUB_ENV
           echo "BOOTC_boot_type=${{ matrix.boot_type }}" >> $GITHUB_ENV
           echo "BOOTC_seal_state=${{ matrix.seal_state }}" >> $GITHUB_ENV
+          echo "BOOTC_bundled_libostree=${{ matrix.libostree == 'bundled' && '1' || '0' }}" >> $GITHUB_ENV
 
           # Use the RPMs from the package job in every step. The TMT step
           # depends on `build` too, and would otherwise rebuild them from source.

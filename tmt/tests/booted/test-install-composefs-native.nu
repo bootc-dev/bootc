@@ -85,8 +85,11 @@ def main [] {
     assert equal (install $NATIVE) "composefs" "composefs-native self-install"
     let src = $"--source-imgref=containers-storage:($NATIVE)"
     assert equal (install $NATIVE $src) "composefs" "composefs-native with --source-imgref"
-    # The ostree backend needs bootupd, which images built for systemd-boot drop
-    if (which bootupctl | is-not-empty) {
+    # The ostree backend needs bootupd, which images built for systemd-boot drop.
+    # A bootc that bundles libostree only supports the composefs backend.
+    if ($env.BOOTC_bundled_libostree? | default "") == "1" {
+        print "# skipping the ostree backend: bootc bundles libostree"
+    } else if (which bootupctl | is-not-empty) {
         assert equal (install $BOTH) "ostree" "image with both configurations"
     }
 
