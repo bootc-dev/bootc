@@ -515,6 +515,19 @@ execute:
     because: This test requires composefs, which is unavailable in Packit's OSTree environment
   extra-skip_if_ostree: true
 
+/plan-68-install-bcachefs-multi-device:
+  summary: Test install to-filesystem on a multi-device bcachefs root
+  discover:
+    how: fmf
+    test:
+      - /tmt/tests/tests/test-68-install-bcachefs-multi-device
+  adjust:
+  - when: running_env == packit
+    enabled: false
+    because: This test requires composefs, which is unavailable in Packit's OSTree environment
+  extra-skip_if_ostree: true
+  extra-fixme_skip_if_uki: true
+
 /plan-71-selinux-install-t-error:
   summary: Verify bootc explains a failure to enter install_t and logs it to the journal
   discover:
