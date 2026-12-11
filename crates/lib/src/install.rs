@@ -376,6 +376,14 @@ pub(crate) struct InstallConfigOpts {
     #[serde(default)]
     pub(crate) generic_image: bool,
 
+    /// Install the bootloader, but do not change firmware boot variables.
+    ///
+    /// EFI BootOrder and BootNext stay as they are. The bootloader files are
+    /// still written to the target EFI system partition.
+    #[clap(long)]
+    #[serde(default)]
+    pub(crate) skip_firmware: bool,
+
     /// How should logically bound images be retrieved.
     #[clap(long)]
     #[serde(default)]
