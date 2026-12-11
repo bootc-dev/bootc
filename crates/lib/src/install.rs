@@ -375,6 +375,7 @@ pub(crate) struct InstallConfigOpts {
     #[clap(long)]
     #[serde(default)]
     pub(crate) generic_image: bool,
+
     /// Install the bootloader, but do not change firmware boot variables.
     ///
     /// EFI BootOrder and BootNext stay as they are. The bootloader files are
@@ -2150,7 +2151,6 @@ async fn install_with_sysroot(
     has_ostree: bool,
 ) -> Result<camino::Utf8PathBuf> {
     let ostree = storage.get_ostree()?;
-    let c_storage = storage.get_ensure_imgstore()?;
 
     // And actually set up the container in that root, returning a deployment and
     // the aleph state (see below).
@@ -2205,11 +2205,12 @@ async fn install_with_sysroot(
             // Now copy each bound image from the host's container storage into the target.
             for image in resolved_bound_images {
                 let image = image.image.as_str();
+                let c_storage = storage.get_ensure_imgstore()?;
                 c_storage.pull_from_host_storage(image).await?;
             }
         }
         BoundImages::Unresolved(bound_images) => {
-            crate::boundimage::pull_images_impl(c_storage, bound_images)
+            crate::boundimage::pull_images(storage, bound_images)
                 .await
                 .context("pulling bound images")?;
         }

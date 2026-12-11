@@ -95,12 +95,27 @@ pub(crate) fn supports_bootupd(root: &Dir) -> Result<bool> {
     Ok(r)
 }
 
-/// Check whether the target bootupd supports `--filesystem`.
+/// Whether `bootupctl backend install --help` advertises `flag`.
 ///
-/// Runs `bootupctl backend install --help` and looks for `--filesystem` in the
-/// output. When `chroot_target` is set the command runs inside a chroot
-/// (via [`ChrootCmd`]) so we probe the binary from the target image.
-fn bootupd_supports_filesystem(chroot_target: Option<&Utf8Path>) -> Result<bool> {
+/// clap renders an option as `--flag <VAL>`, or `-f, --flag <VAL>` when it has a
+/// short form, always ahead of the description. Match only in that leading
+/// option column, and on a whole token: a flag named inside another option's
+/// prose is not support for it, and `--boot` is not `--bootloader`.
+fn help_advertises_flag(help: &str, flag: &str) -> bool {
+    help.lines().any(|line| {
+        line.split_whitespace()
+            .take_while(|token| token.starts_with('-'))
+            .any(|token| token.trim_end_matches(',') == flag)
+    })
+}
+
+/// The output of `bootupctl backend install --help` from the target bootupd.
+///
+/// When `chroot_target` is set the command runs inside a chroot (via
+/// [`ChrootCmd`]) so we probe the binary from the target image rather than the
+/// buildroot.
+#[context("Querying bootupd install options")]
+fn bootupd_install_help(chroot_target: Option<&Utf8Path>) -> Result<String> {
     let help_args = ["bootupctl", "backend", "install", "--help"];
     let output = if let Some(target_root) = chroot_target {
         ChrootCmd::new(target_root)
@@ -112,35 +127,22 @@ fn bootupd_supports_filesystem(chroot_target: Option<&Utf8Path>) -> Result<bool>
             .log_debug()
             .run_get_string()?
     };
-
-    let use_filesystem = output.contains("--filesystem");
-
-    if use_filesystem {
-        tracing::debug!("bootupd supports --filesystem");
-    } else {
-        tracing::debug!("bootupd does not support --filesystem, falling back to --device");
-    }
-
-    Ok(use_filesystem)
+    Ok(output)
 }
 
-
-
-	/// Arguments passed to `bootupctl backend install` for bootloader selection
-	/// and firmware updates.
-	///
-	/// `--generic-image` installs every bootloader type and does not touch
-	/// firmware. `--skip-firmware` keeps the normal platform bootloader and only
-	/// skips the firmware update.
-	fn bootupd_firmware_args(generic_image: bool, skip_firmware: bool) -> &'static [&'static str] {
-    	match (generic_image, skip_firmware) {
+/// Arguments passed to `bootupctl backend install` for bootloader selection
+/// and firmware updates.
+///
+/// `--generic-image` installs every bootloader type and does not touch
+/// firmware. `--skip-firmware` keeps the normal platform bootloader and only
+/// skips the firmware update.
+fn bootupd_firmware_args(generic_image: bool, skip_firmware: bool) -> &'static [&'static str] {
+    match (generic_image, skip_firmware) {
         (true, _) => &[],
         (false, true) => &["--auto"],
         (false, false) => &["--update-firmware", "--auto"],
     }
 }
-
-
 
 /// Install the bootloader via bootupd.
 ///
@@ -172,9 +174,12 @@ pub(crate) fn install_via_bootupd(
 ) -> Result<()> {
     let verbose = std::env::var_os("BOOTC_BOOTLOADER_DEBUG").map(|_| "-vvvv");
 
-	// `--auto` selects the platform bootloader. `--update-firmware` changes
-	// EFI boot variables; `--skip-firmware` and `--generic-image` omit it.
-	let bootupd_opts = bootupd_firmware_args(configopts.generic_image, configopts.skip_firmware);
+    // `--auto` selects the platform bootloader. `--update-firmware` changes
+    // EFI boot variables; `--skip-firmware` and `--generic-image` omit it.
+    let bootupd_opts = bootupd_firmware_args(configopts.generic_image, configopts.skip_firmware);
+
+    // Probe the target bootupd's install options once, up front.
+    let help = bootupd_install_help(chroot_target)?;
 
     // When not running inside the target container (through `--src-imgref`) we
     // run bootupctl from the deployment via a chroot ([`ChrootCmd`]).
@@ -200,8 +205,7 @@ pub(crate) fn install_via_bootupd(
         bootupd_args.push(v);
     }
 
-	bootupd_args.extend_from_slice(bootupd_opts);
-    }
+    bootupd_args.extend_from_slice(bootupd_opts);
 
     // When the target bootupd lacks --filesystem support, fall back to the
     // legacy --device flag.  For --device we need the whole-disk device path
@@ -209,9 +213,7 @@ pub(crate) fn install_via_bootupd(
     // parent via require_single_root().  (Older bootupd doesn't support
     // multiple backing devices anyway.)
     // Computed before building bootupd_args so the String lives long enough.
-    let root_device_path = if bootupd_supports_filesystem(chroot_target)
-        .context("Probing bootupd --filesystem support")?
-    {
+    let root_device_path = if help_advertises_flag(&help, "--filesystem") {
         None
     } else {
         Some(device.require_single_root()?.path())
@@ -279,6 +281,7 @@ pub(crate) fn install_via_bootupd(
             .log_debug()
             .run_inherited_with_cmd_context()
     }
+}
 
 /// Path in the container image where an image author may ship an initial
 /// systemd-boot configuration. When present, it is copied verbatim onto the
@@ -313,24 +316,22 @@ pub(crate) fn install_systemd_boot(
         // XBOOTLDR partition if there is one (see `BootPartition`).
     ];
 
+    // `--no-variables` stops systemd-boot from changing EFI boot entries.
+    if configopts.generic_image || configopts.skip_firmware {
+        bootctl_args.push("--no-variables");
+    }
 
-	// `--no-variables` stops systemd-boot from changing EFI boot entries.
-	if configopts.generic_image || configopts.skip_firmware {
-    bootctl_args.push("--no-variables");
-	}
-
-	if configopts.generic_image {
-    	// `--random-seed` was only added to `bootctl install` in systemd 257.
-    	let systemd_version = systemd_version()?;
-    	if systemd_version >= BOOTCTL_RANDOM_SEED_MIN_VERSION {
-        bootctl_args.extend(["--random-seed", "no"]);
-    	} else {
-        tracing::debug!(
-            "Skipping --random-seed: requires systemd >= {BOOTCTL_RANDOM_SEED_MIN_VERSION}, found {systemd_version}"
-        );
-    	}
-	}
-
+    if configopts.generic_image {
+        // `--random-seed` was only added to `bootctl install` in systemd 257.
+        let systemd_version = systemd_version()?;
+        if systemd_version >= BOOTCTL_RANDOM_SEED_MIN_VERSION {
+            bootctl_args.extend(["--random-seed", "no"]);
+        } else {
+            tracing::debug!(
+                "Skipping --random-seed: requires systemd >= {BOOTCTL_RANDOM_SEED_MIN_VERSION}, found {systemd_version}"
+            );
+        }
+    }
 
     Command::new("bootctl")
         .args(bootctl_args)
@@ -353,42 +354,7 @@ pub(crate) fn install_systemd_boot(
         // Capture stderr so bootctl error messages appear in our error chain.
         .run_capture_stderr()?;
 
-    if let Some(SecurebootKeys { dir, keys }) = autoenroll {
-        let esp_dir = prepared_root.open_esp_dir()?;
-        let keys_path = prepared_root
-            .root_path()
-            .join(prepared_root.esp_subdir)
-            .join(SYSTEMD_KEY_DIR);
-        create_dir_all(&keys_path).with_context(|| {
-            format!("Creating secureboot key directory {}", keys_path.display())
-        })?;
-
-        let keys_dir = esp_dir
-            .open_dir(SYSTEMD_KEY_DIR)
-            .with_context(|| format!("Opening {SYSTEMD_KEY_DIR}"))?;
-
-        for filename in keys.iter() {
-            // Each key lives in a subdirectory, e.g. "PK/PK.auth".
-            // Create the per-key subdirectory before copying the file into it.
-            if let Some(parent) = filename.parent() {
-                if !parent.as_str().is_empty() {
-                    keys_dir
-                        .create_dir_all(parent)
-                        .with_context(|| format!("Creating key subdirectory {parent}"))?;
-                }
-            }
-            dir.copy(filename, &keys_dir, filename)
-                .with_context(|| format!("Copying secure boot key {filename:?}"))?;
-            println!(
-                "Wrote Secure Boot key: {}/{}",
-                keys_path.display(),
-                filename.as_str()
-            );
-        }
-        if keys.is_empty() {
-            tracing::debug!("No Secure Boot keys provided for systemd-boot enrollment");
-        }
-    }
+    write_autoenroll_keys(prepared_root, autoenroll)?;
 
     // If the container image ships an initial systemd-boot configuration,
     // copy it verbatim onto the ESP, overwriting the one generated by bootctl
@@ -404,6 +370,56 @@ pub(crate) fn install_systemd_boot(
                 std::io::copy(&mut src, writer)
             })
             .with_context(|| format!("Writing to {SYSTEMD_LOADER_CONF_PATH}"))?;
+    }
+
+    Ok(())
+}
+
+/// Stage Secure Boot keys on the ESP for systemd-boot's setup-mode enrollment.
+///
+/// This is systemd-boot specific: the keys go in `loader/keys`, which only
+/// systemd-boot reads.
+#[context("Writing Secure Boot enrollment keys")]
+fn write_autoenroll_keys(
+    prepared_root: &MountedImageRoot,
+    autoenroll: Option<SecurebootKeys>,
+) -> Result<()> {
+    let Some(SecurebootKeys { dir, keys }) = autoenroll else {
+        return Ok(());
+    };
+
+    let esp_dir = prepared_root.open_esp_dir()?;
+    let keys_path = prepared_root
+        .root_path()
+        .join(prepared_root.esp_subdir)
+        .join(SYSTEMD_KEY_DIR);
+    create_dir_all(&keys_path)
+        .with_context(|| format!("Creating secureboot key directory {}", keys_path.display()))?;
+
+    let keys_dir = esp_dir
+        .open_dir(SYSTEMD_KEY_DIR)
+        .with_context(|| format!("Opening {SYSTEMD_KEY_DIR}"))?;
+
+    for filename in keys.iter() {
+        // Each key lives in a subdirectory, e.g. "PK/PK.auth".
+        // Create the per-key subdirectory before copying the file into it.
+        if let Some(parent) = filename.parent() {
+            if !parent.as_str().is_empty() {
+                keys_dir
+                    .create_dir_all(parent)
+                    .with_context(|| format!("Creating key subdirectory {parent}"))?;
+            }
+        }
+        dir.copy(filename, &keys_dir, filename)
+            .with_context(|| format!("Copying secure boot key {filename:?}"))?;
+        println!(
+            "Wrote Secure Boot key: {}/{}",
+            keys_path.display(),
+            filename.as_str()
+        );
+    }
+    if keys.is_empty() {
+        tracing::debug!("No Secure Boot keys provided for systemd-boot enrollment");
     }
 
     Ok(())
@@ -524,21 +540,73 @@ mod tests {
     use super::*;
 
     #[test]
-
-	fn test_bootupd_firmware_args() {
-    	let cases = [
-        (false, false, &["--update-firmware", "--auto"][..]),
-        (false, true, &["--auto"][..]),
-        (true, false, &[][..]),
-        (true, true, &[][..]),
-    ];
-    for (generic_image, skip_firmware, expected) in cases {
-        assert_eq!(
-            bootupd_firmware_args(generic_image, skip_firmware),
-            expected,
-            "generic_image={generic_image} skip_firmware={skip_firmware}"
-        );
+    fn test_bootupd_firmware_args() {
+        let cases = [
+            (false, false, &["--update-firmware", "--auto"][..]),
+            (false, true, &["--auto"][..]),
+            (true, false, &[][..]),
+            (true, true, &[][..]),
+        ];
+        for (generic_image, skip_firmware, expected) in cases {
+            assert_eq!(
+                bootupd_firmware_args(generic_image, skip_firmware),
+                expected,
+                "generic_image={generic_image} skip_firmware={skip_firmware}"
+            );
+        }
     }
-}
 
+    #[test]
+    fn test_help_advertises_flag() {
+        // Excerpted from `bootupctl backend install --help` of a recent and
+        // an old release.
+        const NEW: &str = "      --filesystem <FILESYSTEM>\n      --bootloader <BOOTLOADER>\n";
+        const OLD: &str = "      --device <DEVICE>\n";
+        let cases = [
+            (NEW, "--filesystem", true),
+            (NEW, "--bootloader", true),
+            (OLD, "--filesystem", false),
+            (OLD, "--bootloader", false),
+            // An option rendered with a short form still counts.
+            ("  -f, --filesystem <FS>\n", "--filesystem", true),
+            // A flag must not match a longer one that starts with it.
+            ("      --bootloader <B>\n", "--boot", false),
+            // Nor a mention inside another option's description.
+            (
+                "      --device <D>  ignored when --filesystem is given\n",
+                "--filesystem",
+                false,
+            ),
+        ];
+        for (help, flag, expected) in cases {
+            assert_eq!(
+                help_advertises_flag(help, flag),
+                expected,
+                "{flag} in {help:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_systemd_version() {
+        // The first line of `bootctl --version`. the trailing feature line is ignored.
+        let cases = [
+            ("systemd 259 (259.5-0ubuntu3)", 259),
+            ("systemd 257 (257-26.el10-g1d19ad5)", 257),
+            ("systemd 255 (255.4-1ubuntu8.16)", 255),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                parse_systemd_version(input).unwrap(),
+                expected,
+                "input: {input:?}"
+            );
+        }
+        for bad in ["", "systemd", "not a version string"] {
+            assert!(
+                parse_systemd_version(bad).is_err(),
+                "should reject: {bad:?}"
+            );
+        }
+    }
 }

@@ -1116,10 +1116,6 @@ fn resolve_runtime_bins<'a>(podman: &'a str, skopeo: &'a str) -> Vec<&'a str> {
     bins
 }
 
-fn resolved_runtime_bins() -> Vec<&'static str> {
-    resolve_runtime_bins(bootc_utils::podman_bin(), bootc_utils::skopeo_bin())
-}
-
 #[distributed_slice(LINTS)]
 static LINT_RUNTIME_DEPS: Lint = Lint::new_warning(
     "runtime-deps",
@@ -1127,7 +1123,8 @@ static LINT_RUNTIME_DEPS: Lint = Lint::new_warning(
 Check that required runtime dependencies are present in the image. The ostree
 command is not required for images that ship
 /usr/lib/composefs/setup-root-conf.toml and no ostree prepare-root.conf, unless
-they embed an ostree repository.
+they embed an ostree repository. The podman command is required only for images
+with logically bound images.
 "#},
     check_runtime_deps,
 );
@@ -1147,17 +1144,34 @@ fn requires_ostree_command(root: &Dir) -> Result<bool> {
 }
 
 fn check_runtime_deps(root: &Dir, _config: &LintExecutionConfig) -> LintResult {
+    check_runtime_bins(root, bootc_utils::podman_bin(), bootc_utils::skopeo_bin())
+}
+
+/// `podman` and `skopeo` name the executables that bootc runs as those tools.
+/// When both name one executable, that executable fetches every image, so the
+/// lint requires it for every image.
+fn check_runtime_bins(root: &Dir, podman: &str, skopeo: &str) -> LintResult {
     let mut missing = Vec::new();
-    for bin in resolved_runtime_bins() {
+    for bin in resolve_runtime_bins(podman, skopeo) {
         if crate::utils::have_executable_in_root(root, bin)? {
             continue;
         }
         // A failed lookup must not hide the results of the other lints
-        let required = bin != "ostree"
-            || requires_ostree_command(root).unwrap_or_else(|e| {
+        let required = if bin == "ostree" {
+            requires_ostree_command(root).unwrap_or_else(|e| {
                 tracing::debug!("Assuming that the image needs ostree: {e:#}");
                 true
-            });
+            })
+        } else if bin == podman && bin != skopeo {
+            crate::boundimage::query_bound_images(root)
+                .map(|images| !images.is_empty())
+                .unwrap_or_else(|e| {
+                    tracing::debug!("Assuming that the image needs podman: {e:#}");
+                    true
+                })
+        } else {
+            true
+        };
         if !required {
             continue;
         }
@@ -1217,6 +1231,10 @@ mod tests {
         }
 
         Ok(root)
+    }
+
+    fn resolved_runtime_bins() -> Vec<&'static str> {
+        resolve_runtime_bins(bootc_utils::podman_bin(), bootc_utils::skopeo_bin())
     }
 
     fn add_runtime_bin(root: &Dir, bin: &str) -> Result<()> {
@@ -2053,6 +2071,14 @@ mod tests {
     fn test_runtime_deps() -> Result<()> {
         let root = &fixture()?;
         let config = &LintExecutionConfig::default();
+        let bound_image = format!("{}/foo.image", crate::boundimage::BOUND_IMAGE_DIR);
+        root.create_dir_all(crate::boundimage::BOUND_IMAGE_DIR)?;
+        root.create_dir_all("usr/share/containers/systemd")?;
+        root.write(
+            "usr/share/containers/systemd/foo.image",
+            "[Image]\nImage=quay.io/example/foo:latest\n",
+        )?;
+        root.symlink_contents("/usr/share/containers/systemd/foo.image", &bound_image)?;
 
         let bins = resolved_runtime_bins();
         let err = check_runtime_deps(root, config)?.unwrap_err();
@@ -2072,6 +2098,17 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!("Missing required runtime dependencies: {podman}")
+        );
+
+        // Without bound images, bootc never runs podman
+        root.remove_file(&bound_image)?;
+        check_runtime_deps(root, config)??;
+
+        // One executable that serves as both podman and skopeo stays required
+        let err = check_runtime_bins(root, "dtool", "dtool")?.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Missing required runtime dependencies: dtool"
         );
 
         assert_eq!(
