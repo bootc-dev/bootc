@@ -37,6 +37,9 @@ const FIELD_SKIP_IF_OSTREE: &str = "skip_if_ostree";
 const PACKIT_SKIP_IF_OSTREE_REASON: &str =
     "This test requires composefs, which is unavailable in Packit's OSTree environment";
 
+/// tmt's exit code when every test it ran reported the "skip" result
+const TMT_EXIT_ALL_TESTS_SKIPPED: i32 = 4;
+
 // Rust tests are subcommands of the tests-integration binary, one per module
 const RUST_TESTS_DIR: &str = "crates/tests-integration/src/booted";
 const RUST_TESTS_COMMAND: &str = "bootc-integration-tests booted";
@@ -570,6 +573,8 @@ pub(crate) fn run_tmt(sh: &Shell, args: &RunTmtArgs) -> Result<()> {
     // Track overall success/failure
     let mut all_passed = true;
     let mut test_results: Vec<(String, bool, Option<String>)> = Vec::new();
+    // Plans whose tests all reported tmt's "skip" result; they don't fail
+    let mut skipped_plans = Vec::new();
 
     // Environment variables to pass to tmt (in addition to args.env)
     let mut tmt_env_vars = Vec::new();
@@ -815,11 +820,25 @@ pub(crate) fn run_tmt(sh: &Shell, args: &RunTmtArgs) -> Result<()> {
             .chain(args.env.iter().map(|v| v.as_str()))
             .chain(tmt_env_vars.iter().map(|v| v.as_str()))
             .flat_map(|v| ["--environment", v]);
-        let test_result = cmd!(
+        let tmt_run = cmd!(
             sh,
             "tmt {context...} run --id {run_id} --all {env...} provision {how...} --port {ssh_port_str} --key {key_path} plan --name {plan}"
-        )
-        .run();
+        );
+        eprintln!("$ {tmt_run}");
+        // Not xshell's run(), which hides the exit code: tmt has one for
+        // "every test was skipped".
+        let test_result = std::process::Command::from(tmt_run)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .context("Running tmt")
+            .and_then(|status| match status.code() {
+                Some(0) => Ok(()),
+                Some(TMT_EXIT_ALL_TESTS_SKIPPED) => {
+                    skipped_plans.push(plan.to_string());
+                    Ok(())
+                }
+                _ => Err(anyhow::anyhow!("tmt failed with {status}")),
+            });
 
         // Log disk usage after each test run to help diagnose "no space left on device" failures
         println!("Disk usage after plan {}:", plan);
@@ -870,7 +889,13 @@ pub(crate) fn run_tmt(sh: &Shell, args: &RunTmtArgs) -> Result<()> {
     println!("Test Summary");
     println!("========================================");
     for (plan, passed, _) in &test_results {
-        let status = if *passed { "PASSED" } else { "FAILED" };
+        let status = if skipped_plans.contains(plan) {
+            "SKIPPED"
+        } else if *passed {
+            "PASSED"
+        } else {
+            "FAILED"
+        };
         println!("{}: {}", plan, status);
     }
     println!("========================================\n");
