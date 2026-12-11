@@ -2020,12 +2020,12 @@ async fn prepare_install(
     // Read efivars to get the bootloader
     // Only if the operation is to replace the existing installation
     let host_bootloader = match replace_mode {
-        Some(..) => {
+        Some(..) if composefs_options.composefs_backend => {
             let host_bootloader = get_bootloader().context("Determining existing bootloader")?;
             println!("Detected bootloader on host: {host_bootloader}");
             Some(host_bootloader)
         }
-        None => None,
+        _ => None,
     };
 
     // Now, deal with SELinux state.
@@ -2157,26 +2157,29 @@ impl PostFetchState {
         // already nuked the boot or ESP so we should try our best to figure
         // out what to install
         let detected_bootloader = match state.host_bootloader {
-            Some(b) => match b {
-                Bootloader::Grub | Bootloader::GrubCC => {
-                    if crate::bootloader::supports_bootupd(d)? {
-                        b
-                    } else {
-                        Bootloader::Systemd
+            // If --bootloader is passed as cli arg, use that
+            Some(b) if state.config_opts.bootloader.is_none() && image_bootloader.is_none() => {
+                match b {
+                    Bootloader::Grub | Bootloader::GrubCC => {
+                        if crate::bootloader::supports_bootupd(d)? {
+                            b
+                        } else {
+                            Bootloader::Systemd
+                        }
                     }
+                    Bootloader::Systemd => match utils::have_executable("bootctl") {
+                        Ok(true) => Bootloader::Systemd,
+                        Ok(false) | Err(_) => {
+                            println!("Could not find bootctl, defaulting to Grub");
+                            Bootloader::Grub
+                        }
+                    },
+                    Bootloader::Ukiboot => Bootloader::Ukiboot,
+                    Bootloader::None => Bootloader::None,
                 }
-                Bootloader::Systemd => match utils::have_executable("bootctl") {
-                    Ok(true) => Bootloader::Systemd,
-                    Ok(false) | Err(_) => {
-                        println!("Could not find bootctl, defaulting to Grub");
-                        Bootloader::Grub
-                    }
-                },
-                Bootloader::Ukiboot => Bootloader::Ukiboot,
-                Bootloader::None => Bootloader::None,
-            },
+            }
 
-            None => detected_bootloader,
+            _ => detected_bootloader,
         };
 
         println!("Bootloader: {detected_bootloader}");
