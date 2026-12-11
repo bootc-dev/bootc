@@ -33,7 +33,7 @@ use crate::{
     },
     spec::{BootEntry, BootOrder, BootloaderKind, Host, HostSpec, ImageStatus},
     store::Storage,
-    utils::{EfiError, read_uefi_var},
+    utils::{EfiError, read_uefi_var, read_uefi_var_byte},
 };
 
 use std::str::FromStr;
@@ -675,6 +675,17 @@ pub(crate) fn image_status_from_origin(
     }))
 }
 
+const SECURE_BOOT_EFIVAR: &str = "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
+
+#[context("Checking secure boot status")]
+fn secure_boot_status() -> Result<bool> {
+    match read_uefi_var_byte(SECURE_BOOT_EFIVAR) {
+        Ok(v) => Ok(v == 1),
+        Err(EfiError::SystemNotUEFI) | Err(EfiError::MissingVar) => Ok(false),
+        Err(e) => anyhow::bail!("Reading {SECURE_BOOT_EFIVAR}: {e:?}"),
+    }
+}
+
 #[context("Getting composefs deployment metadata")]
 fn boot_entry_from_composefs_deployment(
     storage: &Storage,
@@ -691,6 +702,7 @@ fn boot_entry_from_composefs_deployment(
     };
 
     let boot_digest = origin.get::<String>(ORIGIN_KEY_BOOT, ORIGIN_KEY_BOOT_DIGEST);
+    let secure_boot = secure_boot_status()?;
 
     let e = BootEntry {
         image,
@@ -706,6 +718,8 @@ fn boot_entry_from_composefs_deployment(
             bootloader,
             boot_digest,
             missing_verity_allowed,
+            secure_boot: Some(secure_boot),
+            sealed: Some(secure_boot && !missing_verity_allowed && boot_type == BootType::Uki),
         }),
         soft_reboot_capable: false,
     };
