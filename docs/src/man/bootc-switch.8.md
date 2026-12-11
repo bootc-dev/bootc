@@ -38,8 +38,7 @@ target reference does not allow switching to content with the same fs-verity
 digest as an existing deployment.
 
 `--target-imgref` cannot be combined with `--from-downloaded`, `--mutate-in-place`,
-or `--from-delta`. On composefs, it also cannot be combined with
-`--enforce-container-sigpolicy`.
+or `--from-delta`.
 
 ## Applying Changes
 

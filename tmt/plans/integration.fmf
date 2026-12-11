@@ -527,6 +527,13 @@ execute:
     because: these tests require features only available in image mode
   extra-fixme_skip_if_composefs: true
 
+/plan-72-switch-enforce-sigpolicy:
+  summary: Switch with --enforce-container-sigpolicy records and enforces the policy
+  discover:
+    how: fmf
+    test:
+      - /tmt/tests/tests/test-72-switch-enforce-sigpolicy
+
 /plan-73-upgrade-without-podman:
   summary: Verify upgrade and switch on an image without podman or bound images
   discover:

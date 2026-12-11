@@ -3,6 +3,7 @@ use fn_error_context::context;
 
 use crate::{
     bootc_composefs::{
+        repo::check_host_sigverify,
         status::get_composefs_status,
         update::{
             DoUpgradeOpts, UpdateAction, apply_upgrade_from_downloaded,
@@ -48,15 +49,9 @@ pub(crate) async fn switch_composefs(
         return apply_upgrade_from_downloaded(storage, booted_cfs, &host, &do_upgrade_opts).await;
     }
 
-    if opts.target_imgref.is_some() && opts.enforce_container_sigpolicy {
-        // Parsing a signed reference does not enforce its policy in the composefs pull path.
-        anyhow::bail!(
-            "--target-imgref with --enforce-container-sigpolicy is not supported by the composefs backend"
-        );
-    }
-
     let source = imgref_for_switch(&opts)?;
     let target = target_imgref_for_switch(&opts)?;
+    check_host_sigverify(&source, delta.is_some())?;
     let origin = target.as_ref().unwrap_or(&source);
     if let Some(delta) = delta.as_ref() {
         delta.validate_image_reference(&source)?;

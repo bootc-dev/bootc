@@ -699,6 +699,31 @@ fn normalize_root_dirmeta(root: &Dir, should_fchown: bool) -> Result<()> {
     apply_dirmeta(rootfd, &metadata, should_fchown).context("applying /usr metadata to root")
 }
 
+/// Refuses a signature source that an import of `imgref` cannot enforce. containers-policy.json under
+/// `root` applies only when `fetch` pulls the image, and only under a default other than
+/// `insecureAcceptAnything`. `verify_layers` refuses an ostree remote, which verifies only the commit.
+pub fn check_sigverify(
+    imgref: &OstreeImageReference,
+    root: &Dir,
+    fetch: bool,
+    verify_layers: bool,
+) -> Result<()> {
+    match &imgref.sigverify {
+        SignatureSource::ContainerPolicy if !fetch => Err(anyhow!(
+            "Cannot verify {imgref} against containers-policy.json without fetching it; refusing usage"
+        )),
+        SignatureSource::ContainerPolicy if skopeo::container_policy_is_default_insecure(root)? => {
+            Err(anyhow!(
+                "containers-policy.json specifies a default of `insecureAcceptAnything`; refusing usage"
+            ))
+        }
+        SignatureSource::OstreeRemote(_) if verify_layers => Err(anyhow!(
+            "Cannot currently verify layered containers via ostree remote"
+        )),
+        _ => Ok(()),
+    }
+}
+
 impl ImageImporter {
     /// The metadata key used in ostree commit metadata to serialize
     const CACHED_KEY_MANIFEST_DIGEST: &'static str = "ostree-ext.cached.manifest-digest";
@@ -1058,23 +1083,6 @@ impl ImageImporter {
         Ok(Box::new(imp))
     }
 
-    /// Verify that our signature source is usable at all.
-    fn check_sigverify(&self, verify_layers: bool) -> Result<()> {
-        match &self.imgref.sigverify {
-            SignatureSource::ContainerPolicy
-                if skopeo::container_policy_is_default_insecure(&self.root)? =>
-            {
-                Err(anyhow!(
-                    "containers-policy.json specifies a default of `insecureAcceptAnything`; refusing usage"
-                ))
-            }
-            SignatureSource::OstreeRemote(_) if verify_layers => Err(anyhow!(
-                "Cannot currently verify layered containers via ostree remote"
-            )),
-            _ => Ok(()),
-        }
-    }
-
     /// Compare a target manifest against any previous import of the same image
     /// reference.
     fn diff_previous_state(
@@ -1123,12 +1131,7 @@ impl ImageImporter {
         config: ImageConfiguration,
         layer_source: Box<dyn LayerSource>,
     ) -> Result<PrepareResult> {
-        if matches!(self.imgref.sigverify, SignatureSource::ContainerPolicy) {
-            anyhow::bail!(
-                "Cannot verify {} against containers-policy.json without fetching it; refusing usage",
-                self.imgref,
-            );
-        }
+        check_sigverify(&self.imgref, &self.root, false, false)?;
 
         // We have no proxy to fetch anything with, so make sure we do not leave
         // a skopeo process behind if the caller made one anyway.
@@ -1180,7 +1183,7 @@ impl ImageImporter {
     /// Determine if there is a new manifest, and if so return its digest.
     #[context("Fetching manifest")]
     pub(crate) async fn prepare_internal(&mut self, verify_layers: bool) -> Result<PrepareResult> {
-        self.check_sigverify(verify_layers)?;
+        check_sigverify(&self.imgref, &self.root, true, verify_layers)?;
 
         // Check if we have an image already pulled
         let previous_state = try_query_image(&self.repo, &self.imgref.imgref)?;
@@ -1265,7 +1268,7 @@ impl ImageImporter {
         write_refs: bool,
     ) -> Result<()> {
         tracing::debug!("Fetching base");
-        self.check_sigverify(false)?;
+        check_sigverify(&self.imgref, &self.root, true, false)?;
         let remote = match &self.imgref.sigverify {
             SignatureSource::OstreeRemote(remote) => Some(remote.clone()),
             SignatureSource::ContainerPolicy | SignatureSource::ContainerPolicyAllowInsecure => {
@@ -2686,6 +2689,62 @@ mod tests {
             ref_for_layer(&d).unwrap(),
             "ostree/container/blob/sha256_3A_2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
         );
+    }
+
+    #[test]
+    fn test_check_sigverify() -> Result<()> {
+        use crate::container::skopeo::tests::{DEFAULT_POLICY, REASONABLY_LOCKED_DOWN};
+        let cases = [
+            ("ostree-unverified-image", DEFAULT_POLICY, true, false, None),
+            (
+                "ostree-image-signed",
+                REASONABLY_LOCKED_DOWN,
+                true,
+                false,
+                None,
+            ),
+            (
+                "ostree-image-signed",
+                DEFAULT_POLICY,
+                true,
+                false,
+                Some("insecureAcceptAnything"),
+            ),
+            (
+                "ostree-image-signed",
+                REASONABLY_LOCKED_DOWN,
+                false,
+                false,
+                Some("without fetching"),
+            ),
+            (
+                "ostree-remote-image:fedora",
+                REASONABLY_LOCKED_DOWN,
+                true,
+                false,
+                None,
+            ),
+            (
+                "ostree-remote-image:fedora",
+                REASONABLY_LOCKED_DOWN,
+                true,
+                true,
+                Some("ostree remote"),
+            ),
+        ];
+        for (sigverify, policy, fetch, verify_layers, expected_error) in cases {
+            let td = cap_tempfile::TempDir::new(cap_std::ambient_authority())?;
+            td.create_dir_all("etc/containers")?;
+            td.write("etc/containers/policy.json", policy)?;
+            let imgref: OstreeImageReference =
+                format!("{sigverify}:docker://quay.io/example/os:latest").parse()?;
+            let result = check_sigverify(&imgref, &td, fetch, verify_layers);
+            match expected_error {
+                None => result?,
+                Some(text) => assert!(format!("{:#}", result.unwrap_err()).contains(text)),
+            }
+        }
+        Ok(())
     }
 
     #[test]
