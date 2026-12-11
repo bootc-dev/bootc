@@ -463,6 +463,9 @@ pub(crate) async fn prune_container_store(sysroot: &Storage) -> Result<()> {
             host_roots.insert(image.image.image);
         }
     }
+    // Images applied live via `bootc apply-live bound-images` must survive
+    // even if the deployment they came from is discarded before reboot.
+    bound_roots.extend(crate::applylive::protected_images_from_host()?);
     let host_roots = host_roots.iter().map(String::as_str).collect();
     let bound_roots = bound_roots.iter().map(String::as_str).collect();
     let pruned = imgstore
