@@ -146,13 +146,14 @@ libostree: $(libostree_build)/config.status
 
 # This only runs once: to change the options, delete $(libostree_build). The
 # composefs backend doesn't use the disabled features; the ostree backend needs
-# some of them.
+# some of them. Checksums use glib, because with the headers of OpenSSL 3.4 or
+# later, libostree needs symbols that older distributions don't have.
 $(libostree_build)/config.status: | $(libostree_submodules)
 	mkdir -p $(libostree_build)
 	cp -a $(libostree_src)/. $(libostree_build)
 	cd $(libostree_build) && NOCONFIGURE=1 ./autogen.sh
 	cd $(libostree_build) && ./configure --prefix=$(prefix) --sysconfdir=/etc \
-		--with-selinux --with-libmount --with-crypto=openssl \
+		--with-selinux --with-libmount --with-crypto=glib \
 		--without-curl --without-soup --without-soup3 --without-gpgme --without-avahi \
 		--without-libarchive --without-composefs --without-libsystemd \
 		--disable-rofiles-fuse --disable-man
