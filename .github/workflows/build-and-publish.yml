@@ -64,3 +64,35 @@ jobs:
           fi
           podman tag localhost/bootc ${{ env.DEV_IMAGE }}:${TAG}
           podman push ${{ env.DEV_IMAGE }}:${TAG}
+
+  # Build the binaries that bundle libostree, and run them on distributions that
+  # don't package bootc. They are kept as workflow artifacts.
+  release-binaries:
+    # On forks, only when asked
+    if: github.repository == 'bootc-dev/bootc' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Bootc Ubuntu Setup
+        uses: bootc-dev/actions/bootc-ubuntu-setup@main
+      - name: Build release binaries
+        run: just build-release-binaries
+      - name: Upload release binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-binaries-${{ matrix.arch }}
+          path: target/release-binaries/*.tar.zst
+      - name: Run them on other distributions
+        run: just test-release-binaries
