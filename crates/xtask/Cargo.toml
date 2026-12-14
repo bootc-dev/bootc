@@ -33,7 +33,7 @@ pulldown-cmark = "0.13"
 rand = "0.10"
 serde_yaml = "0.9"
 tar = "0.4"
-itertools = "0.15.0"
+itertools = "0.16.0"
 
 [lints]
 workspace = true
