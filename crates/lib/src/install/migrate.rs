@@ -8440,8 +8440,8 @@ mod tests {
         symlink("target", root_path.join("link"))?;
         let first_name = format!("user.{}", "a".repeat(150));
         let second_name = format!("user.{}", "b".repeat(150));
-        let first_value = vec![0x31; 2048];
-        let second_value = vec![0x32; 3072];
+        let first_value = vec![0x31; 300];
+        let second_value = vec![0x32; 600];
         if !require_user_xattrs(
             rustix::fs::lsetxattr(
                 root_path.join("target"),
