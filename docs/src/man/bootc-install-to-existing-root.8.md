@@ -57,12 +57,14 @@ configuration files:
 2. **After rebooting**: Migrating configuration from the old system to the new system
 
 By default, the old host `/etc` is not migrated into the new deployment. The
-ostree-only `--merge-etc` option reconciles it before the first reboot. Image-only
-paths remain and host-only paths are added. For ordinary differing same-path leaves,
-the complete host entry wins and the displaced image leaf is saved in an adjacent
-`<filename>.bootc_<sha256>` backup. Top-level `/etc/passwd`, `group`, `shadow`, and
-`gshadow` are merged by record: image-only records remain, host-only records are
-added, and same-name host records win. Matching `passwd` names must have equal
+ostree-only `--merge-etc` option reconciles it before the first reboot. The image
+is authoritative for the paths it provides: image-only paths remain, and where a
+path exists on both sides and differs, the image's entry is used. Existing paths
+the image does not provide are preserved as local modifications. Top-level
+`/etc/passwd`, `group`, `shadow`, and `gshadow` are merged by record: image-only
+records remain, host-only records are added, and same-name host records win;
+an image account file displaced by a merge is saved in an adjacent
+`<filename>.bootc_<sha256>` backup. Matching `passwd` names must have equal
 UID/GID and matching `group` names equal GID; otherwise the merge fails. Shared
 directory metadata remains image-owned.
 Regular-file backups retain only owner read/write permission bits (at most mode
@@ -70,13 +72,16 @@ Regular-file backups retain only owner read/write permission bits (at most mode
 group/world and set-id/sticky bits are removed. The digest covers regular-file
 contents or, for a symlink, the raw link-target bytes.
 
-The merge assumes the conversion is intended to preserve the functionality of
-the existing package-mode system; the existing host `/etc` therefore wins the
-conflicts the merge can reconcile. For the smoothest conversion, use a first
-image that closely mirrors the existing package-mode system, built with a tool
-or manually, so the initial merge has little to reconcile. After that first
-installation, upgrades follow the usual bootc `/etc` merge semantics for image
-upgrades.
+Before installation proceeds, the reconciliation plan is printed for acceptance:
+the paths the image will overwrite and the existing paths preserved as local
+modifications, with the full plan recorded in the audit report. Press enter to
+continue or press Ctrl-D to cancel; interrupting the process (Ctrl-C) aborts
+without writing the audit report. `--acknowledge-destructive` bypasses the prompt;
+a non-interactive invocation without it fails instead of proceeding silently.
+Include any required changes to image-provided configuration in the image itself.
+Image-provided paths always follow the image, including on later upgrades;
+preserved paths persist like any local `/etc` change, and a later image that
+starts shipping a preserved path does not reclaim it.
 
 The immutable source image includes both its root `/etc` and `/usr/etc` trees:
 `/usr/etc` wins overlapping leaves and supplies metadata for shared directories,
@@ -95,8 +100,9 @@ image without that file.
 `--merge-etc-report` writes a versioned JSON audit report with the outcome, phase,
 reconciliation state, stable status and conflict codes, source image manifest digest
 (`source_digest`), and categorized path/action records. Schema version 3 separates
-intended actions in `plan` from successfully applied actions in `completed`; completed
-actions remain empty unless reconciliation commits. `reconciliation_state` is
+intended actions in `plan` from successfully applied actions in `completed`; paths
+the image overwrites appear only in the plan, and completed actions remain empty
+unless reconciliation commits. `reconciliation_state` is
 `not_started`, `committed`, `rolled_back`, or `rollback_incomplete`. The report
 excludes file contents, account records, per-file hashes, symlink targets, and raw
 error messages. Preflight conflicts include safe paths and codes when known; other
@@ -127,10 +133,10 @@ the containing directory after namespace changes. This is not a crash-atomic
 multi-path transaction: a power loss can leave hidden `.bootc-etc-*` staging or
 undo entries in the deployment's `/etc` (symlink metadata cannot be synced via a
 file descriptor). After interruption, back up the affected `/etc` and inspect
-the report and each artifact alongside its visible path and any
-`<filename>.bootc_<sha256>` sidecar. An `.stage.*` entry can be the displaced image
-file from an exchange; `.backup.*` can be an unpublished sidecar, and
-`.directory.*` is a temporary directory. Do not broadly delete `.bootc-etc-*`
+the report and each artifact alongside its visible path and any account-file
+`<filename>.bootc_<sha256>` sidecar. A `.stage.*` entry can be a staged output
+awaiting publication; `.backup.*` can be an unpublished account-file sidecar,
+and `.directory.*` is a temporary directory. Do not broadly delete `.bootc-etc-*`
 entries. Remove one only after confirming it is redundant or empty and preserving
 any displaced data; if its role is ambiguous, leave it in place and seek help
 before retrying or cleaning up.

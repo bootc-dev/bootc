@@ -302,29 +302,28 @@ for its usage, exclusions, configuration, and limitations.
 
 The OSTree-only `--merge-etc` option requires alongside replacement mode and
 reconciles the existing package-mode system's `/etc` with the image before the
-first reboot. The reconciliation assumes the conversion is intended to preserve
-the functionality of the existing package-mode system, so where the two sides
-disagree and the merge can reconcile them, the existing system's configuration
-wins. At a high level, each path is handled as follows:
+first reboot. The image is authoritative for the paths it provides; existing
+paths the image does not provide are preserved as local modifications. At a
+high level, each path is handled as follows:
 
 ```mermaid
 flowchart TD
     A[Image configuration: /usr/etc plus image /etc fallback] --> C{Compare each path}
     B[Existing package-mode system's /etc] --> C
     C -->|Non-account path: image only| D[Keep the image entry]
-    C -->|Non-account path: host only| E[Add the host entry]
+    C -->|Non-account path: host only| E[Keep the host entry as a local modification]
     C -->|Non-account file or symlink: identical| F[Keep the entry]
-    C -->|Non-account file or symlink: different| G[Use the host entry; preserve the image entry as a backup]
+    C -->|Non-account file or symlink: different| G[Use the image entry]
     C -->|Top-level passwd, group, shadow, or gshadow| H[Merge records instead of choosing a whole file]
     H --> I[Keep image-only; add host-only; same-name host records win]
     I --> J[passwd UID/GID and group GID must match; otherwise merge fails]
 ```
 
-For non-account paths, host-only entries are added and image-only entries remain;
-host absence does not delete image content. Identical entries stay unchanged. If a
-regular file or symlink differs, the host entry wins and the image entry is kept as
-`<name>.bootc_<sha256>`. Shared directories merge their children and retain image
-metadata.
+For non-account paths, existing entries the image does not provide are kept as
+local modifications, and image-only entries remain. Where a path exists on both
+sides and differs, the image's entry is used; the overwritten host paths are
+reported in the acceptance prompt and the audit plan. Shared directories merge
+their children and retain image metadata.
 
 The top-level `/etc/passwd`, `group`, `shadow`, and `gshadow` files merge by record.
 Image-only records remain and host-only records are added. Same-name host records
@@ -340,12 +339,16 @@ and alongside mode and does not support `--source-imgref`. Existing image or hos
 when root SSH keys are configured. These conflicts are fatal during preflight, before
 boot changes.
 
-Because the existing system's configuration is favored in the merge, the
-recommended first conversion uses an image that closely mirrors the existing
-package-mode system, built with a tool or by hand, so the initial merge has
-little to reconcile. After that first installation, the system upgrades like
-any bootc system: local `/etc` changes are preserved while new image defaults
-are adopted.
+Before installation proceeds, the plan is printed for acceptance: the paths the
+image will overwrite and the existing paths preserved as local modifications,
+with the full plan recorded in the audit report. Press enter to continue or
+Ctrl-D to cancel; interrupting the process (Ctrl-C) aborts without writing the
+audit report. `--acknowledge-destructive` bypasses the prompt; a non-interactive
+invocation without it fails instead of proceeding silently. Include any required
+changes to image-provided configuration in the image itself. Because
+image-provided paths always follow the image, later
+upgrades update them; preserved paths persist like any local `/etc` change, and a
+later image that starts shipping a preserved path does not reclaim it.
 
 **Known limitations:** A host `/etc/fstab` conflict requires recording and
 recreating its non-boot mounts before removing the old file and retrying; an image
@@ -355,8 +358,8 @@ the merge fail.
 
 An audit report and count summary are written by default; `--merge-etc-report PATH`
 overrides the report location. Version 3 separates the preflight `plan` from
-`completed` actions. `reconciliation_state` is `not_started`, `committed`,
-`rolled_back`, or `rollback_incomplete`.
+`completed` actions; overwritten paths appear only in the plan. `reconciliation_state`
+is `not_started`, `committed`, `rolled_back`, or `rollback_incomplete`.
 The final summary prints the report path and its `scope`; the JSON report contains
 the same scope and safe path/action codes, but no file contents, account records,
 per-file hashes, symlink targets, or raw errors. Malformed or oversized active image
