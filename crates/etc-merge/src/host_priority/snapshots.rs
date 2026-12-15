@@ -166,6 +166,25 @@ pub fn host_priority_entry_snapshot(
     }
 }
 
+/// Return the metadata snapshot for the `/etc` root directory itself.
+pub fn host_priority_root_snapshot(tree: &FileSystem<CustomMetadata>) -> HostPriorityEntrySnapshot {
+    HostPriorityEntrySnapshot {
+        mode: tree.root.stat.st_mode,
+        uid: tree.root.stat.st_uid,
+        gid: tree.root.stat.st_gid,
+        xattrs: tree
+            .root
+            .stat
+            .xattrs
+            .iter()
+            .map(|(name, value)| (name.to_os_string(), value.to_vec()))
+            .collect(),
+        content_sha256: None,
+        verity: None,
+        symlink_target: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;

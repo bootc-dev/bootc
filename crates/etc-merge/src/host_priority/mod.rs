@@ -24,7 +24,7 @@ mod tests;
 
 pub use snapshots::{
     HostPriorityEntrySnapshot, HostPriorityTreeFingerprint, host_priority_entry_snapshot,
-    host_priority_tree_fingerprint,
+    host_priority_root_snapshot, host_priority_tree_fingerprint,
 };
 
 use accounts::{collect_account_path_conflicts, collect_account_paths, is_account_path};
@@ -44,12 +44,13 @@ pub struct UnsupportedInodeType {
 
 /// A host-priority reconciliation plan for `install to-existing-root --merge-etc`.
 ///
-/// Image-only paths are not part of the plan. Shared directories are traversed
-/// without comparing their metadata, leaving image directory metadata intact.
+/// Image-only paths are not part of the plan. Shared directory metadata is
+/// reported when that directory receives a carried host-only addition.
 #[derive(Debug)]
 pub struct HostPriorityReconciliationPlan {
     added: Vec<PathBuf>,
     overwritten: Vec<PathBuf>,
+    host_metadata_directories: Vec<PathBuf>,
     account_paths: Vec<PathBuf>,
     unmergable_paths: Vec<UnmergablePaths>,
 }
@@ -98,6 +99,12 @@ impl LayeredHostPriorityReconciliationPlan {
         self.plan.overwritten_paths()
     }
 
+    /// Shared directories that contain carried additions and whose host
+    /// metadata differs from the image metadata.
+    pub fn host_metadata_directories(&self) -> &[PathBuf] {
+        self.plan.host_metadata_directories()
+    }
+
     pub fn account_paths(&self) -> &[PathBuf] {
         self.plan.account_paths()
     }
@@ -120,6 +127,12 @@ impl HostPriorityReconciliationPlan {
     /// Non-account paths where differing host content is overwritten by the image.
     pub fn overwritten_paths(&self) -> &[PathBuf] {
         &self.overwritten
+    }
+
+    /// Shared directories that contain carried additions and whose host
+    /// metadata differs from the image metadata.
+    pub fn host_metadata_directories(&self) -> &[PathBuf] {
+        &self.host_metadata_directories
     }
 
     /// Top-level account files reserved for handling by `bootc-sysusers`.
@@ -412,8 +425,9 @@ fn recurse_host_priority_dir(
 ///
 /// Host-only paths are additions, differing same-path leaves are reported as
 /// overwritten by the image, and identical leaves are unchanged. Image-only
-/// paths remain untouched. Directory metadata is intentionally ignored so the
-/// image's shared-directory metadata wins. Top-level account files are
+/// paths remain untouched. Shared directories receiving carried additions are
+/// reported when their host metadata differs from the image's. Top-level
+/// account files are
 /// returned separately for `bootc-sysusers` rather than being added or
 /// replaced here. Unsupported inode types encountered by
 /// [`traverse_etc_host_priority`] fail there with a path-specific error before
@@ -425,6 +439,7 @@ pub fn plan_host_priority_reconciliation(
     let mut plan = HostPriorityReconciliationPlan {
         added: vec![],
         overwritten: vec![],
+        host_metadata_directories: vec![],
         account_paths: collect_account_paths(&image_etc_files.root, &host_etc_files.root),
         unmergable_paths: vec![],
     };
@@ -453,8 +468,73 @@ pub fn plan_host_priority_reconciliation(
         PathBuf::new(),
         &mut plan,
     );
+    collect_host_metadata_directories(
+        Some(&image_etc_files.root),
+        &host_etc_files.root,
+        PathBuf::new(),
+        &plan.added,
+        &mut plan.host_metadata_directories,
+    );
 
     Ok(plan)
+}
+
+fn collect_host_metadata_directories(
+    image: Option<&Directory<CustomMetadata>>,
+    host: &Directory<CustomMetadata>,
+    mut path: PathBuf,
+    additions: &[PathBuf],
+    result: &mut Vec<PathBuf>,
+) {
+    if let Some(image_directory) = image
+        && additions.iter().any(|addition| addition.starts_with(&path))
+        && !directory_metadata_eq(&image_directory.stat, &host.stat)
+    {
+        result.push(path.clone());
+    }
+    for (name, host_inode) in host.sorted_entries() {
+        let Inode::Directory(host_directory) = host_inode else {
+            continue;
+        };
+        path.push(name);
+        if let Some(Inode::Directory(image_directory)) =
+            image.and_then(|directory| directory.lookup(name))
+        {
+            collect_host_metadata_directories(
+                Some(image_directory),
+                host_directory,
+                path.clone(),
+                additions,
+                result,
+            );
+        } else {
+            collect_host_metadata_directories(
+                None,
+                host_directory,
+                path.clone(),
+                additions,
+                result,
+            );
+        }
+        path.pop();
+    }
+}
+
+fn directory_metadata_eq(
+    image: &composefs::generic_tree::Stat,
+    host: &composefs::generic_tree::Stat,
+) -> bool {
+    image.st_uid == host.st_uid
+        && image.st_gid == host.st_gid
+        && image.st_mode == host.st_mode
+        && image
+            .xattrs
+            .iter()
+            .filter(|(name, _)| name.as_ref() != OsStr::new("security.selinux"))
+            .eq(host
+                .xattrs
+                .iter()
+                .filter(|(name, _)| name.as_ref() != OsStr::new("security.selinux")))
 }
 
 /// Plan host-priority reconciliation against the effective layered immutable

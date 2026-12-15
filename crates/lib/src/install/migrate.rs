@@ -69,8 +69,10 @@
 //! reported in the plan's overwritten list. Existing paths the image does not
 //! provide are preserved as local modifications. Account files are reconciled
 //! by record, with host records winning matching names only when IDs agree;
-//! an image account file displaced by a merge is kept in an adjacent
-//! digest-named backup. Shared directory metadata remains image-owned. The
+//! the image account file displaced by a merge is represented by its SHA-256
+//! digest in the audit report, not by an `/etc` sidecar. Shared directories
+//! receiving carried additions adopt host metadata; untouched shared
+//! directories retain image metadata. The
 //! full tree is preflighted before boot changes, and conflicts prevent changes
 //! to the new deployment's `/etc`. A host `/etc/fstab` is always retained,
 //! including when the image ships its own. When root SSH keys are configured,
@@ -1672,7 +1674,7 @@ pub(crate) fn validate_exclusions(exclusions: &[String]) -> Result<Vec<String>> 
         .collect()
 }
 
-const AUDIT_SCHEMA_VERSION: u32 = 4;
+const AUDIT_SCHEMA_VERSION: u32 = 5;
 const AUDIT_DEFAULT_RELATIVE_PATH: &str = "var/lib/bootc/install-merge-etc";
 const XATTR_INITIAL_BUFFER_SIZE: usize = 256;
 const XATTR_MAX_BUFFER_SIZE: usize = 64 * 1024;
@@ -1689,6 +1691,8 @@ const STAGING_IO_BUFFER_SIZE: usize = 64 * 1024;
 pub(crate) struct MergeEtcAuditEntry {
     path: String,
     action: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1754,11 +1758,23 @@ struct HostPriorityCleanupFailure {
     diagnostic: String,
 }
 
+const APPLY_FAILURE_ROLLED_BACK_SUMMARY: &str = "Apply failed after boot state changes: /boot was already reinitialized and the bootloader points at the new deployment; the deployment's /etc was restored to image defaults (host changes rolled back); the host's previous /etc remains available from the audit report and the old root at /sysroot; review the report and retry or boot into the old system as appropriate";
+const APPLY_FAILURE_ROLLBACK_INCOMPLETE_SUMMARY: &str = "Apply failed after boot state changes: /boot was already reinitialized and the bootloader points at the new deployment; the deployment's /etc rollback is incomplete; the host's previous /etc remains available from the audit report and the old root at /sysroot; review the report and retry or boot into the old system as appropriate";
+
+fn apply_failure_recovery_summary(rolled_back: bool) -> &'static str {
+    if rolled_back {
+        APPLY_FAILURE_ROLLED_BACK_SUMMARY
+    } else {
+        APPLY_FAILURE_ROLLBACK_INCOMPLETE_SUMMARY
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
-#[error("Host-priority /etc reconciliation failed; {diagnostic}")]
+#[error("{recovery_summary}; {diagnostic}")]
 struct HostPriorityApplyTransactionFailure {
     cleanup_failures: Vec<HostPriorityCleanupFailure>,
     diagnostic: String,
+    recovery_summary: String,
     #[source]
     source: anyhow::Error,
 }
@@ -1772,20 +1788,6 @@ fn classify_host_priority_apply_failure(
         Ok(failure) => anyhow::Error::new(failure),
         Err(error) => error,
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BackupSidecarOrigin {
-    RootImage,
-    UsrImage,
-    Host,
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("A pre-existing backup sidecar {sidecar:?} conflicts in {origin:?} /etc")]
-struct BackupSidecarCollision {
-    sidecar: PathBuf,
-    origin: BackupSidecarOrigin,
 }
 
 #[derive(Debug, Clone)]
@@ -1875,7 +1877,7 @@ struct MergeEtcAuditCounts {
     added_host_only_paths: usize,
     overwritten_by_image: usize,
     account_file_merges: usize,
-    backups: usize,
+    preserved_host_directory_metadata: usize,
     install_generated_entries_superseded: usize,
 }
 
@@ -1885,7 +1887,7 @@ struct MergeEtcAuditActions {
     added_host_only_paths: Vec<MergeEtcAuditEntry>,
     overwritten_by_image: Vec<MergeEtcAuditEntry>,
     account_file_merges: Vec<MergeEtcAuditEntry>,
-    backups: Vec<MergeEtcAuditEntry>,
+    preserved_host_directory_metadata: Vec<MergeEtcAuditEntry>,
     install_generated_entries_superseded: Vec<MergeEtcAuditEntry>,
 }
 
@@ -1895,6 +1897,8 @@ pub(crate) struct MergeEtcAuditReport {
     outcome: &'static str,
     code: &'static str,
     phase: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_summary: Option<&'static str>,
     timestamp: String,
     source_digest: String,
     report_path: String,
@@ -1913,13 +1917,13 @@ impl MergeEtcAuditActions {
                 added_host_only_paths: 0,
                 overwritten_by_image: 0,
                 account_file_merges: 0,
-                backups: 0,
+                preserved_host_directory_metadata: 0,
                 install_generated_entries_superseded: 0,
             },
             added_host_only_paths: Vec::new(),
             overwritten_by_image: Vec::new(),
             account_file_merges: Vec::new(),
-            backups: Vec::new(),
+            preserved_host_directory_metadata: Vec::new(),
             install_generated_entries_superseded: Vec::new(),
         }
     }
@@ -1929,7 +1933,7 @@ impl MergeEtcAuditActions {
             added_host_only_paths: self.added_host_only_paths.len(),
             overwritten_by_image: self.overwritten_by_image.len(),
             account_file_merges: self.account_file_merges.len(),
-            backups: self.backups.len(),
+            preserved_host_directory_metadata: self.preserved_host_directory_metadata.len(),
             install_generated_entries_superseded: self.install_generated_entries_superseded.len(),
         };
     }
@@ -1965,6 +1969,7 @@ impl MergeEtcAuditState {
                 outcome: "failed",
                 code: "preflight_failed",
                 phase: "preflight",
+                failure_summary: None,
                 timestamp: timestamp.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
                 source_digest: source_digest.to_owned(),
                 report_path: relative,
@@ -2015,7 +2020,11 @@ impl MergeEtcAuditState {
             .map(|path| audit_entry(path, "image_entry_overwrote_host_entry"))
             .collect::<Result<Vec<_>>>()?;
         let mut accounts = Vec::new();
-        let mut backups = Vec::new();
+        let mut directory_metadata = preflight
+            .metadata_directories
+            .iter()
+            .map(|(_, host)| audit_entry(&host.path, "preserved_host_directory_metadata"))
+            .collect::<Result<Vec<_>>>()?;
         let mut superseded = Vec::new();
         for path in preflight.superseded_paths() {
             superseded.push(audit_entry(
@@ -2030,29 +2039,32 @@ impl MergeEtcAuditState {
             let path = &operation.output.path;
             let account = is_account_path(path);
             if account {
-                accounts.push(audit_entry(
+                let mut entry = audit_entry(
                     path,
                     if operation.displaced.is_some() {
                         "merged_account_file"
                     } else {
                         "created_account_file_from_host"
                     },
-                )?);
+                )?;
+                if let Some(displaced) = operation.displaced.as_ref()
+                    && let HostPriorityEntryKind::Regular { sha256, .. } = &displaced.kind
+                {
+                    entry.image_sha256 = Some(sha256.clone());
+                }
+                accounts.push(entry);
             } else {
                 added.push(audit_entry(path, "added_from_host")?);
-            }
-            if operation.backup.is_some() {
-                backups.push(audit_entry(path, "preserved_displaced_image_entry")?);
             }
         }
         sort_audit_entries(&mut added);
         sort_audit_entries(&mut overwritten);
         sort_audit_entries(&mut accounts);
-        sort_audit_entries(&mut backups);
+        sort_audit_entries(&mut directory_metadata);
         self.report.plan.added_host_only_paths = added;
         self.report.plan.overwritten_by_image = overwritten;
         self.report.plan.account_file_merges = accounts;
-        self.report.plan.backups = backups;
+        self.report.plan.preserved_host_directory_metadata = directory_metadata;
         self.report.plan.install_generated_entries_superseded = superseded;
         self.report.plan.refresh_counts();
         self.active = true;
@@ -2225,18 +2237,21 @@ impl MergeEtcAuditState {
     }
 
     pub(crate) fn summary(&self) -> String {
-        format!(
-            "--merge-etc {}: planned {} host-only paths, {} overwritten by image, {} account files, {} backups, {} install-generated supersessions; completed {} host-only paths, {} overwritten by image, {} account files, {} backups, {} install-generated supersessions; {} conflicts ({}, scope: {})",
+        let mut summary = format!(
+            "--merge-etc {}: planned {} host-only paths, {} overwritten by image, {} account files, {} host directory metadata updates, {} install-generated supersessions; completed {} host-only paths, {} overwritten by image, {} account files, {} host directory metadata updates, {} install-generated supersessions; {} conflicts ({}, scope: {})",
             self.report.outcome,
             self.report.plan.counts.added_host_only_paths,
             self.report.plan.counts.overwritten_by_image,
             self.report.plan.counts.account_file_merges,
-            self.report.plan.counts.backups,
+            self.report.plan.counts.preserved_host_directory_metadata,
             self.report.plan.counts.install_generated_entries_superseded,
             self.report.completed.counts.added_host_only_paths,
             self.report.completed.counts.overwritten_by_image,
             self.report.completed.counts.account_file_merges,
-            self.report.completed.counts.backups,
+            self.report
+                .completed
+                .counts
+                .preserved_host_directory_metadata,
             self.report
                 .completed
                 .counts
@@ -2244,7 +2259,12 @@ impl MergeEtcAuditState {
             self.report.conflicts.len(),
             self.report.report_path,
             self.report.scope,
-        )
+        );
+        if let Some(failure_summary) = self.report.failure_summary {
+            summary.push_str("; ");
+            summary.push_str(failure_summary);
+        }
+        summary
     }
 }
 
@@ -2261,6 +2281,9 @@ pub(crate) fn record_apply_failure(audit: &mut MergeEtcAuditState, error: &anyho
         } else {
             "rollback_incomplete"
         };
+        audit.report.failure_summary = Some(apply_failure_recovery_summary(
+            transaction.cleanup_failures.is_empty(),
+        ));
         audit.report.reconciliation_failures = transaction
             .cleanup_failures
             .iter()
@@ -2319,7 +2342,7 @@ fn validate_source_digest(source_digest: &str) -> Result<()> {
         "Unsupported source image digest algorithm"
     );
     anyhow::ensure!(
-        encoded.len() == 64 && encoded.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        encoded.as_bytes().len() == 64 && encoded.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "Invalid sha256 source image digest"
     );
     Ok(())
@@ -2363,8 +2386,13 @@ fn audit_entry(path: &Path, action: &'static str) -> Result<MergeEtcAuditEntry> 
         "Audit report cannot represent control characters in an /etc path"
     );
     Ok(MergeEtcAuditEntry {
-        path: format!("/etc/{path}"),
+        path: if path.is_empty() {
+            "/etc".to_owned()
+        } else {
+            format!("/etc/{path}")
+        },
         action,
+        image_sha256: None,
     })
 }
 
@@ -2581,7 +2609,6 @@ enum HostPriorityEntryKind {
     },
     Symlink {
         target: OsString,
-        sha256: String,
     },
 }
 
@@ -2589,7 +2616,6 @@ enum HostPriorityEntryKind {
 struct HostPriorityOperation {
     output: HostPriorityEntry,
     displaced: Option<HostPriorityEntry>,
-    backup: Option<HostPriorityEntry>,
 }
 
 /// A completely staged host-priority `/etc` reconciliation. It is constructed
@@ -2597,6 +2623,7 @@ struct HostPriorityOperation {
 pub(crate) struct EtcHostPriorityPreflight {
     operations: Vec<HostPriorityOperation>,
     directories: Vec<HostPriorityEntry>,
+    metadata_directories: Vec<(HostPriorityEntry, HostPriorityEntry)>,
     overwritten: Vec<PathBuf>,
     preserved: Vec<PathBuf>,
     superseded: Vec<PathBuf>,
@@ -2884,9 +2911,8 @@ fn preflight_etc_host_priority_impl(
     let mut next_stage_id = 0usize;
     let mut operations = Vec::new();
     let mut directories = Vec::new();
+    let mut metadata_directories = Vec::new();
     let mut labels = Vec::new();
-    let mut backup_names = BTreeSet::new();
-    let mut verified_source_backups = BTreeSet::new();
 
     // Account files are reconciled together so name/ID/reference errors are
     // detected before any boot changes. Metadata follows the host file when it
@@ -2992,28 +3018,10 @@ fn preflight_etc_host_priority_impl(
         }
 
         let displaced = image_entry;
-        let backup = if let Some(displaced) = displaced.as_ref() {
-            let backup = make_host_priority_backup(displaced)?;
-            if check_host_priority_backup_collision(
-                root_etc,
-                usr_etc,
-                host_etc,
-                &backup,
-                &staged_etc,
-                &mut backup_names,
-            )? {
-                verified_source_backups.insert(backup.path.clone());
-            }
-            labels.push((backup.path.clone(), backup.mode));
-            Some(backup)
-        } else {
-            None
-        };
         labels.push((path.clone(), merged_entry.mode));
         operations.push(HostPriorityOperation {
             output: merged_entry,
             displaced,
-            backup,
         });
     }
 
@@ -3035,18 +3043,12 @@ fn preflight_etc_host_priority_impl(
             // install-written /boot entry. The apply phase snapshots whichever
             // is actually present before replacing it with the host fstab.
             displaced: None,
-            backup: None,
         });
     }
 
-    // Added paths include every member of a new host-only subtree. A verified
-    // pre-existing account backup sidecar is already represented by its
-    // account operation and must not also become a generic host-only addition.
+    // Added paths include every member of a new host-only subtree.
     for path in plan.added_paths() {
         if superseded.iter().any(|superseded| superseded == path) {
-            continue;
-        }
-        if verified_source_backups.contains(path) {
             continue;
         }
         let fingerprint = etc_merge::host_priority_entry_snapshot(&host_tree, path)
@@ -3067,14 +3069,49 @@ fn preflight_etc_host_priority_impl(
             operations.push(HostPriorityOperation {
                 output: host_entry,
                 displaced: None,
-                backup: None,
             });
         }
     }
 
-    // No destination or backup may alias another planned output. This catches
-    // names that the generic tree planner cannot know are backup artifacts.
-    check_backup_output_aliases(&operations, &directories)?;
+    // Stage both image and host metadata for shared directories which receive
+    // carried additions. The image snapshot validates the deployment before
+    // applying the host metadata and is also the rollback target.
+    for path in plan.host_metadata_directories() {
+        let (image_fingerprint, host_fingerprint) = if path.as_os_str().is_empty() {
+            (
+                etc_merge::host_priority_root_snapshot(image_tree.tree()),
+                etc_merge::host_priority_root_snapshot(&host_tree),
+            )
+        } else {
+            (
+                etc_merge::host_priority_entry_snapshot(image_tree.tree(), path)
+                    .context("Host-priority plan lost shared image directory metadata")?,
+                etc_merge::host_priority_entry_snapshot(&host_tree, path)
+                    .context("Host-priority plan lost shared host directory metadata")?,
+            )
+        };
+        let image_source = if path.as_os_str().is_empty() {
+            usr_etc
+        } else {
+            image_layer_dir(image_tree.layer(path), root_etc, usr_etc)?
+        };
+        let image_metadata = snapshot_host_priority_entry(
+            image_source,
+            path,
+            &staged_etc,
+            &mut next_stage_id,
+            &image_fingerprint,
+        )?;
+        let host_metadata = snapshot_host_priority_entry(
+            host_etc,
+            path,
+            &staged_etc,
+            &mut next_stage_id,
+            &host_fingerprint,
+        )?;
+        labels.push((path.clone(), host_metadata.mode));
+        metadata_directories.push((image_metadata, host_metadata));
+    }
 
     // Keep this check after every source path has been staged. Per-entry checks
     // protect planned paths, while the tree fingerprints also detect additions
@@ -3116,6 +3153,7 @@ fn preflight_etc_host_priority_impl(
     Ok(EtcHostPriorityPreflight {
         operations,
         directories,
+        metadata_directories,
         overwritten,
         preserved,
         superseded,
@@ -3919,14 +3957,13 @@ fn snapshot_host_priority_entry(
             ),
             "Symlink /etc/{path:?} changed while staging"
         );
-        let sha256 = hex::encode(openssl::sha::sha256(target.as_os_str().as_encoded_bytes()));
         (
             metadata.mode(),
             metadata.uid(),
             metadata.gid(),
             metadata.dev(),
             metadata.ino(),
-            HostPriorityEntryKind::Symlink { target, sha256 },
+            HostPriorityEntryKind::Symlink { target },
             xattrs,
         )
     } else {
@@ -4100,72 +4137,6 @@ fn xattr_collection_error(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-fn check_host_priority_backup_collision(
-    root_etc: &CapStdDir,
-    usr_etc: &CapStdDir,
-    host_etc: &CapStdDir,
-    expected: &HostPriorityEntry,
-    staged: &CapStdDir,
-    names: &mut BTreeSet<PathBuf>,
-) -> Result<bool> {
-    let path = &expected.path;
-    if !names.insert(path.to_path_buf()) {
-        return Err(preflight_conflict_error(
-            anyhow::anyhow!("Multiple displaced /etc entries map to backup path {path:?}"),
-            [path.to_path_buf()],
-            "backup_collision",
-        ));
-    }
-    let mut existed = false;
-    for (origin, tree) in [
-        (BackupSidecarOrigin::RootImage, root_etc),
-        (BackupSidecarOrigin::UsrImage, usr_etc),
-        (BackupSidecarOrigin::Host, host_etc),
-    ] {
-        if path_exists_nofollow(tree, path)? {
-            existed = true;
-            if !optional_entry_matches(tree, expected, staged)? {
-                return Err(preflight_conflict_error(
-                    BackupSidecarCollision {
-                        sidecar: path.to_path_buf(),
-                        origin,
-                    }
-                    .into(),
-                    [path.to_path_buf()],
-                    "backup_collision",
-                ));
-            }
-        }
-    }
-    Ok(existed)
-}
-
-fn check_backup_output_aliases(
-    operations: &[HostPriorityOperation],
-    directories: &[HostPriorityEntry],
-) -> Result<()> {
-    let output_paths = operations
-        .iter()
-        .map(|operation| operation.output.path.clone())
-        .chain(directories.iter().map(|entry| entry.path.clone()))
-        .collect::<BTreeSet<_>>();
-    for operation in operations {
-        if let Some(backup) = &operation.backup
-            && output_paths.contains(&backup.path)
-        {
-            return Err(preflight_conflict_error(
-                anyhow::anyhow!(
-                    "Backup path {:?} collides with a planned /etc output",
-                    backup.path
-                ),
-                [backup.path.clone()],
-                "backup_collision",
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn stage_account_output(
     path: &Path,
     bytes: &[u8],
@@ -4189,60 +4160,6 @@ fn stage_account_output(
         gid: metadata_source.gid,
         xattrs: metadata_source.xattrs.clone(),
     })
-}
-
-fn make_host_priority_backup(original: &HostPriorityEntry) -> Result<HostPriorityEntry> {
-    let sha256 = entry_sha256(original)?;
-    let mut filename = original
-        .path
-        .file_name()
-        .context("Displaced /etc path has no filename")?
-        .to_os_string();
-    filename.push(format!(".bootc_{sha256}"));
-    let path = original
-        .path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new(""))
-        .join(filename);
-    // Regular-file sidecars retain only owner read/write permission bits
-    // (0o600); group/world permissions and setuid, setgid, and sticky bits are
-    // stripped. Regular-file digests cover content; symlink digests cover the
-    // raw link target.
-    let mode = match &original.kind {
-        HostPriorityEntryKind::Regular { .. } => {
-            (original.mode & !0o7777) | (original.mode & 0o600)
-        }
-        _ => original.mode,
-    };
-    Ok(HostPriorityEntry {
-        path,
-        kind: match &original.kind {
-            HostPriorityEntryKind::Directory => {
-                anyhow::bail!("Cannot back up a directory at {:?}", original.path)
-            }
-            HostPriorityEntryKind::Regular { staged_path, .. } => HostPriorityEntryKind::Regular {
-                staged_path: staged_path.clone(),
-                sha256,
-            },
-            HostPriorityEntryKind::Symlink { target, .. } => HostPriorityEntryKind::Symlink {
-                target: target.clone(),
-                sha256,
-            },
-        },
-        mode,
-        uid: original.uid,
-        gid: original.gid,
-        xattrs: original.xattrs.clone(),
-    })
-}
-
-fn entry_sha256(entry: &HostPriorityEntry) -> Result<String> {
-    match &entry.kind {
-        HostPriorityEntryKind::Regular { sha256, .. }
-        | HostPriorityEntryKind::Symlink { sha256, .. } => Ok(sha256.clone()),
-        HostPriorityEntryKind::Directory => anyhow::bail!("Directory has no content digest"),
-    }
 }
 
 fn read_regular_bytes(root: &CapStdDir, path: &Path) -> Result<Vec<u8>> {
@@ -4271,6 +4188,9 @@ fn read_regular_bytes(root: &CapStdDir, path: &Path) -> Result<Vec<u8>> {
 }
 
 fn open_parent_nofollow(root: &CapStdDir, path: &Path) -> Result<(CapStdDir, OsString)> {
+    if path.as_os_str().is_empty() {
+        return Ok((root.try_clone()?, OsString::from(".")));
+    }
     let name = path
         .file_name()
         .context("Reconciliation path has no final component")?
@@ -4537,8 +4457,7 @@ fn merge_etc_host_priority_with_label_ops(
 ) -> Result<()> {
     let operations = prepare_host_fstab_operations(preflight, deploy_etc)?;
     // Transaction journal: `applied` records published winner content and the
-    // displaced leaves retained under undo names; `created_backups` records new
-    // digest sidecars. `CreatedNow` directories are owned by this attempt,
+    // displaced leaves retained under undo names. `CreatedNow` directories are owned by this attempt,
     // `Resumable` directories match a prior interrupted attempt, and `Shared`
     // directories remain untouched. `touched_labels` are relabeled, while
     // `preserved_labels` hold target-owned labels that must survive rollback.
@@ -4547,7 +4466,7 @@ fn merge_etc_host_priority_with_label_ops(
     let mut created_directories = Vec::<HostPriorityEntry>::new();
     let mut resumable_directories = Vec::<HostPriorityEntry>::new();
     let mut applied = Vec::<AppliedHostPriorityPath>::new();
-    let mut created_backups = Vec::<HostPriorityEntry>::new();
+    let mut changed_directory_metadata = Vec::<HostPriorityEntry>::new();
     let mut preserved_labels = Vec::<(HostPriorityEntry, Option<Vec<u8>>)>::new();
     let mut touched_labels = BTreeSet::new();
     let result = (|| {
@@ -4572,17 +4491,21 @@ fn merge_etc_host_priority_with_label_ops(
                 deploy_etc,
                 operation,
                 &mut applied,
-                &mut created_backups,
             )?;
-            if let Some(backup) = &operation.backup {
-                // A reusable sidecar's SELinux label belongs to the target
-                // policy, not to the displaced image leaf. Reconcile it even
-                // when the winner was already published by an earlier attempt.
-                touched_labels.insert(backup.path.clone());
-            }
             // Outputs are always reconciled against the target policy, including
             // entries already published by an interrupted earlier attempt.
             touched_labels.insert(operation.output.path.clone());
+        }
+
+        for (expected_image, host_metadata) in &preflight.metadata_directories {
+            apply_host_priority_directory_metadata(
+                deploy_etc,
+                &preflight.staged_etc,
+                expected_image,
+                host_metadata,
+                &mut changed_directory_metadata,
+            )?;
+            touched_labels.insert(host_metadata.path.clone());
         }
 
         if selinux_enabled && !preflight.labels.is_empty() {
@@ -4601,14 +4524,6 @@ fn merge_etc_host_priority_with_label_ops(
                 if !output_was_created {
                     entries.push(&operation.output);
                 }
-                if let Some(backup) = &operation.backup {
-                    let backup_was_created = created_backups
-                        .iter()
-                        .any(|created| created.path == backup.path);
-                    if !backup_was_created {
-                        entries.push(backup);
-                    }
-                }
                 for entry in entries {
                     if !touched_labels.contains(&entry.path)
                         || !preserved_paths.insert(entry.path.clone())
@@ -4626,6 +4541,24 @@ fn merge_etc_host_priority_with_label_ops(
                         })?;
                     preserved_labels.push((entry.clone(), label));
                 }
+            }
+
+            for (expected_image, host_metadata) in &preflight.metadata_directories {
+                if !touched_labels.contains(&host_metadata.path)
+                    || !preserved_paths.insert(host_metadata.path.clone())
+                {
+                    continue;
+                }
+                let label = label_ops
+                    .read_label(deploy_etc, &host_metadata.path)
+                    .map_err(|error| {
+                        classify_host_priority_apply_failure(
+                            error,
+                            &host_metadata.path,
+                            HostPriorityApplyFailureCode::SelinuxLabelConflict,
+                        )
+                    })?;
+                preserved_labels.push((expected_image.clone(), label));
             }
 
             // A published directory with matching planned metadata can be a
@@ -4711,7 +4644,7 @@ fn merge_etc_host_priority_with_label_ops(
             deploy_etc,
             &preflight.staged_etc,
             &applied,
-            &created_backups,
+            &changed_directory_metadata,
             &created_directories,
         );
         cleanup_failures.extend(restore_host_priority_labels(
@@ -4733,6 +4666,8 @@ fn merge_etc_host_priority_with_label_ops(
             )
         };
         return Err(anyhow::Error::new(HostPriorityApplyTransactionFailure {
+            recovery_summary: apply_failure_recovery_summary(cleanup_failures.is_empty())
+                .to_owned(),
             cleanup_failures,
             diagnostic,
             source: error,
@@ -4880,25 +4815,10 @@ fn apply_host_priority_operation(
     destination: &CapStdDir,
     operation: &HostPriorityOperation,
     applied: &mut Vec<AppliedHostPriorityPath>,
-    created_backups: &mut Vec<HostPriorityEntry>,
 ) -> Result<()> {
     let output = &operation.output;
     let current = optional_entry_matches(destination, output, staged)?;
     if current {
-        if let Some(backup) = &operation.backup {
-            if !optional_entry_matches(destination, backup, staged)? {
-                let error = anyhow::anyhow!(
-                    "Completed output {:?} has no identical verified backup {:?}",
-                    output.path,
-                    backup.path
-                );
-                return Err(classify_host_priority_apply_failure(
-                    error,
-                    &backup.path,
-                    HostPriorityApplyFailureCode::PlannedEntryConflict,
-                ));
-            }
-        }
         return Ok(());
     }
 
@@ -4919,13 +4839,6 @@ fn apply_host_priority_operation(
                 &output.path,
                 HostPriorityApplyFailureCode::PlannedEntryConflict,
             ));
-        }
-    }
-
-    if let Some(backup) = &operation.backup {
-        if !optional_entry_matches(destination, backup, staged)? {
-            ensure_entry_absent(destination, &backup.path)?;
-            publish_new_entry(staged, destination, backup, created_backups)?;
         }
     }
 
@@ -4997,6 +4910,49 @@ fn apply_host_priority_operation(
         }
         applied.push(AppliedHostPriorityPath::Added(output.clone()));
         fsync_directory(&parent).context("Synchronizing published host-priority /etc addition")?;
+    }
+    Ok(())
+}
+
+fn apply_host_priority_directory_metadata(
+    destination: &CapStdDir,
+    staged: &CapStdDir,
+    expected_image: &HostPriorityEntry,
+    host_metadata: &HostPriorityEntry,
+    rollback_metadata: &mut Vec<HostPriorityEntry>,
+) -> Result<()> {
+    let image_matches = optional_entry_matches(destination, expected_image, staged)?;
+    let host_matches = optional_entry_matches(destination, host_metadata, staged)?;
+    if !image_matches && !host_matches {
+        let error = anyhow::anyhow!(
+            "Shared /etc directory {:?} has metadata different from both the planned image and host",
+            host_metadata.path
+        );
+        return Err(classify_host_priority_apply_failure(
+            error,
+            &host_metadata.path,
+            HostPriorityApplyFailureCode::PlannedEntryConflict,
+        ));
+    }
+
+    // Journal image metadata before mutation so a partially failed metadata
+    // update can still be rolled back.
+    rollback_metadata.push(expected_image.clone());
+    if image_matches {
+        let (parent, name) = open_parent_nofollow(destination, &host_metadata.path)?;
+        set_entry_metadata_in_parent(&parent, &name, host_metadata).with_context(|| {
+            format!(
+                "Applying host metadata to shared /etc directory {:?}",
+                host_metadata.path
+            )
+        })?;
+        let directory = open_child_dir_nofollow(&parent, &name)?;
+        fsync_directory(&directory).context("Synchronizing shared /etc directory metadata")?;
+        anyhow::ensure!(
+            entry_matches_in_parent(&parent, &name, host_metadata, staged)?,
+            "Shared /etc directory {:?} does not match staged host metadata",
+            host_metadata.path
+        );
     }
     Ok(())
 }
@@ -5227,32 +5183,6 @@ fn classify_existing_host_priority_directory(
     }
 }
 
-fn publish_new_entry(
-    staged: &CapStdDir,
-    destination: &CapStdDir,
-    entry: &HostPriorityEntry,
-    created_backups: &mut Vec<HostPriorityEntry>,
-) -> Result<()> {
-    let (parent, name) = open_parent_nofollow(destination, &entry.path)?;
-    let temp_name = unique_host_priority_name(&name, "backup")?;
-    create_temporary_entry(staged, &parent, &temp_name, entry)?;
-    match renameat_with(&parent, &temp_name, &parent, &name, RenameFlags::NOREPLACE) {
-        Ok(()) => {
-            // Track immediately after rename so the caller can roll back even
-            // if the required parent fsync fails.
-            created_backups.push(entry.clone());
-            fsync_directory(&parent)
-                .context("Synchronizing published host-priority /etc backup")?;
-            Ok(())
-        }
-        Err(error) => {
-            let _ = remove_entry(&parent, &temp_name, entry);
-            Err(error)
-                .with_context(|| format!("Publishing backup {:?} without replacement", entry.path))
-        }
-    }
-}
-
 fn create_temporary_entry(
     staged: &CapStdDir,
     parent: &CapStdDir,
@@ -5438,19 +5368,6 @@ fn xattrs_equal_ignoring_selinux(
             .filter(|(name, _)| name.as_bytes() != b"security.selinux"))
 }
 
-fn ensure_entry_absent(root: &CapStdDir, path: &Path) -> Result<()> {
-    let (parent, name) = open_parent_nofollow(root, path)?;
-    if parent.symlink_metadata_optional(name)?.is_some() {
-        let error = anyhow::anyhow!("Destination /etc path {path:?} already exists");
-        return Err(classify_host_priority_apply_failure(
-            error,
-            path,
-            HostPriorityApplyFailureCode::PlannedEntryConflict,
-        ));
-    }
-    Ok(())
-}
-
 fn is_not_found(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -5488,7 +5405,7 @@ fn rollback_host_priority_paths(
     destination: &CapStdDir,
     staged: &CapStdDir,
     applied: &[AppliedHostPriorityPath],
-    backups: &[HostPriorityEntry],
+    directory_metadata: &[HostPriorityEntry],
     directories: &[HostPriorityEntry],
 ) -> Vec<HostPriorityCleanupFailure> {
     let mut failures = Vec::new();
@@ -5540,40 +5457,30 @@ fn rollback_host_priority_paths(
             });
         }
     }
-    for backup in backups.iter().rev() {
-        match open_parent_nofollow(destination, &backup.path) {
-            Ok((parent, name)) => match entry_matches_in_parent(&parent, &name, backup, staged) {
-                Ok(true) => {
-                    if let Err(error) = parent.remove_file(name) {
-                        failures.push(HostPriorityCleanupFailure {
-                            path: backup.path.clone(),
-                            code: "rollback_failed",
-                            diagnostic: format!("removing created backup failed: {error:#}"),
-                        });
-                    } else if let Err(error) = fsync_directory(&parent) {
-                        failures.push(HostPriorityCleanupFailure {
-                            path: backup.path.clone(),
-                            code: "rollback_failed",
-                            diagnostic: format!("syncing created backup removal failed: {error:#}"),
-                        });
-                    }
-                }
-                Ok(false) => failures.push(HostPriorityCleanupFailure {
-                    path: backup.path.clone(),
-                    code: "rollback_failed",
-                    diagnostic: "created backup changed before rollback".to_owned(),
-                }),
-                Err(error) => failures.push(HostPriorityCleanupFailure {
-                    path: backup.path.clone(),
-                    code: "rollback_failed",
-                    diagnostic: format!("checking created backup failed: {error:#}"),
-                }),
-            },
-            Err(error) => failures.push(HostPriorityCleanupFailure {
-                path: backup.path.clone(),
+    for directory in directory_metadata.iter().rev() {
+        let result = (|| -> Result<()> {
+            let (parent, name) = open_parent_nofollow(destination, &directory.path)?;
+            anyhow::ensure!(
+                parent.symlink_metadata(&name)?.is_dir(),
+                "Shared directory {:?} changed type before metadata rollback",
+                directory.path
+            );
+            set_entry_metadata_in_parent(&parent, &name, directory)?;
+            let restored = open_child_dir_nofollow(&parent, &name)?;
+            fsync_directory(&restored)?;
+            anyhow::ensure!(
+                entry_matches_in_parent(&parent, &name, directory, staged)?,
+                "Shared directory {:?} metadata did not restore to the image snapshot",
+                directory.path
+            );
+            Ok(())
+        })();
+        if let Err(error) = result {
+            failures.push(HostPriorityCleanupFailure {
+                path: directory.path.clone(),
                 code: "rollback_failed",
-                diagnostic: format!("opening created backup parent failed: {error:#}"),
-            }),
+                diagnostic: format!("directory metadata rollback failed: {error:#}"),
+            });
         }
     }
     for directory in directories.iter().rev() {
@@ -6875,6 +6782,7 @@ mod tests {
         Ok(EtcHostPriorityPreflight {
             operations: Vec::new(),
             directories: Vec::new(),
+            metadata_directories: Vec::new(),
             overwritten: vec![PathBuf::from("image.conf")],
             preserved: vec![PathBuf::from("local.conf")],
             superseded: Vec::new(),
@@ -7217,7 +7125,7 @@ mod tests {
             }
         }
         assert!(preflight.operations.iter().any(|operation| {
-            operation.backup.is_some()
+            operation.displaced.is_some()
                 && matches!(operation.output.kind, HostPriorityEntryKind::Regular { .. })
         }));
         drop(preflight);
@@ -7351,8 +7259,8 @@ mod tests {
 
     #[test]
     fn host_priority_temp_names_differ_across_calls() -> Result<()> {
-        let first = unique_host_priority_name(OsStr::new("settings"), "backup")?;
-        let second = unique_host_priority_name(OsStr::new("settings"), "backup")?;
+        let first = unique_host_priority_name(OsStr::new("settings"), "stage")?;
+        let second = unique_host_priority_name(OsStr::new("settings"), "stage")?;
 
         assert_ne!(first, second);
         Ok(())
@@ -7763,13 +7671,9 @@ mod tests {
 
         let preflight = preflight_layered_with_altfiles(&root, &usr, &host, &image_root)?;
         for operation in &preflight.operations {
-            for entry in [
-                Some(&operation.output),
-                operation.displaced.as_ref(),
-                operation.backup.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
+            for entry in [Some(&operation.output), operation.displaced.as_ref()]
+                .into_iter()
+                .flatten()
             {
                 if let HostPriorityEntryKind::Regular { staged_path, .. } = &entry.kind {
                     let mut staged = preflight.staged_etc.open(staged_path)?;
@@ -7983,62 +7887,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_backup_and_backup_output_aliases_are_typed_conflicts() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let root_path = temp.path().join("root-etc");
-        let usr_path = temp.path().join("usr-etc");
-        let host_path = temp.path().join("host-etc");
-        let staged_path = temp.path().join("staged");
-        for path in [&root_path, &usr_path, &host_path, &staged_path] {
-            fs::create_dir(path)?;
-        }
-        let root = cap_dir(&root_path);
-        let usr = cap_dir(&usr_path);
-        let host = cap_dir(&host_path);
-        let staged = cap_dir(&staged_path);
-        let backup_path = PathBuf::from("settings.bootc_digest");
-        let expected = HostPriorityEntry {
-            path: backup_path.clone(),
-            kind: HostPriorityEntryKind::Regular {
-                staged_path: PathBuf::from("data-0"),
-                sha256: "digest".to_owned(),
-            },
-            mode: 0o600,
-            uid: 0,
-            gid: 0,
-            xattrs: BTreeMap::new(),
-        };
-
-        let mut names = BTreeSet::from([backup_path.clone()]);
-        let duplicate_error = check_host_priority_backup_collision(
-            &root, &usr, &host, &expected, &staged, &mut names,
-        )
-        .expect_err("duplicate sidecar name must fail before querying source trees");
-        let duplicate_conflicts = audit_preflight_conflicts(&duplicate_error);
-        assert_eq!(duplicate_conflicts.len(), 1);
-        assert_eq!(duplicate_conflicts[0].path, "/etc/settings.bootc_digest");
-        assert_eq!(duplicate_conflicts[0].code, "backup_collision");
-
-        let aliased_entry = HostPriorityEntry {
-            path: backup_path.clone(),
-            ..expected
-        };
-        let operations = [HostPriorityOperation {
-            output: aliased_entry.clone(),
-            displaced: None,
-            backup: Some(aliased_entry),
-        }];
-        let alias_error = check_backup_output_aliases(&operations, &[])
-            .expect_err("backup must not alias a planned output");
-        let alias_conflicts = audit_preflight_conflicts(&alias_error);
-        assert_eq!(alias_conflicts.len(), 1);
-        assert_eq!(alias_conflicts[0].path, "/etc/settings.bootc_digest");
-        assert_eq!(alias_conflicts[0].code, "backup_collision");
-        Ok(())
-    }
-
-    #[test]
-    fn layered_root_group_backup_matches_new_deployment_destination() -> Result<()> {
+    fn layered_root_group_merge_reports_image_digest_without_sidecar() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root_path = temp.path().join("root-etc");
         let usr_path = temp.path().join("usr-etc");
@@ -8068,6 +7917,20 @@ mod tests {
         let usr = cap_dir(&usr_path);
         let host = cap_dir(&host_path);
         let preflight = preflight_etc_host_priority_layered(&root, &usr, &host, false)?;
+        let mut audit = MergeEtcAuditState::new(None, &format!("sha256:{}", "0".repeat(64)))?;
+        audit.set_preflight(&preflight)?;
+        let report = serde_json::to_value(&audit.report)?;
+        let group_hash = hex::encode(openssl::sha::sha256(image_group));
+        assert!(
+            report["plan"]["account_file_merges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry["path"] == "/etc/group" && entry["image_sha256"] == group_hash.as_str()
+                })
+        );
+        assert!(report["plan"].get("backups").is_none());
         let deployment = cap_dir(&deploy_path);
         let deploy_etc = deployment.open_dir("etc")?;
         merge_etc_host_priority(&preflight, &deployment, &deploy_etc, false)?;
@@ -8076,10 +7939,10 @@ mod tests {
             fs::read(deploy_path.join("etc/group"))?,
             b"root:x:0:\nhostgroup:x:2000:hostuser\n"
         );
-        let group_hash = hex::encode(openssl::sha::sha256(image_group));
-        assert_eq!(
-            fs::read(deploy_path.join(format!("etc/group.bootc_{group_hash}")))?,
-            image_group
+        assert!(
+            !deploy_path
+                .join(format!("etc/group.bootc_{group_hash}"))
+                .exists()
         );
         Ok(())
     }
@@ -8091,7 +7954,8 @@ mod tests {
     }
 
     #[test]
-    fn host_priority_image_wins_over_differing_host_files() -> Result<()> {
+    fn host_priority_keeps_image_files_and_uses_host_metadata_for_addition_directories()
+    -> Result<()> {
         let temp = tempfile::tempdir()?;
         let image_path = temp.path().join("image");
         let host_path = temp.path().join("host");
@@ -8101,6 +7965,7 @@ mod tests {
         }
         for path in [&image_path, &host_path, &deploy_path] {
             fs::create_dir(path.join("shared"))?;
+            fs::create_dir(path.join("untouched"))?;
         }
         fs::set_permissions(image_path.join("shared"), fs::Permissions::from_mode(0o755))?;
         fs::set_permissions(host_path.join("shared"), fs::Permissions::from_mode(0o700))?;
@@ -8108,6 +7973,19 @@ mod tests {
             deploy_path.join("shared"),
             fs::Permissions::from_mode(0o755),
         )?;
+        fs::set_permissions(
+            image_path.join("untouched"),
+            fs::Permissions::from_mode(0o755),
+        )?;
+        fs::set_permissions(
+            host_path.join("untouched"),
+            fs::Permissions::from_mode(0o700),
+        )?;
+        fs::set_permissions(
+            deploy_path.join("untouched"),
+            fs::Permissions::from_mode(0o755),
+        )?;
+        fs::set_permissions(&host_path, fs::Permissions::from_mode(0o700))?;
         fs::write(image_path.join("shared/settings"), b"image value")?;
         fs::write(host_path.join("shared/settings"), b"host value")?;
         fs::write(deploy_path.join("shared/settings"), b"image value")?;
@@ -8141,8 +8019,43 @@ mod tests {
                 .permissions()
                 .mode()
                 & 0o777,
+            0o700,
+            "shared directory receiving an addition must use host metadata"
+        );
+        assert_eq!(
+            fs::metadata(deploy_path.join("untouched"))?
+                .permissions()
+                .mode()
+                & 0o777,
             0o755,
-            "shared directory metadata must remain image-owned"
+            "untouched shared directory metadata must remain image-owned"
+        );
+        assert_eq!(
+            fs::metadata(&deploy_path)?.permissions().mode() & 0o777,
+            0o700,
+            "/etc root metadata follows the host when it receives additions"
+        );
+        let mut audit = MergeEtcAuditState::new(
+            Some(Path::new("var/audit/directories.json")),
+            "sha256:source-digest",
+        )?;
+        audit.set_preflight(&preflight)?;
+        assert!(
+            audit
+                .report
+                .plan
+                .preserved_host_directory_metadata
+                .iter()
+                .any(|entry| entry.path == "/etc")
+        );
+        audit.reconciliation_committed();
+        assert_eq!(
+            audit
+                .report
+                .completed
+                .counts
+                .preserved_host_directory_metadata,
+            2
         );
         Ok(())
     }
@@ -8435,7 +8348,6 @@ mod tests {
             path: PathBuf::from("link"),
             kind: HostPriorityEntryKind::Symlink {
                 target: OsString::from("target"),
-                sha256: hex::encode(openssl::sha::sha256(b"target")),
             },
             mode: metadata.mode(),
             uid: metadata.uid(),
@@ -8607,7 +8519,7 @@ mod tests {
     }
 
     #[test]
-    fn host_priority_merges_account_files_and_backs_up_changed_file() -> Result<()> {
+    fn host_priority_merges_account_files_without_sidecars() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let image_path = temp.path().join("image");
         let host_path = temp.path().join("host");
@@ -8622,15 +8534,6 @@ mod tests {
         fs::write(image_path.join("passwd"), image_passwd)?;
         fs::write(host_path.join("passwd"), host_passwd)?;
         fs::write(deploy_path.join("passwd"), image_passwd)?;
-        let passwd_backup = format!(
-            "passwd.bootc_{}",
-            hex::encode(openssl::sha::sha256(image_passwd))
-        );
-        fs::write(host_path.join(&passwd_backup), image_passwd)?;
-        fs::set_permissions(
-            host_path.join(&passwd_backup),
-            fs::Permissions::from_mode(0o600),
-        )?;
         fs::write(image_path.join("group"), b"staff:x:1000:\n")?;
         fs::write(
             host_path.join("group"),
@@ -8641,12 +8544,6 @@ mod tests {
         let image = cap_dir(&image_path);
         let host = cap_dir(&host_path);
         let preflight = preflight_etc_host_priority(&image, &host, false)?;
-        assert!(
-            !preflight
-                .operations
-                .iter()
-                .any(|operation| operation.output.path == Path::new(&passwd_backup))
-        );
         let deployment = cap_dir(&deploy_path);
         merge_etc_host_priority(&preflight, &deployment, &deployment, false)?;
 
@@ -8654,7 +8551,14 @@ mod tests {
         assert!(passwd.contains("alice:host:1000:1000:Host:/home/alice:/bin/bash"));
         assert!(passwd.contains("image-only:x:1001:1001"));
         assert!(passwd.contains("host-only:x:1002:1002"));
-        assert_eq!(fs::read(deploy_path.join(passwd_backup))?, image_passwd);
+        assert!(
+            !deploy_path
+                .join(format!(
+                    "passwd.bootc_{}",
+                    hex::encode(openssl::sha::sha256(image_passwd))
+                ))
+                .exists()
+        );
         let group = fs::read_to_string(deploy_path.join("group"))?;
         assert!(group.contains("staff:!:1000:alice"));
         assert!(group.contains("operators:x:1002:"));
@@ -8662,7 +8566,7 @@ mod tests {
     }
 
     #[test]
-    fn host_priority_stages_shadow_files_privately_and_keeps_backups_private() -> Result<()> {
+    fn host_priority_stages_shadow_files_privately_without_sidecars() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let image_path = temp.path().join("image");
         let host_path = temp.path().join("host");
@@ -8718,28 +8622,27 @@ mod tests {
                     entry.path
                 );
             }
-            let backup = operation
-                .backup
-                .as_ref()
-                .expect("changed secret has backup");
-            assert_eq!(backup.mode & 0o777, 0o600);
         }
 
         let deployment = cap_dir(&deploy_path);
         merge_etc_host_priority(&preflight, &deployment, &deployment, false)?;
         for operation in &preflight.operations {
-            if let Some(backup) = &operation.backup
-                && [Path::new("shadow"), Path::new("gshadow")]
-                    .contains(&operation.output.path.as_path())
+            if [Path::new("shadow"), Path::new("gshadow")]
+                .contains(&operation.output.path.as_path())
             {
-                assert_eq!(
-                    fs::metadata(deploy_path.join(&backup.path))?
-                        .permissions()
-                        .mode()
-                        & 0o777,
-                    0o600,
-                    "published backup for {:?} must be private",
-                    operation.output.path
+                assert!(operation.displaced.is_some());
+                assert!(
+                    !deploy_path
+                        .join(format!(
+                            "{}.bootc_{}",
+                            operation.output.path.display(),
+                            match &operation.displaced.as_ref().unwrap().kind {
+                                HostPriorityEntryKind::Regular { sha256, .. } => sha256,
+                                _ => unreachable!(),
+                            }
+                        ))
+                        .exists(),
+                    "account merge must not publish a displaced-image sidecar"
                 );
             }
         }
@@ -9713,8 +9616,60 @@ mod tests {
                 .filter(|entry| entry.file_name().to_string_lossy().contains(".bootc_"))
                 .count(),
             0,
-            "transaction-created backups are rolled back"
+            "no account sidecars are published"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn host_priority_apply_rolls_back_directory_metadata_and_reports_boot_state() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir_all(path.join("shared"))?;
+        }
+        for path in [&image_path, &deploy_path] {
+            fs::set_permissions(path.join("shared"), fs::Permissions::from_mode(0o755))?;
+        }
+        fs::set_permissions(host_path.join("shared"), fs::Permissions::from_mode(0o700))?;
+        fs::write(host_path.join("shared/new.conf"), b"host addition")?;
+
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
+        assert_eq!(preflight.metadata_directories.len(), 1);
+        let deployment = cap_dir(&deploy_path);
+        let mut labels = FakeHostPriorityLabelOps {
+            fail_prepare: true,
+            ..Default::default()
+        };
+        let error =
+            merge_etc_host_priority_with_label_ops(&preflight, &deployment, true, &mut labels)
+                .unwrap_err();
+
+        let error_text = format!("{error:#}");
+        assert!(error_text.contains("/boot was already reinitialized"));
+        assert!(error_text.contains("bootloader points at the new deployment"));
+        assert!(error_text.contains("/etc was restored to image defaults"));
+        assert!(error_text.contains("old root at /sysroot"));
+        assert!(error_text.contains("boot into the old system"));
+        assert!(!deploy_path.join("shared/new.conf").exists());
+        assert_eq!(
+            fs::metadata(deploy_path.join("shared"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "rollback restores shared directory metadata"
+        );
+
+        let mut audit = MergeEtcAuditState::new(None, &format!("sha256:{}", "0".repeat(64)))?;
+        audit.set_preflight(&preflight)?;
+        record_apply_failure(&mut audit, &error);
+        assert_eq!(audit.report.reconciliation_state, "rolled_back");
+        assert!(audit.summary().contains("host changes rolled back"));
+        assert!(audit.report.failure_summary.unwrap().contains("/sysroot"));
         Ok(())
     }
 
@@ -9819,7 +9774,6 @@ mod tests {
         assert_eq!(json["completed"]["counts"]["added_host_only_paths"], 1);
         assert_eq!(json["plan"]["counts"]["overwritten_by_image"], 1);
         assert_eq!(json["completed"]["counts"]["overwritten_by_image"], 0);
-        assert_eq!(json["completed"]["counts"]["backups"], 0);
         assert_eq!(
             json["plan"]["overwritten_by_image"][0]["path"],
             "/etc/settings.conf"
@@ -9828,7 +9782,7 @@ mod tests {
             json["completed"]["added_host_only_paths"][0]["path"],
             "/etc/host-only.conf"
         );
-        assert!(json["plan"]["backups"].as_array().unwrap().is_empty());
+        assert!(json["plan"].get("backups").is_none());
         let text = String::from_utf8(bytes)?;
         for forbidden in [
             "image-content-secret",
@@ -10282,7 +10236,7 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
-            assert!(json["plan"]["backups"].as_array().unwrap().is_empty());
+            assert!(json["plan"].get("backups").is_none());
             assert_eq!(json["reconciliation_state"], "not_started");
             assert_eq!(json["completed"]["counts"]["added_host_only_paths"], 0);
             let text = String::from_utf8(bytes)?;
@@ -10440,6 +10394,18 @@ mod tests {
         let bytes = fs::read(target_path.join("var/reports/rollback-incomplete.json"))?;
         let json: serde_json::Value = serde_json::from_slice(&bytes)?;
         assert_eq!(json["reconciliation_state"], "rollback_incomplete");
+        assert!(
+            json["failure_summary"]
+                .as_str()
+                .unwrap()
+                .contains("/etc rollback is incomplete")
+        );
+        assert!(
+            !json["failure_summary"]
+                .as_str()
+                .unwrap()
+                .contains("/etc was restored")
+        );
         assert_eq!(json["completed"]["counts"]["overwritten_by_image"], 0);
         assert_eq!(
             json["reconciliation_failures"],

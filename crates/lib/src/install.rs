@@ -3975,13 +3975,13 @@ mod tests {
                     "added_host_only_paths": 0,
                     "overwritten_by_image": 0,
                     "account_file_merges": 0,
-                    "backups": 0,
+                    "preserved_host_directory_metadata": 0,
                     "install_generated_entries_superseded": 0
                 },
                 "added_host_only_paths": [],
                 "overwritten_by_image": [],
                 "account_file_merges": [],
-                "backups": [],
+                "preserved_host_directory_metadata": [],
                 "install_generated_entries_superseded": []
             })
         );
@@ -4059,13 +4059,13 @@ mod tests {
                     "added_host_only_paths": 0,
                     "overwritten_by_image": 0,
                     "account_file_merges": 0,
-                    "backups": 0,
+                    "preserved_host_directory_metadata": 0,
                     "install_generated_entries_superseded": 0
                 },
                 "added_host_only_paths": [],
                 "overwritten_by_image": [],
                 "account_file_merges": [],
-                "backups": [],
+                "preserved_host_directory_metadata": [],
                 "install_generated_entries_superseded": []
             })
         );

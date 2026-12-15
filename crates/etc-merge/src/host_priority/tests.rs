@@ -76,8 +76,36 @@ fn host_priority_plans_additions_and_reports_overwritten_paths() -> anyhow::Resu
         plan.overwritten_paths(),
         [Path::new("content"), Path::new("metadata")]
     );
+    assert!(plan.host_metadata_directories().is_empty());
     assert!(plan.account_paths().is_empty());
     assert!(plan.unmergable_paths().is_empty());
+    Ok(())
+}
+
+#[test]
+fn host_priority_reports_changed_metadata_for_shared_directories_with_additions()
+-> anyhow::Result<()> {
+    let tempdir = cap_std_ext::cap_tempfile::tempdir(cap_std::ambient_authority())?;
+    tempdir.create_dir_all("image/shared/nested")?;
+    tempdir.create_dir_all("host/shared/nested")?;
+    let image = tempdir.open_dir("image")?;
+    let host = tempdir.open_dir("host")?;
+    host.set_permissions(".", cap_std::fs::Permissions::from_mode(0o700))?;
+    host.open_dir("shared")?
+        .set_permissions(".", cap_std::fs::Permissions::from_mode(0o700))?;
+    host.write("shared/nested/host-only", b"host")?;
+
+    let (image_tree, host_tree) = traverse_etc_host_priority(&image, &host)?;
+    let plan = plan_host_priority_reconciliation(&image_tree, &host_tree)?;
+
+    assert_eq!(
+        plan.added_paths(),
+        [PathBuf::from("shared/nested/host-only")]
+    );
+    assert_eq!(
+        plan.host_metadata_directories(),
+        [PathBuf::new(), PathBuf::from("shared")]
+    );
     Ok(())
 }
 

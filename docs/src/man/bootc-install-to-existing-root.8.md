@@ -63,14 +63,12 @@ path exists on both sides and differs, the image's entry is used. Existing paths
 the image does not provide are preserved as local modifications. Top-level
 `/etc/passwd`, `group`, `shadow`, and `gshadow` are merged by record: image-only
 records remain, host-only records are added, and same-name host records win;
-an image account file displaced by a merge is saved in an adjacent
-`<filename>.bootc_<sha256>` backup. Matching `passwd` names must have equal
-UID/GID and matching `group` names equal GID; otherwise the merge fails. Shared
-directory metadata remains image-owned.
-Regular-file backups retain only owner read/write permission bits (at most mode
-`0600`);
-group/world and set-id/sticky bits are removed. The digest covers regular-file
-contents or, for a symlink, the raw link-target bytes.
+an image account file displaced by a merge is represented in the audit report
+by its SHA-256 digest; no account sidecar is created in `/etc`. The image's
+original account file remains available in the deployment's `/usr/etc`. Matching
+`passwd` names must have equal UID/GID and matching `group` names equal GID;
+otherwise the merge fails. Shared directories that receive carried additions
+use host metadata; untouched shared directories keep image metadata.
 
 Before installation proceeds, the reconciliation plan is printed for acceptance:
 the paths the image will overwrite and the existing paths preserved as local
@@ -98,16 +96,21 @@ unavailable for preflight.
 
 `--merge-etc-report` writes a versioned JSON audit report with the outcome, phase,
 reconciliation state, stable status and conflict codes, source image manifest digest
-(`source_digest`), and categorized path/action records. Schema version 4 separates
+(`source_digest`), and categorized path/action records. Schema version 5 separates
 intended actions in `plan` from successfully applied actions in `completed`; paths
 the image overwrites appear only in the plan, and completed actions remain empty
-unless reconciliation commits. Host-only entries superseded by install-generated
-configuration are informational plan entries and never appear in `completed`.
-`reconciliation_state` is
+unless reconciliation commits. The account-file merge entries include only the
+image-side `image_sha256`, never account contents. Host-only entries superseded by
+install-generated configuration are informational plan entries and never appear in
+`completed`; host directory metadata updates appear in both when reconciliation
+commits.
+Apply failures also include a terse `failure_summary` describing the boot and
+rollback state. `reconciliation_state` is
 `not_started`, `committed`, `rolled_back`, or `rollback_incomplete`. The report
-excludes file contents, account records, per-file hashes, symlink targets, and raw
-error messages. Preflight conflicts include safe paths and codes when known; other
-failures remain generic. Image `/usr/lib/passwd` and `/usr/lib/group` databases are
+excludes file contents, account records, host-file hashes, symlink targets, and raw
+error messages; `image_sha256` is the digest of the displaced image account file
+only. Preflight conflicts include safe paths and codes when known; other failures
+remain generic. Image `/usr/lib/passwd` and `/usr/lib/group` databases are
 validated only when effective `nsswitch.conf` enables the corresponding `altfiles`
 source and are never copied into `/etc`. Malformed or oversized active databases
 use `altfiles_account_conflict` and identify `/usr/lib/passwd` or `/usr/lib/group`;
@@ -134,10 +137,10 @@ the containing directory after namespace changes. This is not a crash-atomic
 multi-path transaction: a power loss can leave hidden `.bootc-etc-*` staging or
 undo entries in the deployment's `/etc` (symlink metadata cannot be synced via a
 file descriptor). After interruption, back up the affected `/etc` and inspect
-the report and each artifact alongside its visible path and any account-file
-`<filename>.bootc_<sha256>` sidecar. A `.stage.*` entry can be a staged output
-awaiting publication; `.backup.*` can be an unpublished account-file sidecar,
-and `.directory.*` is a temporary directory. Do not broadly delete `.bootc-etc-*`
+the report and each artifact alongside its visible path. A `.stage.*` entry can
+be a staged output awaiting publication or a displaced entry retained for
+rollback; `.directory.*` is a temporary directory. Account-file originals are
+not stored as `/etc` sidecars. Do not broadly delete `.bootc-etc-*`
 entries. Remove one only after confirming it is redundant or empty and preserving
 any displaced data; if its role is ambiguous, leave it in place and seek help
 before retrying or cleaning up.

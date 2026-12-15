@@ -323,7 +323,10 @@ For non-account paths, existing entries the image does not provide are kept as
 local modifications, and image-only entries remain. Where a path exists on both
 sides and differs, the image's entry is used; the overwritten host paths are
 reported in the acceptance prompt and the audit plan. Shared directories merge
-their children and retain image metadata.
+their children; directories that receive preserved host entries keep the host's
+metadata (matching OSTree's behavior for changed directories), while untouched
+shared directories keep image metadata. Changed directory metadata is recorded
+in the audit report.
 
 The top-level `/etc/passwd`, `group`, `shadow`, and `gshadow` files merge by record.
 Image-only records remain and host-only records are added. Same-name host records
@@ -358,14 +361,16 @@ later image that starts shipping a preserved path does not reclaim it.
 appear in the audit report currently makes the merge fail.
 
 An audit report and count summary are written by default; `--merge-etc-report PATH`
-overrides the report location. Version 4 separates the preflight `plan` from
+overrides the report location. Version 5 separates the preflight `plan` from
 `completed` actions; overwritten paths appear only in the plan. `reconciliation_state`
 is `not_started`, `committed`, `rolled_back`, or `rollback_incomplete`.
 Install-generated entries that supersede host-only entries are informational plan
 items and do not appear in `completed`.
 The final summary prints the report path and its `scope`; the JSON report contains
 the same scope and safe path/action codes, but no file contents, account records,
-per-file hashes, symlink targets, or raw errors. Malformed or oversized active image
+or raw errors, and no host-file hashes; the image-side `image_sha256` digest of a
+displaced image account file is recorded so the original can be recovered from the
+image or the deployment's `/usr/etc`. Malformed or oversized active image
 altfiles databases identify their `/usr/lib/passwd` or `/usr/lib/group` source with
 the `altfiles_account_conflict` code; `/etc` account-data conflicts use
 `account_conflict`. See the
