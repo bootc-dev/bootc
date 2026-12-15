@@ -49,41 +49,30 @@ digraph {
 		 label="tar::write_tar";
 		 write_tar_src[label="src"];
 		 write_tar_filtered_result[label="filtered_result"];
-		 write_tar_output_copier[label="output_copier"];
 		 import_blob -> write_tar_src;
-		 write_tar_ostree_commit_process[label="<ostree commit process>"];
-		 write_tar_child_stdin[label="child_stdin"];
-		 write_tar_ostree_commit_process -> write_tar_child_stdin;
+		 write_tar_pipe[label="pipe()"];
+		 write_tar_tar_tx[label="tar_tx"];
+		 write_tar_tar_rx[label="tar_rx"];
+		 write_tar_pipe -> write_tar_tar_tx;
+		 write_tar_pipe -> write_tar_tar_rx;
+		 write_tar_filter_ok[label="filter_ok (oneshot)"];
+		 write_tar_filtered_result -> write_tar_filter_ok[label="send(is_ok)"];
 
-		 subgraph cluster_write_tar_status_future {
-			  label="status Future";
-			  write_tar_status_future_r[label="r"];
+		 subgraph cluster_write_tar_commit_future {
+			  label="commit Future (spawn_blocking: commit_tar_from_fd)";
+			  write_tar_commit_import[label="write_archive_to_mtree_from_fd"];
+			  write_tar_commit_write[label="write_mtree, write_commit"];
+			  write_tar_commit_wait[label="wait for filter_ok"];
+			  write_tar_commit_ref[label="set ref, commit transaction"];
+			  write_tar_commit_import -> write_tar_commit_write -> write_tar_commit_wait -> write_tar_commit_ref;
 		 }
 
-		 write_tar_r[label="r"];
-		 write_tar_ostree_commit_process -> write_tar_r[label="spawn()"];
-		 write_tar_r -> write_tar_status_future_r;
+		 write_tar_tar_rx -> write_tar_commit_import;
+		 write_tar_filter_ok -> write_tar_commit_wait;
 
-		 subgraph cluster_write_tar_output_copier_future {
-			  label="output_copier Future";
-			  write_tar_output_copier_future_child_stdout[label="child_stdout"];
-			  write_tar_output_copier_future_child_stderr[label="child_stderr"];
-		 }
-
-		 write_tar_ostree_commit_process -> write_tar_output_copier_future_child_stdout;
-		 write_tar_ostree_commit_process -> write_tar_output_copier_future_child_stderr;
-
-
-		write_tar_filtered_result2[label="filtered_result (in try_join block)"];
-
-		write_tar_status_future_r -> write_tar_filtered_result2[label="tokio::try_join!"];
-		write_tar_filtered_result -> write_tar_filtered_result2[label="tokio::try_join!"];
-
-		write_tar_output_copier_await[label="output_copier.await"];
-		write_tar_filtered_result2 -> write_tar_output_copier_await;
-		write_tar_output_copier -> write_tar_output_copier_await;
-
-		write_tar_output_copier_future_child_stderr -> write_tar_output_copier[ltail=cluster_write_tar_output_copier_future];
+		write_tar_result[label="(filtered, commit)"];
+		write_tar_filtered_result -> write_tar_result[label="tokio::join!"];
+		write_tar_commit_ref -> write_tar_result[label="tokio::join!", ltail=cluster_write_tar_commit_future];
 	}
 
 	subgraph cluster_filter_tar_async {
@@ -113,7 +102,7 @@ digraph {
 		write_tar_src -> filter_tar_async_src;
 		filter_tar_async_tx_buf[label="tx_buf"];
 		filter_tar_async_rx_buf[label="rx_buf"];
-		write_tar_child_stdin -> filter_tar_async_dest;
+		write_tar_tar_tx -> filter_tar_async_dest;
 		filter_tar_async_src -> tar_transformer_src;
 		filter_tar_async_tx_buf -> tar_transformer_tx_buf;
 		filter_tar_async_rx_buf -> filter_tar_async_copier_future_rx_buf[label="&mut"];
@@ -134,6 +123,6 @@ digraph {
 
 	}
 
-	write_tar_output_copier_await -> import_r[ltail=cluster_write_tar];
+	write_tar_result -> import_r[ltail=cluster_write_tar];
 
 }

@@ -12,21 +12,18 @@ use crate::generic_decompress::Decompressor;
 use anyhow::{Context, anyhow};
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 
-use cap_std::io_lifetimes;
 use cap_std_ext::cap_std::fs::Dir;
-use cap_std_ext::cmdext::{CapStdExtCommandExt, CmdFds};
-use cap_std_ext::{cap_std, cap_tempfile};
+use cap_std_ext::cap_tempfile;
 use containers_image_proxy::oci_spec::image as oci_image;
 use fn_error_context::context;
-use ostree::gio;
-use ostree::prelude::FileExt;
+use ostree::prelude::Cast;
+use ostree::{gio, glib};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufWriter, Seek, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
-use std::process::Stdio;
-use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::instrument;
 
 // Exclude things in https://www.freedesktop.org/wiki/Software/systemd/APIFileSystems/
@@ -115,27 +112,6 @@ pub struct WriteTarResult {
     pub commit: String,
     /// Number of paths in a prefix (e.g. `/var` or `/boot`) which were discarded.
     pub filtered: BTreeMap<String, u32>,
-}
-
-// Copy of logic from https://github.com/ostreedev/ostree/pull/2447
-// to avoid waiting for backport + releases
-fn sepolicy_from_base(repo: &ostree::Repo, base: &str) -> Result<tempfile::TempDir> {
-    let cancellable = gio::Cancellable::NONE;
-    let policypath = "usr/etc/selinux";
-    let tempdir = tempfile::tempdir()?;
-    let (root, _) = repo.read_commit(base, cancellable)?;
-    let policyroot = root.resolve_relative_path(policypath);
-    if policyroot.query_exists(cancellable) {
-        let policydest = tempdir.path().join(policypath);
-        std::fs::create_dir_all(policydest.parent().unwrap())?;
-        let opts = ostree::RepoCheckoutAtOptions {
-            mode: ostree::RepoCheckoutMode::User,
-            subpath: Some(Path::new(policypath).to_owned()),
-            ..Default::default()
-        };
-        repo.checkout_at(Some(&opts), ostree::AT_FDCWD, policydest, base, cancellable)?;
-    }
-    Ok(tempdir)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -381,14 +357,73 @@ async fn filter_tar_async(
 
         Ok(r)
     });
-    let copier = tokio::io::copy(&mut rx_buf, &mut dest);
+    let copier = async move {
+        let r = tokio::io::copy(&mut rx_buf, &mut dest).await;
+        // If the destination stopped reading, this unblocks the transformer's writes
+        drop(rx_buf);
+        r
+    };
     let (r, v) = tokio::join!(tar_transformer, copier);
     let _v: u64 = v?;
     r?
 }
 
+/// Commit the tar stream read from `fd`, and point `refname` at the commit.
+///
+/// This does what `ostree commit --tree=tar=... --tar-autocreate-parents
+/// --no-bindings` does. The filter writing to `fd` may fail partway, and
+/// libarchive may accept a tar cut off between two entries as complete. So the
+/// commit is kept only once `filter_ok` says the filter finished.
+fn commit_tar_from_fd(
+    repo: &ostree::Repo,
+    fd: OwnedFd,
+    refname: &str,
+    sepolicy_base: Option<&str>,
+    filter_ok: tokio::sync::oneshot::Receiver<bool>,
+) -> Result<String> {
+    let cancellable = gio::Cancellable::NONE;
+    let txn = repo.auto_transaction(cancellable)?;
+    let modifier = sepolicy_base
+        .map(|base| {
+            let modifier =
+                ostree::RepoCommitModifier::new(ostree::RepoCommitModifierFlags::NONE, None);
+            modifier.set_sepolicy_from_commit(repo, base, cancellable)?;
+            anyhow::Ok(modifier)
+        })
+        .transpose()
+        .context("tar: Preparing sepolicy")?;
+
+    let mtree = ostree::MutableTree::new();
+    repo.write_archive_to_mtree_from_fd(
+        fd.as_raw_fd(),
+        &mtree,
+        modifier.as_ref(),
+        true,
+        cancellable,
+    )
+    .context("Importing tar")?;
+    // Close our end, so a filter still writing gets an error instead of blocking
+    drop(fd);
+    let root = repo.write_mtree(&mtree, cancellable)?;
+    let root = root
+        .downcast_ref::<ostree::RepoFile>()
+        .ok_or_else(|| anyhow!("write_mtree didn't return a RepoFile"))?;
+    let metadata = glib::VariantDict::new(None);
+    metadata.insert("ostree.importer.version", env!("CARGO_PKG_VERSION"));
+    let metadata = metadata.end();
+    let commit = repo.write_commit(None, None, None, Some(&metadata), root, cancellable)?;
+
+    // The sender is dropped without sending only if write_tar was dropped
+    if !filter_ok.blocking_recv().unwrap_or(false) {
+        // Dropping the guard aborts the transaction
+        anyhow::bail!("tar filter failed");
+    }
+    repo.transaction_set_ref(None, refname, Some(&commit));
+    txn.commit(cancellable)?;
+    Ok(commit.into())
+}
+
 /// Write the contents of a tarball as an ostree commit.
-#[allow(unsafe_code)] // For raw fd bits
 #[instrument(level = "debug", skip_all)]
 pub async fn write_tar(
     repo: &ostree::Repo,
@@ -397,61 +432,7 @@ pub async fn write_tar(
     refname: &str,
     options: Option<WriteTarOptions>,
 ) -> Result<WriteTarResult> {
-    let repo = repo.clone();
     let options = options.unwrap_or_default();
-    let sepolicy = if options.selinux {
-        if let Some(base) = options.base {
-            Some(sepolicy_from_base(&repo, &base).context("tar: Preparing sepolicy")?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let mut c = std::process::Command::new("ostree");
-    // Unset G_MESSAGES_DEBUG to prevent GLib debug messages from corrupting stdout.
-    // When G_MESSAGES_DEBUG is set (e.g., "all"), GLib and OSTree emit debug messages
-    // to stdout instead of stderr, which corrupts the commit hash we parse from
-    // the subprocess output. This causes derived layer content to be silently lost
-    // during container imports.
-    c.env_remove("G_MESSAGES_DEBUG");
-    let repofd = repo.dfd_as_file()?;
-    let repofd: Arc<io_lifetimes::OwnedFd> = Arc::new(repofd.into());
-    {
-        let c = c
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .args(["commit"]);
-        let mut fds = CmdFds::new();
-        fds.take_fd_n(repofd.clone(), 3);
-        c.take_fds(fds);
-        c.arg("--repo=/proc/self/fd/3");
-        if let Some(sepolicy) = sepolicy.as_ref() {
-            c.arg("--selinux-policy");
-            c.arg(sepolicy.path());
-        }
-        c.arg(format!(
-            "--add-metadata-string=ostree.importer.version={}",
-            env!("CARGO_PKG_VERSION")
-        ));
-        c.args([
-            "--no-bindings",
-            "--tar-autocreate-parents",
-            "--tree=tar=/proc/self/fd/0",
-            "--branch",
-            refname,
-        ]);
-    }
-    let mut c = tokio::process::Command::from(c);
-    c.kill_on_drop(true);
-    let mut r = c.spawn()?;
-    tracing::trace!("Spawned ostree child process");
-    // Safety: We passed piped() for all of these
-    let child_stdin = r.stdin.take().unwrap();
-    let mut child_stdout = r.stdout.take().unwrap();
-    let mut child_stderr = r.stderr.take().unwrap();
-    // Copy the filtered tar stream to child stdin
     let import_config = TarImportConfig {
         allow_nonusr: options.allow_nonusr,
         remap_factory_var: !options.retain_var,
@@ -459,59 +440,54 @@ pub async fn write_tar(
     let repo_tmpdir = Dir::reopen_dir(&repo.dfd_borrow())?
         .open_dir("tmp")
         .context("Getting repo tmpdir")?;
-    let filtered_result =
-        filter_tar_async(src, media_type, child_stdin, &import_config, repo_tmpdir);
-    let output_copier = async move {
-        // Gather stdout/stderr to buffers
-        let mut child_stdout_buf = String::new();
-        let mut child_stderr_buf = String::new();
-        let (_a, _b) = tokio::try_join!(
-            child_stdout.read_to_string(&mut child_stdout_buf),
-            child_stderr.read_to_string(&mut child_stderr_buf)
-        )?;
-        Ok::<_, anyhow::Error>((child_stdout_buf, child_stderr_buf))
-    };
+    let sepolicy_base = options.base.filter(|_| options.selinux);
 
-    // We must convert the child exit status here to an error to
-    // ensure we break out of the try_join! below.
-    let status = async move {
-        let status = r.wait().await?;
-        if !status.success() {
-            return Err(anyhow!("Failed to commit tar: {:?}", status));
-        }
-        anyhow::Ok(())
+    // The filter writes the tar into this pipe, and libostree reads it on a
+    // blocking thread.
+    let (tar_tx, tar_rx) = tokio::net::unix::pipe::pipe()?;
+    let tar_rx = tar_rx.into_blocking_fd()?;
+    let (filter_ok_tx, filter_ok_rx) = tokio::sync::oneshot::channel();
+    let commit = {
+        let repo = repo.clone();
+        let refname = refname.to_owned();
+        crate::tokio_util::spawn_blocking_flatten(move || {
+            commit_tar_from_fd(
+                &repo,
+                tar_rx,
+                &refname,
+                sepolicy_base.as_deref(),
+                filter_ok_rx,
+            )
+        })
     };
-    tracing::debug!("Waiting on child process");
-    let (filtered_result, child_stdout) =
-        match tokio::try_join!(status, filtered_result).context("Processing tar") {
-            Ok(((), filtered_result)) => {
-                let (child_stdout, _) = output_copier.await.context("Copying child output")?;
-                (filtered_result, child_stdout)
-            }
-            Err(e) => {
-                if let Ok((_, child_stderr)) = output_copier.await {
-                    // Avoid trailing newline
-                    let child_stderr = child_stderr.trim();
-                    Err(e.context(child_stderr.to_string()))?
-                } else {
-                    Err(e)?
-                }
-            }
-        };
-    drop(sepolicy);
+    let filtered = async move {
+        let r = filter_tar_async(src, media_type, tar_tx, &import_config, repo_tmpdir).await;
+        // The receiver is gone only if the commit already failed
+        let _ = filter_ok_tx.send(r.is_ok());
+        r
+    };
+    // Wait for both, so the transaction is over before we return
+    match tokio::join!(filtered, commit) {
+        (Ok(filtered), Ok(commit)) => Ok(WriteTarResult { commit, filtered }),
+        (Err(e), Ok(_)) | (Ok(_), Err(e)) => Err(e),
+        // A failed commit stops reading, which breaks the filter's pipe
+        (Err(filter_err), Err(commit_err)) if is_broken_pipe(&filter_err) => Err(commit_err),
+        (Err(filter_err), Err(_)) => Err(filter_err),
+    }
+}
 
-    tracing::trace!("tar written successfully");
-    // TODO: trim string in place
-    let s = child_stdout.trim();
-    Ok(WriteTarResult {
-        commit: s.to_string(),
-        filtered: filtered_result,
-    })
+/// Whether the error chain contains a broken pipe.
+fn is_broken_pipe(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .any(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cap_std_ext::cap_std;
+    use oci_image::MediaType::ImageLayer;
     use std::io::Cursor;
 
     #[test]
@@ -699,6 +675,245 @@ mod tests {
             found_remapped,
             "Expected remapped file at usr/{pax_path} not found in output"
         );
+        Ok(())
+    }
+
+    fn header(kind: tar::EntryType, mode: u32) -> tar::Header {
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(kind);
+        h.set_mode(mode);
+        h.set_size(0);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(0);
+        h
+    }
+
+    /// Append a regular file, with its xattrs as PAX records.
+    fn append_file(
+        tar: &mut tar::Builder<Vec<u8>>,
+        path: &str,
+        data: &[u8],
+        xattrs: &[(&str, &[u8])],
+    ) -> Result<()> {
+        if !xattrs.is_empty() {
+            let mut pax = Vec::new();
+            for (k, v) in xattrs {
+                // A record is "LEN KEY=VALUE\n", where LEN counts its own digits
+                let rest = format!(" SCHILY.xattr.{k}=").len() + v.len() + 1;
+                let mut digits = 1;
+                while (digits + rest).to_string().len() != digits {
+                    digits += 1;
+                }
+                pax.extend_from_slice(format!("{} SCHILY.xattr.{k}=", digits + rest).as_bytes());
+                pax.extend_from_slice(v);
+                pax.push(b'\n');
+            }
+            let mut h = header(tar::EntryType::XHeader, 0o644);
+            h.set_path("PaxHeader")?;
+            h.set_size(pax.len().try_into()?);
+            h.set_cksum();
+            tar.append(&h, pax.as_slice())?;
+        }
+        let mut h = header(tar::EntryType::Regular, 0o755);
+        h.set_size(data.len().try_into()?);
+        tar.append_data(&mut h, path, data)?;
+        Ok(())
+    }
+
+    fn append_link(
+        tar: &mut tar::Builder<Vec<u8>>,
+        kind: tar::EntryType,
+        path: &str,
+        target: &str,
+    ) -> Result<()> {
+        let mut h = header(kind, 0o777);
+        tar.append_link(&mut h, path, target)?;
+        Ok(())
+    }
+
+    /// A layer with hard links, symlinks, xattrs, and files whose parent
+    /// directories aren't in the tar.
+    fn test_layer() -> Result<Vec<u8>> {
+        use tar::EntryType::{Link, Symlink};
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut h = header(tar::EntryType::Directory, 0o700);
+        tar.append_data(&mut h, "usr/lib/", std::io::empty())?;
+        append_file(&mut tar, "usr/bin/hello", b"hello", &[])?;
+        append_file(
+            &mut tar,
+            "usr/lib/data",
+            b"data",
+            &[("user.test", b"value")],
+        )?;
+        append_link(&mut tar, Link, "usr/lib/data-link", "usr/lib/data")?;
+        append_link(&mut tar, Symlink, "usr/lib/sym", "data")?;
+        append_file(&mut tar, "etc/foo.conf", b"conf", &[])?;
+        Ok(tar.into_inner()?)
+    }
+
+    fn new_repo(td: &tempfile::TempDir) -> Result<ostree::Repo> {
+        use std::os::fd::AsFd;
+        let dir = Dir::open_ambient_dir(td.path(), cap_std::ambient_authority())?;
+        let mode = ostree::RepoMode::Archive;
+        Ok(ostree::Repo::create_at_dir(
+            dir.as_fd(),
+            "repo",
+            mode,
+            None,
+        )?)
+    }
+
+    fn ostree_cmd(td: &tempfile::TempDir) -> std::process::Command {
+        let mut c = std::process::Command::new("ostree");
+        c.arg(format!("--repo={}", td.path().join("repo").display()));
+        c
+    }
+
+    /// Commit a layer with the `ostree` CLI, the way write_tar used to.
+    async fn cli_commit(
+        td: &tempfile::TempDir,
+        repo: &ostree::Repo,
+        layer: &[u8],
+        sepolicy: Option<&Path>,
+    ) -> Result<String> {
+        let mut filtered = Vec::new();
+        let config = TarImportConfig {
+            allow_nonusr: false,
+            remap_factory_var: true,
+        };
+        let repo_tmpdir = Dir::reopen_dir(&repo.dfd_borrow())?.open_dir("tmp")?;
+        let src = Cursor::new(layer.to_vec());
+        filter_tar_async(src, ImageLayer, &mut filtered, &config, repo_tmpdir).await?;
+        let tarpath = td.path().join("filtered.tar");
+        std::fs::write(&tarpath, &filtered)?;
+        let mut c = ostree_cmd(td);
+        c.args([
+            "commit",
+            "--no-bindings",
+            "--tar-autocreate-parents",
+            "--orphan",
+        ])
+        .arg(format!("--tree=tar={}", tarpath.display()));
+        if let Some(sepolicy) = sepolicy {
+            c.arg("--selinux-policy").arg(sepolicy);
+        }
+        let out = c.output()?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "ostree commit failed: {stderr}");
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    }
+
+    /// The checksums of a commit's root directory, which cover all its content.
+    fn root_checksums(repo: &ostree::Repo, rev: &str) -> Result<(String, String)> {
+        let (root, _) = repo.read_commit(rev, gio::Cancellable::NONE)?;
+        let root = root.downcast::<ostree::RepoFile>().unwrap();
+        root.ensure_resolved()?;
+        let contents = root.tree_get_contents_checksum().unwrap();
+        let meta = root.tree_get_metadata_checksum().unwrap();
+        Ok((contents.into(), meta.into()))
+    }
+
+    /// The xattrs of a file in a commit, as text.
+    fn file_xattrs(repo: &ostree::Repo, rev: &str, path: &str) -> Result<String> {
+        use ostree::prelude::FileExt;
+        let (root, _) = repo.read_commit(rev, gio::Cancellable::NONE)?;
+        let f = root.resolve_relative_path(path);
+        let f = f.downcast::<ostree::RepoFile>().unwrap();
+        f.ensure_resolved()?;
+        let (_, _, xattrs) = repo.load_file(&f.checksum(), gio::Cancellable::NONE)?;
+        Ok(xattrs.to_string())
+    }
+
+    #[tokio::test]
+    async fn write_tar_matches_ostree_commit() -> Result<()> {
+        let host_policy = Path::new("/etc/selinux/targeted/contexts/files/file_contexts");
+        let layer = test_layer()?;
+        for selinux in [false, true] {
+            if selinux && !host_policy.exists() {
+                eprintln!("skipping SELinux: no policy in /etc/selinux");
+                continue;
+            }
+            let td = tempfile::tempdir()?;
+            let repo = new_repo(&td)?;
+            // A base commit holding the host's policy, in usr/etc/selinux
+            let policyroot = td.path().join("policyroot");
+            if selinux {
+                std::fs::create_dir_all(policyroot.join("usr/etc"))?;
+                let st = std::process::Command::new("cp")
+                    .args(["-a", "/etc/selinux"])
+                    .arg(policyroot.join("usr/etc/"))
+                    .status()?;
+                assert!(st.success());
+                let st = ostree_cmd(&td)
+                    .args(["commit", "--branch=base"])
+                    .arg(format!("--tree=dir={}", policyroot.display()))
+                    .stdout(std::process::Stdio::null())
+                    .status()?;
+                assert!(st.success());
+            }
+            let options = WriteTarOptions {
+                base: selinux.then(|| "base".into()),
+                selinux,
+                ..Default::default()
+            };
+
+            let src = Cursor::new(layer.clone());
+            let new = write_tar(&repo, src, ImageLayer, "new", Some(options)).await?;
+            assert_eq!(repo.resolve_rev("new", false)?.unwrap(), new.commit);
+            let sepolicy = selinux.then_some(policyroot.as_path());
+            let old = cli_commit(&td, &repo, &layer, sepolicy).await?;
+            assert_eq!(
+                root_checksums(&repo, &new.commit)?,
+                root_checksums(&repo, &old)?
+            );
+            let xattrs = file_xattrs(&repo, &new.commit, "usr/lib/data")?;
+            assert!(xattrs.contains("user.test"), "{xattrs}");
+            assert_eq!(xattrs.contains("security.selinux"), selinux, "{xattrs}");
+
+            let (commit, _) = repo.load_commit(&new.commit)?;
+            assert!(ostree::commit_get_parent(&commit).is_none());
+            let metadata = glib::VariantDict::new(Some(&commit.child_value(0)));
+            let version = metadata.lookup::<String>("ostree.importer.version")?;
+            assert_eq!(version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+            assert!(!metadata.contains("ostree.ref-binding"));
+        }
+        Ok(())
+    }
+
+    /// A failed filter or import returns its own error, and sets no ref.
+    #[tokio::test]
+    async fn write_tar_error() -> Result<()> {
+        // The tar crate refuses to write `..`, so set the name directly
+        let mut bad_path = tar::Builder::new(Vec::new());
+        append_file(&mut bad_path, "usr/bin/hello", b"hello", &[])?;
+        let mut h = header(tar::EntryType::Regular, 0o644);
+        let name = b"usr/../escape";
+        h.as_old_mut().name[..name.len()].copy_from_slice(name);
+        h.set_cksum();
+        bad_path.append(&h, std::io::empty())?;
+        append_file(&mut bad_path, "usr/bin/after", b"after", &[])?;
+
+        // libostree rejects the FIFO while the filter is still writing the big
+        // file, so the filter gets a broken pipe
+        let mut fifo = tar::Builder::new(Vec::new());
+        let mut h = header(tar::EntryType::Fifo, 0o644);
+        fifo.append_data(&mut h, "usr/lib/fifo", std::io::empty())?;
+        append_file(&mut fifo, "usr/lib/big", &vec![0u8; 4 << 20], &[])?;
+
+        for (layer, expected) in [(bad_path, "Invalid path"), (fifo, "Unsupported file type")] {
+            let td = tempfile::tempdir()?;
+            let repo = new_repo(&td)?;
+            let src = Cursor::new(layer.into_inner()?);
+            let r = write_tar(&repo, src, ImageLayer, "bad", None).await;
+            let e = format!("{:#}", r.unwrap_err());
+            assert!(e.contains(expected), "{e}");
+            assert!(!e.contains("Broken pipe"), "{e}");
+            assert!(repo.resolve_rev("bad", true)?.is_none());
+            // The failed import didn't leave a transaction behind
+            let src = Cursor::new(test_layer()?);
+            write_tar(&repo, src, ImageLayer, "good", None).await?;
+        }
         Ok(())
     }
 }
