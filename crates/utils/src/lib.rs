@@ -21,6 +21,8 @@ mod tracing_util;
 pub use tracing_util::*;
 mod uki;
 pub use uki::*;
+mod uefi;
+pub use uefi::*;
 
 /// The name of our binary
 pub const NAME: &str = "bootc";
