@@ -34,8 +34,8 @@ use crate::{
     },
     spec::{BootEntry, BootOrder, BootloaderKind, Host, HostSpec, ImageStatus},
     store::Storage,
-    utils::{EfiError, read_uefi_var},
 };
+use bootc_utils::{EfiError, read_uefi_var};
 
 use std::str::FromStr;
 

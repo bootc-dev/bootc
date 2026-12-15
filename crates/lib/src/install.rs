@@ -161,10 +161,10 @@ use std::time::Duration;
 
 use aleph::InstallAleph;
 use anyhow::{Context, Result, anyhow, ensure};
-use bootc_utils::CommandRunExt;
 use bootc_utils::journal_ids::{
     INSTALL_EXISTING_ROOT_JOURNAL_ID, INSTALL_FILESYSTEM_JOURNAL_ID, INSTALL_FINALIZE_JOURNAL_ID,
 };
+use bootc_utils::{CommandRunExt, EFIVARFS};
 use camino::Utf8Path;
 use camino::Utf8PathBuf;
 use canon_json::CanonJsonSerialize;
@@ -231,8 +231,6 @@ pub(crate) const DESTRUCTIVE_CLEANUP: &str = "etc/bootc-destructive-cleanup";
 const LOST_AND_FOUND: &str = "lost+found";
 /// The mount path for selinux
 const SELINUXFS: &str = "/sys/fs/selinux";
-/// The mount path for uefi
-pub(crate) const EFIVARFS: &str = "/sys/firmware/efi/efivars";
 pub(crate) const ARCH_USES_EFI: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
 
 pub(crate) const EFI_LOADER_INFO: &str = "LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
