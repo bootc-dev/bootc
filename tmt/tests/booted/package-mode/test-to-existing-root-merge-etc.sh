@@ -78,6 +78,7 @@ case ${TMT_REBOOT_COUNT:-0} in
         test "$(<"$new_etc/bootc-tmt-merge/image-only.conf")" = image-only
         test "$(stat -c '%a' -- "$new_etc/bootc-tmt-merge")" = 700
         grep -Fqx -- "$fstab_sentinel" "$new_etc/fstab"
+        test ! -e "$new_etc/.updated"
 
         grep -Fqx -- 'root:x:0:' "$new_etc/group"
         grep -Fqx -- 'bootc-image-only:x:62001:' "$new_etc/group"

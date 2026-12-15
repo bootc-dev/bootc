@@ -67,6 +67,7 @@ fn host_priority_plans_additions_and_reports_overwritten_paths() -> anyhow::Resu
     host.open_dir("shared")?
         .set_permissions(".", cap_std::fs::Permissions::from_mode(0o700))?;
     host.write("host-only", b"host")?;
+    host.write(".updated", b"regeneration marker")?;
 
     let (image_tree, host_tree) = traverse_etc_host_priority(&image, &host)?;
     let plan = plan_host_priority_reconciliation(&image_tree, &host_tree)?;
@@ -79,6 +80,35 @@ fn host_priority_plans_additions_and_reports_overwritten_paths() -> anyhow::Resu
     assert!(plan.host_metadata_directories().is_empty());
     assert!(plan.account_paths().is_empty());
     assert!(plan.unmergable_paths().is_empty());
+    Ok(())
+}
+
+#[test]
+fn host_priority_skips_the_condition_needs_update_marker() -> anyhow::Result<()> {
+    let tempdir = cap_std_ext::cap_tempfile::tempdir(cap_std::ambient_authority())?;
+    tempdir.create_dir("image")?;
+    tempdir.create_dir("host")?;
+    let image = tempdir.open_dir("image")?;
+    let host = tempdir.open_dir("host")?;
+
+    host.write(".updated", b"regeneration marker")?;
+    host.create_dir_all("nested")?;
+    let nested = host.open_dir("nested")?;
+    nested.write(".updated", b"ordinary nested file")?;
+    host.write("ordinary", b"carried")?;
+
+    let (image_tree, host_tree) = traverse_etc_host_priority(&image, &host)?;
+    let plan = plan_host_priority_reconciliation(&image_tree, &host_tree)?;
+
+    assert_eq!(
+        plan.added_paths(),
+        [
+            PathBuf::from("nested"),
+            PathBuf::from("nested/.updated"),
+            PathBuf::from("ordinary")
+        ]
+    );
+    assert!(!plan.added_paths().contains(&PathBuf::from(".updated")));
     Ok(())
 }
 

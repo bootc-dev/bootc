@@ -610,7 +610,9 @@ fn plan_host_priority_directory(
                 let host_leaf = &host_leaves[host_id.0];
                 if !is_supported_reconciliation_leaf(host_leaf) {
                     push_host_priority_conflict(plan, &current_path, "unsupported host inode type");
-                } else if !is_account_path(&current_path) {
+                } else if !is_account_path(&current_path)
+                    && !is_machine_generated_path(&current_path)
+                {
                     plan.added.push(current_path.clone());
                 }
             }
@@ -638,6 +640,15 @@ fn plan_host_priority_directory(
 
         current_path.pop();
     }
+}
+
+/// Paths that only exist because machine tooling regenerates them on demand.
+/// Carrying them into a deployment whose regeneration machinery just reset
+/// them would suppress the first-boot updates they exist to trigger.
+fn is_machine_generated_path(path: &Path) -> bool {
+    // systemd's ConditionNeedsUpdate marker: ostree's finalize deliberately
+    // removes it so first-boot ldconfig/sysusers/hwdb updates run.
+    path == Path::new(".updated")
 }
 
 fn collect_unsupported_paths(

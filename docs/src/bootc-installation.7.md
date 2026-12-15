@@ -355,7 +355,9 @@ invocation without it fails instead of proceeding silently. Include any required
 changes to image-provided configuration in the image itself. Because
 image-provided paths always follow the image, later
 upgrades update them; preserved paths persist like any local `/etc` change, and a
-later image that starts shipping a preserved path does not reclaim it.
+later image that starts shipping a preserved path does not reclaim it. After the
+conversion, `ostree admin config-diff` lists the deployment's `/etc` differences
+from the image defaults and is the recommended way to review the result.
 
 **Known limitation:** A non-UTF-8 or control-character `/etc` path that must
 appear in the audit report currently makes the merge fail.
