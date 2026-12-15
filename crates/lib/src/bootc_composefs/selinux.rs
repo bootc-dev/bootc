@@ -151,6 +151,34 @@ pub(crate) fn are_selinux_policies_compatible(
     Ok(sl_policy_match)
 }
 
+/// libsemanage stages each transaction in a tmp directory under the policy
+/// store `etc/selinux/<SELINUXTYPE>/tmp`. A leftover `tmp` from an interrupted
+/// transaction makes the next `semodule` run fail, so remove it from the staged
+/// store before rebuilding
+fn prune_stale_semanage_state(etc: &Dir) -> Result<()> {
+    let Some(config) = etc.read_to_string_optional("selinux/config")? else {
+        return Ok(());
+    };
+
+    let Some(policy_type) = config
+        .lines()
+        .find_map(|l| l.strip_prefix(SELINUX_TYPE))
+        .map(str::trim)
+    else {
+        tracing::debug!("No SELINUXTYPE in selinux config; skipping tmp prune");
+        return Ok(());
+    };
+
+    let tmp_dir = format!("selinux/{policy_type}/tmp");
+    if etc.exists(&tmp_dir) {
+        tracing::info!("Pruning stale semanage transaction dir {tmp_dir}");
+        etc.remove_dir_all(&tmp_dir)
+            .with_context(|| format!("Removing {tmp_dir}"))?;
+    }
+
+    Ok(())
+}
+
 #[context("Finalizing SeLinux Policy")]
 pub(crate) fn finalize_selinux_policy(
     storage: &Storage,
@@ -189,7 +217,11 @@ pub(crate) fn finalize_selinux_policy(
         MountType::Bind => &staged_etc,
     };
 
-    if !mounted_staged_depl.fd.exists(SELINUX_CONFIG_PATH) {
+    // Prune stale libsemanage transaction state the /etc merge may have carried
+    // into the staged store, so the refresh below doesn't fail on it
+    let state_dir = Dir::open_ambient_dir(staged_state, ambient_authority())?;
+
+    if !state_dir.exists(SELINUX_CONFIG_PATH) {
         tracing::debug!("No SeLinux config found in merged etc. Skipping selinux policy rebuild");
         return Ok(());
     }
@@ -202,6 +234,13 @@ pub(crate) fn finalize_selinux_policy(
         );
         return Ok(());
     }
+
+    let staged_etc_dir = Dir::open_ambient_dir(etc_bind_src.as_std_path(), ambient_authority())?;
+
+    // This is best effort so we don't throw an error here if we fail
+    if let Err(e) = prune_stale_semanage_state(&staged_etc_dir) {
+        tracing::warn!("Failed to prune stale semanage state: {e:#}");
+    };
 
     let utf8_chroot_path = Utf8Path::from_path(mounted_staged_depl.dir.path())
         .ok_or_else(|| anyhow::anyhow!("Composefs mount point is not a valid UTF-8 path"))?;
