@@ -72,7 +72,9 @@
 //! an image account file displaced by a merge is kept in an adjacent
 //! digest-named backup. Shared directory metadata remains image-owned. The
 //! full tree is preflighted before boot changes, and conflicts prevent changes
-//! to the new deployment's `/etc`.
+//! to the new deployment's `/etc`. A host `/etc/fstab` is always retained,
+//! including when the image ships its own. When root SSH keys are configured,
+//! an install-generated `bootc-root-ssh.conf` supersedes a host-only copy.
 //!
 
 mod mountinfo;
@@ -1670,7 +1672,7 @@ pub(crate) fn validate_exclusions(exclusions: &[String]) -> Result<Vec<String>> 
         .collect()
 }
 
-const AUDIT_SCHEMA_VERSION: u32 = 3;
+const AUDIT_SCHEMA_VERSION: u32 = 4;
 const AUDIT_DEFAULT_RELATIVE_PATH: &str = "var/lib/bootc/install-merge-etc";
 const XATTR_INITIAL_BUFFER_SIZE: usize = 256;
 const XATTR_MAX_BUFFER_SIZE: usize = 64 * 1024;
@@ -1874,6 +1876,7 @@ struct MergeEtcAuditCounts {
     overwritten_by_image: usize,
     account_file_merges: usize,
     backups: usize,
+    install_generated_entries_superseded: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1883,6 +1886,7 @@ struct MergeEtcAuditActions {
     overwritten_by_image: Vec<MergeEtcAuditEntry>,
     account_file_merges: Vec<MergeEtcAuditEntry>,
     backups: Vec<MergeEtcAuditEntry>,
+    install_generated_entries_superseded: Vec<MergeEtcAuditEntry>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1910,11 +1914,13 @@ impl MergeEtcAuditActions {
                 overwritten_by_image: 0,
                 account_file_merges: 0,
                 backups: 0,
+                install_generated_entries_superseded: 0,
             },
             added_host_only_paths: Vec::new(),
             overwritten_by_image: Vec::new(),
             account_file_merges: Vec::new(),
             backups: Vec::new(),
+            install_generated_entries_superseded: Vec::new(),
         }
     }
 
@@ -1924,6 +1930,7 @@ impl MergeEtcAuditActions {
             overwritten_by_image: self.overwritten_by_image.len(),
             account_file_merges: self.account_file_merges.len(),
             backups: self.backups.len(),
+            install_generated_entries_superseded: self.install_generated_entries_superseded.len(),
         };
     }
 }
@@ -2009,6 +2016,13 @@ impl MergeEtcAuditState {
             .collect::<Result<Vec<_>>>()?;
         let mut accounts = Vec::new();
         let mut backups = Vec::new();
+        let mut superseded = Vec::new();
+        for path in preflight.superseded_paths() {
+            superseded.push(audit_entry(
+                path,
+                "install_generated_entry_superseded_host_entry",
+            )?);
+        }
         for directory in &preflight.directories {
             added.push(audit_entry(&directory.path, "added_from_host")?);
         }
@@ -2039,6 +2053,7 @@ impl MergeEtcAuditState {
         self.report.plan.overwritten_by_image = overwritten;
         self.report.plan.account_file_merges = accounts;
         self.report.plan.backups = backups;
+        self.report.plan.install_generated_entries_superseded = superseded;
         self.report.plan.refresh_counts();
         self.active = true;
         Ok(())
@@ -2102,6 +2117,10 @@ impl MergeEtcAuditState {
     pub(crate) fn reconciliation_committed(&mut self) {
         self.report.completed = self.report.plan.clone();
         self.report.completed.overwritten_by_image.clear();
+        self.report
+            .completed
+            .install_generated_entries_superseded
+            .clear();
         self.report.completed.refresh_counts();
         self.report.reconciliation_state = "committed";
     }
@@ -2207,16 +2226,21 @@ impl MergeEtcAuditState {
 
     pub(crate) fn summary(&self) -> String {
         format!(
-            "--merge-etc {}: planned {} host-only paths, {} overwritten by image, {} account files, {} backups; completed {} host-only paths, {} overwritten by image, {} account files, {} backups; {} conflicts ({}, scope: {})",
+            "--merge-etc {}: planned {} host-only paths, {} overwritten by image, {} account files, {} backups, {} install-generated supersessions; completed {} host-only paths, {} overwritten by image, {} account files, {} backups, {} install-generated supersessions; {} conflicts ({}, scope: {})",
             self.report.outcome,
             self.report.plan.counts.added_host_only_paths,
             self.report.plan.counts.overwritten_by_image,
             self.report.plan.counts.account_file_merges,
             self.report.plan.counts.backups,
+            self.report.plan.counts.install_generated_entries_superseded,
             self.report.completed.counts.added_host_only_paths,
             self.report.completed.counts.overwritten_by_image,
             self.report.completed.counts.account_file_merges,
             self.report.completed.counts.backups,
+            self.report
+                .completed
+                .counts
+                .install_generated_entries_superseded,
             self.report.conflicts.len(),
             self.report.report_path,
             self.report.scope,
@@ -2561,7 +2585,7 @@ enum HostPriorityEntryKind {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct HostPriorityOperation {
     output: HostPriorityEntry,
     displaced: Option<HostPriorityEntry>,
@@ -2575,6 +2599,7 @@ pub(crate) struct EtcHostPriorityPreflight {
     directories: Vec<HostPriorityEntry>,
     overwritten: Vec<PathBuf>,
     preserved: Vec<PathBuf>,
+    superseded: Vec<PathBuf>,
     account_paths: Vec<PathBuf>,
     labels: Vec<(PathBuf, u32)>,
     staged_etc: CapStdDir,
@@ -2589,6 +2614,10 @@ impl EtcHostPriorityPreflight {
 
     pub(crate) fn preserved_paths(&self) -> &[PathBuf] {
         &self.preserved
+    }
+
+    pub(crate) fn superseded_paths(&self) -> &[PathBuf] {
+        &self.superseded
     }
 
     pub(crate) fn account_paths(&self) -> &[PathBuf] {
@@ -2616,6 +2645,7 @@ pub(crate) fn prompt_merge_etc_plan(
 ) -> Result<()> {
     let overwritten = preflight.overwritten_paths();
     let preserved = preflight.preserved_paths();
+    let superseded = preflight.superseded_paths();
     let accounts = preflight.account_paths();
     writeln!(output, "--merge-etc reconciliation plan:")?;
     if acknowledged {
@@ -2640,6 +2670,13 @@ pub(crate) fn prompt_merge_etc_plan(
         "Existing paths preserved as local modifications",
         preserved,
     )?;
+    if !superseded.is_empty() {
+        write_plan_paths(
+            output,
+            "Host entries superseded by install-generated configuration",
+            superseded,
+        )?;
+    }
     let account_paths = accounts
         .iter()
         .map(|path| path.display().to_string())
@@ -2767,35 +2804,6 @@ fn preflight_etc_host_priority_impl(
         }));
     }
 
-    // These files are generated after deployment and must remain fatal even
-    // when host-priority reconciliation would otherwise preserve the host.
-    for (path, reason) in [
-        (
-            Path::new("fstab"),
-            "is generated or replaced during installation",
-        ),
-        (
-            Path::new("tmpfiles.d/bootc-root-ssh.conf"),
-            "is generated during installation when root SSH keys are configured",
-        ),
-    ] {
-        if path == Path::new("tmpfiles.d/bootc-root-ssh.conf")
-            && !root_ssh_authorized_keys_configured
-        {
-            continue;
-        }
-        if generated_path_conflict(root_etc, path)?
-            || generated_path_conflict(usr_etc, path)?
-            || generated_path_conflict(host_etc, path)?
-        {
-            return Err(preflight_conflict_error(
-                anyhow::anyhow!("/etc/{} {reason}", path.display()),
-                [path.to_path_buf()],
-                "generated_path_conflict",
-            ));
-        }
-    }
-
     let altfiles = if let Some(image_root) = image_root {
         let (passwd, group) =
             effective_nsswitch_altfiles(root_etc, usr_etc, host_etc, &image_tree, &host_tree)?;
@@ -2832,7 +2840,30 @@ fn preflight_etc_host_priority_impl(
         None
     };
 
-    let estimate = estimate_staging_space(&plan, root_etc, usr_etc, host_etc)?;
+    let fstab_path = Path::new("fstab");
+    let root_ssh_path = Path::new("tmpfiles.d/bootc-root-ssh.conf");
+    let host_fstab_fingerprint = etc_merge::host_priority_entry_snapshot(&host_tree, fstab_path);
+    let image_fstab_fingerprint =
+        etc_merge::host_priority_entry_snapshot(image_tree.tree(), fstab_path);
+    let preserve_shipped_fstab =
+        host_fstab_fingerprint.is_some() && image_fstab_fingerprint.is_some();
+    let superseded = if root_ssh_authorized_keys_configured
+        && etc_merge::host_priority_entry_snapshot(image_tree.tree(), root_ssh_path).is_none()
+        && etc_merge::host_priority_entry_snapshot(&host_tree, root_ssh_path).is_some()
+        && plan.added_paths().iter().any(|path| path == root_ssh_path)
+    {
+        vec![root_ssh_path.to_path_buf()]
+    } else {
+        Vec::new()
+    };
+    let estimate = estimate_staging_space(
+        &plan,
+        root_etc,
+        usr_etc,
+        host_etc,
+        &superseded,
+        preserve_shipped_fstab,
+    )?;
     ensure_staging_space(staging_parent_fd, estimate, staging_available_override)?;
 
     // Stage on the physical target root, never in TMPDIR and never inside the
@@ -2986,10 +3017,35 @@ fn preflight_etc_host_priority_impl(
         });
     }
 
+    // The installer writes its own /boot fstab entry while creating the
+    // deployment. --merge-etc runs afterwards, so replace an image-provided
+    // fstab with the staged host entry when both exist.
+    if preserve_shipped_fstab {
+        let host_entry = snapshot_host_priority_entry(
+            host_etc,
+            fstab_path,
+            &staged_etc,
+            &mut next_stage_id,
+            host_fstab_fingerprint.as_ref().expect("checked above"),
+        )?;
+        labels.push((fstab_path.to_path_buf(), host_entry.mode));
+        operations.push(HostPriorityOperation {
+            output: host_entry,
+            // The deployment may contain either the image entry or the
+            // install-written /boot entry. The apply phase snapshots whichever
+            // is actually present before replacing it with the host fstab.
+            displaced: None,
+            backup: None,
+        });
+    }
+
     // Added paths include every member of a new host-only subtree. A verified
     // pre-existing account backup sidecar is already represented by its
     // account operation and must not also become a generic host-only addition.
     for path in plan.added_paths() {
+        if superseded.iter().any(|superseded| superseded == path) {
+            continue;
+        }
         if verified_source_backups.contains(path) {
             continue;
         }
@@ -3040,11 +3096,29 @@ fn preflight_etc_host_priority_impl(
         "Host /etc tree changed during host-priority preflight"
     );
 
+    let mut overwritten = plan
+        .overwritten_paths()
+        .iter()
+        .filter(|path| !(host_fstab_fingerprint.is_some() && path.as_path() == fstab_path))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut preserved = plan
+        .added_paths()
+        .iter()
+        .filter(|path| !superseded.iter().any(|superseded| superseded == *path))
+        .cloned()
+        .collect::<Vec<_>>();
+    if host_fstab_fingerprint.is_some() && !preserved.iter().any(|path| path == fstab_path) {
+        preserved.push(fstab_path.to_path_buf());
+    }
+    overwritten.sort();
+    preserved.sort();
     Ok(EtcHostPriorityPreflight {
         operations,
         directories,
-        overwritten: plan.overwritten_paths().to_vec(),
-        preserved: plan.added_paths().to_vec(),
+        overwritten,
+        preserved,
+        superseded,
         account_paths: plan.account_paths().to_vec(),
         labels,
         staged_etc,
@@ -3066,10 +3140,18 @@ fn estimate_staging_space(
     root_etc: &CapStdDir,
     usr_etc: &CapStdDir,
     host_etc: &CapStdDir,
+    superseded_paths: &[PathBuf],
+    preserve_shipped_fstab: bool,
 ) -> Result<StagingSpaceEstimate> {
     let mut estimate = StagingSpaceEstimate::default();
     for path in plan.added_paths() {
+        if superseded_paths.iter().any(|superseded| superseded == path) {
+            continue;
+        }
         add_staging_source(host_etc, path, false, &mut estimate)?;
+    }
+    if preserve_shipped_fstab {
+        add_staging_source(host_etc, Path::new("fstab"), false, &mut estimate)?;
     }
     for path in plan.account_paths() {
         let image_source = image_layer_dir(plan.image_layer(path), root_etc, usr_etc)?;
@@ -4215,29 +4297,6 @@ fn path_exists_nofollow(root: &CapStdDir, path: &Path) -> Result<bool> {
     Ok(parent.symlink_metadata_optional(name)?.is_some())
 }
 
-/// Treat an inaccessible generated path as a conflict when an ancestor cannot
-/// be traversed without following a symlink or through a non-directory. Other
-/// errors remain errors during preflight, and are not exposed in audit output.
-fn generated_path_conflict(root: &CapStdDir, path: &Path) -> Result<bool> {
-    match path_exists_nofollow(root, path) {
-        Ok(exists) => Ok(exists),
-        Err(error) if is_inaccessible_ancestor(&error) => Ok(true),
-        Err(error) => Err(error),
-    }
-}
-
-fn is_inaccessible_ancestor(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
-            io.kind() == std::io::ErrorKind::NotADirectory || io.raw_os_error() == Some(libc::ELOOP)
-        }) || cause
-            .downcast_ref::<rustix::io::Errno>()
-            .is_some_and(|errno| {
-                *errno == rustix::io::Errno::LOOP || *errno == rustix::io::Errno::NOTDIR
-            })
-    })
-}
-
 fn read_nofollow_xattrs(
     parent: &CapStdDir,
     name: &OsStr,
@@ -4476,6 +4535,7 @@ fn merge_etc_host_priority_with_label_ops(
     selinux_enabled: bool,
     label_ops: &mut dyn HostPriorityLabelOps,
 ) -> Result<()> {
+    let operations = prepare_host_fstab_operations(preflight, deploy_etc)?;
     // Transaction journal: `applied` records published winner content and the
     // displaced leaves retained under undo names; `created_backups` records new
     // digest sidecars. `CreatedNow` directories are owned by this attempt,
@@ -4506,7 +4566,7 @@ fn merge_etc_host_priority_with_label_ops(
             }
         }
 
-        for operation in &preflight.operations {
+        for operation in &operations {
             apply_host_priority_operation(
                 &preflight.staged_etc,
                 deploy_etc,
@@ -4530,7 +4590,7 @@ fn merge_etc_host_priority_with_label_ops(
             // mutate its target-owned label. Save those labels so a later failure
             // can restore them after content rollback.
             let mut preserved_paths = BTreeSet::new();
-            for operation in &preflight.operations {
+            for operation in &operations {
                 let output_was_created = applied.iter().any(|applied_path| match applied_path {
                     AppliedHostPriorityPath::Added(output)
                     | AppliedHostPriorityPath::Replaced { output, .. } => {
@@ -4712,6 +4772,48 @@ fn merge_etc_host_priority_with_label_ops(
     }
     println!("  /etc host-priority reconciliation complete.");
     Ok(())
+}
+
+/// The installer may have written `/etc/fstab` after preflight (for example,
+/// its `/boot` mount entry). Capture that post-install value so reconciliation
+/// can replace it transactionally with the already-staged host fstab.
+fn prepare_host_fstab_operations(
+    preflight: &EtcHostPriorityPreflight,
+    deploy_etc: &CapStdDir,
+) -> Result<Vec<HostPriorityOperation>> {
+    let fstab = Path::new("fstab");
+    let mut operations = preflight.operations.clone();
+    let Some(operation) = operations
+        .iter_mut()
+        .find(|operation| operation.output.path == fstab)
+        .filter(|_| preflight.preserved.iter().any(|path| path == fstab))
+    else {
+        return Ok(operations);
+    };
+
+    let (deployment_tree, _) = etc_merge::traverse_etc_host_priority(deploy_etc, deploy_etc)
+        .context("Traversing installed /etc before applying host fstab")?;
+    let expected = etc_merge::host_priority_entry_snapshot(&deployment_tree, fstab);
+    operation.displaced = match expected {
+        Some(expected) => {
+            let mut next_stage_id = 0usize;
+            while path_exists_nofollow(
+                &preflight.staged_etc,
+                &PathBuf::from(format!("data-{next_stage_id}")),
+            )? {
+                next_stage_id += 1;
+            }
+            Some(snapshot_host_priority_entry(
+                deploy_etc,
+                fstab,
+                &preflight.staged_etc,
+                &mut next_stage_id,
+                &expected,
+            )?)
+        }
+        None => None,
+    };
+    Ok(operations)
 }
 
 fn selinux_label_matches(actual: Option<&[u8]>, expected: &[u8]) -> bool {
@@ -6775,6 +6877,7 @@ mod tests {
             directories: Vec::new(),
             overwritten: vec![PathBuf::from("image.conf")],
             preserved: vec![PathBuf::from("local.conf")],
+            superseded: Vec::new(),
             account_paths: vec![PathBuf::from("passwd"), PathBuf::from("group")],
             labels: Vec::new(),
             staged_etc: cap_dir(staging.path()),
@@ -7846,42 +7949,6 @@ mod tests {
             )
             .is_err()
         );
-        Ok(())
-    }
-
-    #[test]
-    fn layered_preflight_detects_generated_conflicts_in_either_image_root() -> Result<()> {
-        for (path, root_ssh, root_path_conflict) in [
-            (Path::new("fstab"), false, true),
-            (Path::new("fstab"), false, false),
-            (Path::new("tmpfiles.d/bootc-root-ssh.conf"), true, true),
-            (Path::new("tmpfiles.d/bootc-root-ssh.conf"), true, false),
-        ] {
-            let temp = tempfile::tempdir()?;
-            let root_path = temp.path().join("root-etc");
-            let usr_path = temp.path().join("usr-etc");
-            let host_path = temp.path().join("host-etc");
-            fs::create_dir(&root_path)?;
-            fs::create_dir(&usr_path)?;
-            fs::create_dir(&host_path)?;
-            let generated = (if root_path_conflict {
-                &root_path
-            } else {
-                &usr_path
-            })
-            .join(path);
-            fs::create_dir_all(generated.parent().unwrap())?;
-            fs::write(&generated, b"generated path")?;
-            let error = preflight_etc_host_priority_layered(
-                &cap_dir(&root_path),
-                &cap_dir(&usr_path),
-                &cap_dir(&host_path),
-                root_ssh,
-            )
-            .err()
-            .expect("a generated path in either image layer must conflict");
-            assert!(format!("{error:#}").contains(&path.display().to_string()));
-        }
         Ok(())
     }
 
@@ -9383,6 +9450,177 @@ mod tests {
     }
 
     #[test]
+    fn host_fstab_is_carried_when_image_does_not_ship_it() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        let host_fstab = b"UUID=data /data xfs defaults 0 0\n";
+        fs::write(host_path.join("fstab"), host_fstab)?;
+        fs::write(deploy_path.join("fstab"), b"UUID=boot /boot vfat ro 0 2\n")?;
+
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
+        assert!(
+            preflight
+                .preserved_paths()
+                .contains(&PathBuf::from("fstab"))
+        );
+        assert!(
+            !preflight
+                .overwritten_paths()
+                .contains(&PathBuf::from("fstab"))
+        );
+        assert!(
+            preflight
+                .operations
+                .iter()
+                .any(|operation| operation.output.path == Path::new("fstab"))
+        );
+
+        let deploy = cap_dir(&deploy_path);
+        merge_etc_host_priority(&preflight, &deploy, &deploy, false)?;
+        assert_eq!(fs::read(deploy_path.join("fstab"))?, host_fstab);
+        Ok(())
+    }
+
+    #[test]
+    fn host_fstab_replaces_image_fstab_without_reporting_image_overwrite() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        let image_fstab = b"UUID=boot /boot vfat defaults 0 2\n";
+        fs::write(image_path.join("fstab"), image_fstab)?;
+        fs::write(
+            deploy_path.join("fstab"),
+            b"UUID=install /boot vfat ro 0 2\n",
+        )?;
+        let host_fstab = b"UUID=data /data xfs defaults 0 0\n";
+        fs::write(host_path.join("fstab"), host_fstab)?;
+
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), false)?;
+        assert!(
+            preflight
+                .preserved_paths()
+                .contains(&PathBuf::from("fstab"))
+        );
+        assert!(
+            !preflight
+                .overwritten_paths()
+                .contains(&PathBuf::from("fstab"))
+        );
+        assert!(
+            preflight
+                .operations
+                .iter()
+                .any(|operation| operation.output.path == Path::new("fstab"))
+        );
+
+        let deploy = cap_dir(&deploy_path);
+        merge_etc_host_priority(&preflight, &deploy, &deploy, false)?;
+        assert_eq!(fs::read(deploy_path.join("fstab"))?, host_fstab);
+        Ok(())
+    }
+
+    #[test]
+    fn host_root_ssh_entry_is_reported_as_superseded_and_never_carried() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        let deploy_path = temp.path().join("deploy");
+        for path in [&image_path, &host_path, &deploy_path] {
+            fs::create_dir(path)?;
+        }
+        let root_ssh_path = Path::new("tmpfiles.d/bootc-root-ssh.conf");
+        fs::create_dir_all(host_path.join("tmpfiles.d"))?;
+        fs::write(host_path.join(root_ssh_path), b"host snippet")?;
+
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), true)?;
+        assert_eq!(preflight.superseded_paths(), &[root_ssh_path.to_path_buf()]);
+        assert!(
+            !preflight
+                .operations
+                .iter()
+                .any(|operation| { operation.output.path == root_ssh_path })
+        );
+
+        let mut audit = MergeEtcAuditState::new(None, &format!("sha256:{}", "a".repeat(64)))?;
+        audit.set_preflight(&preflight)?;
+        let plan = serde_json::to_value(&audit.report.plan)?;
+        assert_eq!(
+            plan["install_generated_entries_superseded"][0]["path"],
+            "/etc/tmpfiles.d/bootc-root-ssh.conf"
+        );
+        assert_eq!(
+            plan["install_generated_entries_superseded"][0]["action"],
+            "install_generated_entry_superseded_host_entry"
+        );
+
+        let mut input = std::io::Cursor::new(b"\n".to_vec());
+        let mut output = Vec::new();
+        prompt_merge_etc_plan(
+            &preflight,
+            Path::new("var/report.json"),
+            false,
+            true,
+            &mut input,
+            &mut output,
+        )?;
+        assert!(String::from_utf8(output)?.contains(
+            "Host entries superseded by install-generated configuration (1):\n  tmpfiles.d/bootc-root-ssh.conf\n"
+        ));
+
+        let deploy = cap_dir(&deploy_path);
+        merge_etc_host_priority(&preflight, &deploy, &deploy, false)?;
+        assert!(!deploy_path.join(root_ssh_path).exists());
+        audit.reconciliation_committed();
+        assert!(
+            audit
+                .report
+                .completed
+                .install_generated_entries_superseded
+                .is_empty(),
+            "superseded entries are informational plan entries, never completed actions"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn image_root_ssh_entry_keeps_normal_image_authority() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image_path = temp.path().join("image");
+        let host_path = temp.path().join("host");
+        fs::create_dir(&image_path)?;
+        fs::create_dir(&host_path)?;
+        let path = Path::new("tmpfiles.d/bootc-root-ssh.conf");
+        fs::create_dir_all(image_path.join("tmpfiles.d"))?;
+        fs::create_dir_all(host_path.join("tmpfiles.d"))?;
+        fs::write(image_path.join(path), b"image snippet")?;
+        fs::write(host_path.join(path), b"host snippet")?;
+
+        let preflight =
+            preflight_etc_host_priority(&cap_dir(&image_path), &cap_dir(&host_path), true)?;
+        assert!(preflight.superseded_paths().is_empty());
+        assert!(preflight.overwritten_paths().contains(&path.to_path_buf()));
+        assert!(
+            !preflight
+                .operations
+                .iter()
+                .any(|operation| operation.output.path == path)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn host_priority_conflicts_fail_in_preflight_without_mutating_boot() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let image_path = temp.path().join("image");
@@ -9408,34 +9646,7 @@ mod tests {
     }
 
     #[test]
-    fn host_priority_preflight_keeps_generated_paths_and_structural_conflicts_fatal() -> Result<()>
-    {
-        for (path, root_ssh) in [
-            (Path::new("fstab"), false),
-            (Path::new("tmpfiles.d/bootc-root-ssh.conf"), true),
-        ] {
-            let temp = tempfile::tempdir()?;
-            let image_path = temp.path().join("image");
-            let host_path = temp.path().join("host");
-            fs::create_dir(&image_path)?;
-            fs::create_dir(&host_path)?;
-            let generated = host_path.join(path);
-            fs::create_dir_all(generated.parent().unwrap())?;
-            fs::write(&generated, b"preserve generated-path conflict")?;
-            let image = cap_dir(&image_path);
-            let host = cap_dir(&host_path);
-            let error = preflight_etc_host_priority(&image, &host, root_ssh)
-                .err()
-                .unwrap();
-            assert!(format!("{error:#}").contains(&path.display().to_string()));
-            if path == Path::new("fstab") {
-                let conflicts = audit_preflight_conflicts(&error);
-                assert_eq!(conflicts.len(), 1);
-                assert_eq!(conflicts[0].path, "/etc/fstab");
-                assert_eq!(conflicts[0].code, "generated_path_conflict");
-            }
-        }
-
+    fn host_priority_structural_conflicts_remain_fatal() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let image_path = temp.path().join("image");
         let host_path = temp.path().join("host");
@@ -9978,49 +10189,6 @@ mod tests {
         let conflicts = audit_preflight_conflicts(&error);
         assert!(conflicts.is_empty());
         assert!(!format!("{error:#}").contains("non-utf8"));
-        Ok(())
-    }
-
-    #[test]
-    fn generated_path_inaccessible_ancestors_are_safe_audit_conflicts() -> Result<()> {
-        for symlink_ancestor in [false, true] {
-            let temp = tempfile::tempdir()?;
-            let root_path = temp.path().join("root-etc");
-            let usr_path = temp.path().join("usr-etc");
-            let host_path = temp.path().join("host-etc");
-            for path in [&root_path, &usr_path, &host_path] {
-                fs::create_dir(path)?;
-            }
-            let blocked = host_path.join("tmpfiles.d");
-            if symlink_ancestor {
-                let outside = temp.path().join("outside");
-                fs::create_dir(&outside)?;
-                symlink(&outside, &blocked)?;
-            } else {
-                fs::write(&blocked, b"not a directory")?;
-            }
-
-            let root = cap_dir(&root_path);
-            let usr = cap_dir(&usr_path);
-            let host = cap_dir(&host_path);
-            let error = match preflight_etc_host_priority_layered(&root, &usr, &host, true) {
-                Ok(_) => anyhow::bail!(
-                    "generated root-SSH drop-in must conflict behind blocked ancestor"
-                ),
-                Err(error) => error,
-            };
-            let conflicts = audit_preflight_conflicts(&error);
-            assert_eq!(conflicts.len(), 1);
-            assert_eq!(conflicts[0].path, "/etc/tmpfiles.d/bootc-root-ssh.conf");
-            assert_eq!(conflicts[0].code, "generated_path_conflict");
-
-            let mut report = MergeEtcAuditState::new(None, &format!("sha256:{}", "d".repeat(64)))?;
-            report.fail("preflight", conflicts);
-            let json = serde_json::to_value(report.report)?;
-            assert_eq!(json["outcome"], "conflict");
-            assert_eq!(json["code"], "preflight_conflict");
-            assert_eq!(json["conflicts"][0]["code"], "generated_path_conflict");
-        }
         Ok(())
     }
 

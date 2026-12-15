@@ -335,9 +335,13 @@ is not copied into `/etc`.
 The image baseline uses `/usr/etc` first and image root `/etc` as fallback; the
 installer’s runtime `/etc` is not used. `--merge-etc` requires the OSTree backend
 and alongside mode and does not support `--source-imgref`. Existing image or host
-`/etc/fstab` paths always conflict; `/etc/tmpfiles.d/bootc-root-ssh.conf` conflicts
-when root SSH keys are configured. These conflicts are fatal during preflight, before
-boot changes.
+`/etc/fstab` is treated as machine-local state: when the host has one, it is kept
+even if the image ships an fstab. Its entries, such as data mounts, therefore keep
+working; a fresh bootc system’s fstab is not installed over the host copy.
+When root SSH keys are configured, a host-only
+`/etc/tmpfiles.d/bootc-root-ssh.conf` is superseded by the install-generated snippet
+and recorded in the audit report. If the image ships that path, normal
+image-authoritative reconciliation applies.
 
 Before installation proceeds, the plan is printed for acceptance: the paths the
 image will overwrite and the existing paths preserved as local modifications,
@@ -350,16 +354,15 @@ image-provided paths always follow the image, later
 upgrades update them; preserved paths persist like any local `/etc` change, and a
 later image that starts shipping a preserved path does not reclaim it.
 
-**Known limitations:** A host `/etc/fstab` conflict requires recording and
-recreating its non-boot mounts before removing the old file and retrying; an image
-`/etc/fstab` conflict requires using an image without that file. A non-UTF-8 or
-control-character `/etc` path that must appear in the audit report currently makes
-the merge fail.
+**Known limitation:** A non-UTF-8 or control-character `/etc` path that must
+appear in the audit report currently makes the merge fail.
 
 An audit report and count summary are written by default; `--merge-etc-report PATH`
-overrides the report location. Version 3 separates the preflight `plan` from
+overrides the report location. Version 4 separates the preflight `plan` from
 `completed` actions; overwritten paths appear only in the plan. `reconciliation_state`
 is `not_started`, `committed`, `rolled_back`, or `rollback_incomplete`.
+Install-generated entries that supersede host-only entries are informational plan
+items and do not appear in `completed`.
 The final summary prints the report path and its `scope`; the JSON report contains
 the same scope and safe path/action codes, but no file contents, account records,
 per-file hashes, symlink targets, or raw errors. Malformed or oversized active image

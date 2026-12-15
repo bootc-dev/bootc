@@ -3408,6 +3408,8 @@ async fn install_to_filesystem_inner(
         let deploy_etc = deployment
             .open_dir("etc")
             .context("Opening new deployment /etc for --merge-etc")?;
+        // Reconcile after install-time /etc/fstab writes, including the
+        // to-existing-root /boot entry, so a host fstab can remain authoritative.
         migrate::merge_etc_host_priority(
             &preflight,
             &deployment,
@@ -3973,12 +3975,14 @@ mod tests {
                     "added_host_only_paths": 0,
                     "overwritten_by_image": 0,
                     "account_file_merges": 0,
-                    "backups": 0
+                    "backups": 0,
+                    "install_generated_entries_superseded": 0
                 },
                 "added_host_only_paths": [],
                 "overwritten_by_image": [],
                 "account_file_merges": [],
-                "backups": []
+                "backups": [],
+                "install_generated_entries_superseded": []
             })
         );
         assert!(
@@ -4055,12 +4059,14 @@ mod tests {
                     "added_host_only_paths": 0,
                     "overwritten_by_image": 0,
                     "account_file_merges": 0,
-                    "backups": 0
+                    "backups": 0,
+                    "install_generated_entries_superseded": 0
                 },
                 "added_host_only_paths": [],
                 "overwritten_by_image": [],
                 "account_file_merges": [],
-                "backups": []
+                "backups": [],
+                "install_generated_entries_superseded": []
             })
         );
         Ok(())

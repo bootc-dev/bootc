@@ -86,23 +86,24 @@ starts shipping a preserved path does not reclaim it.
 The immutable source image includes both its root `/etc` and `/usr/etc` trees:
 `/usr/etc` wins overlapping leaves and supplies metadata for shared directories,
 while root `/etc` supplies fallback paths missing from `/usr/etc`. Preflight does not
-use the installer's runtime `/etc`. Existing image or host `/etc/fstab` paths, and
-`/etc/tmpfiles.d/bootc-root-ssh.conf` when root SSH keys are configured, conflict
-because installation rewrites or generates those paths. This option requires
-alongside mode and cannot be used with `--source-imgref`, because its exact image
-tree is unavailable for preflight.
-
-The fatal `/etc/fstab` conflict is intentional. For a host conflict, record and
-recreate non-`/boot` entries (such as data filesystems, swap, or NFS mounts) before
-removing the old file and retrying. An image-provided `/etc/fstab` requires using an
-image without that file.
+use the installer's runtime `/etc`. A host `/etc/fstab` is kept as machine-local
+state, even when the image ships an fstab, so entries such as data mounts continue
+to work; a fresh bootc system's fstab is not installed over the host copy. When root
+SSH keys are configured, a host-only
+`/etc/tmpfiles.d/bootc-root-ssh.conf` is superseded by the install-generated snippet
+and recorded in the audit report. If the image ships that path, normal
+image-authoritative reconciliation applies. This option requires alongside mode
+and cannot be used with `--source-imgref`, because its exact image tree is
+unavailable for preflight.
 
 `--merge-etc-report` writes a versioned JSON audit report with the outcome, phase,
 reconciliation state, stable status and conflict codes, source image manifest digest
-(`source_digest`), and categorized path/action records. Schema version 3 separates
+(`source_digest`), and categorized path/action records. Schema version 4 separates
 intended actions in `plan` from successfully applied actions in `completed`; paths
 the image overwrites appear only in the plan, and completed actions remain empty
-unless reconciliation commits. `reconciliation_state` is
+unless reconciliation commits. Host-only entries superseded by install-generated
+configuration are informational plan entries and never appear in `completed`.
+`reconciliation_state` is
 `not_started`, `committed`, `rolled_back`, or `rollback_incomplete`. The report
 excludes file contents, account records, per-file hashes, symlink targets, and raw
 error messages. Preflight conflicts include safe paths and codes when known; other
