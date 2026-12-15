@@ -25,12 +25,11 @@ use rustix::fs::{
 pub mod host_priority;
 
 pub use host_priority::{
-    HostPriorityEntrySnapshot, HostPriorityReconciliationPlan, HostPriorityReplacement,
-    HostPriorityTreeFingerprint, ImageEtcLayer, LayeredHostPriorityReconciliationPlan,
-    LayeredHostPriorityTree, ReplacementBackup, UnsupportedInodeType, host_priority_entry_snapshot,
-    host_priority_tree_fingerprint, plan_host_priority_reconciliation,
-    plan_host_priority_reconciliation_layered, traverse_etc_host_priority,
-    traverse_etc_host_priority_layered,
+    HostPriorityEntrySnapshot, HostPriorityReconciliationPlan, HostPriorityTreeFingerprint,
+    ImageEtcLayer, LayeredHostPriorityReconciliationPlan, LayeredHostPriorityTree,
+    UnsupportedInodeType, host_priority_entry_snapshot, host_priority_tree_fingerprint,
+    plan_host_priority_reconciliation, plan_host_priority_reconciliation_layered,
+    traverse_etc_host_priority, traverse_etc_host_priority_layered,
 };
 
 /// Metadata associated with a file, directory, or symlink entry.

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use cap_std_ext::cap_std;
 use cap_std_ext::cap_std::fs::PermissionsExt;
 use composefs::generic_tree::{FileSystem, Inode, Leaf, LeafContent, LeafId, Stat};
-use rustix::fs::{XattrFlags, lsetxattr, symlinkat};
+use rustix::fs::{XattrFlags, lsetxattr};
 
 use super::*;
 
@@ -46,7 +46,7 @@ fn host_priority_traversal_rejects_fifos_in_image_and_host_trees() -> anyhow::Re
 }
 
 #[test]
-fn host_priority_plans_adds_unchanged_and_complete_leaf_replacements() -> anyhow::Result<()> {
+fn host_priority_plans_additions_and_reports_overwritten_paths() -> anyhow::Result<()> {
     let tempdir = cap_std_ext::cap_tempfile::tempdir(cap_std::ambient_authority())?;
     tempdir.create_dir("image")?;
     tempdir.create_dir("host")?;
@@ -73,38 +73,11 @@ fn host_priority_plans_adds_unchanged_and_complete_leaf_replacements() -> anyhow
 
     assert_eq!(plan.added_paths(), [PathBuf::from("host-only")]);
     assert_eq!(
-        plan.replacements()
-            .iter()
-            .map(HostPriorityReplacement::path)
-            .collect::<Vec<_>>(),
+        plan.overwritten_paths(),
         [Path::new("content"), Path::new("metadata")]
     );
     assert!(plan.account_paths().is_empty());
     assert!(plan.unmergable_paths().is_empty());
-    Ok(())
-}
-
-#[test]
-fn host_priority_regular_replacement_backup_uses_image_content_hash() -> anyhow::Result<()> {
-    let tempdir = cap_std_ext::cap_tempfile::tempdir(cap_std::ambient_authority())?;
-    tempdir.create_dir("image")?;
-    tempdir.create_dir("host")?;
-    let image = tempdir.open_dir("image")?;
-    let host = tempdir.open_dir("host")?;
-    image.write("settings.conf", b"image bytes")?;
-    host.write("settings.conf", b"host bytes")?;
-
-    let (image_tree, host_tree) = traverse_etc_host_priority(&image, &host)?;
-    let plan = plan_host_priority_reconciliation(&image_tree, &host_tree)?;
-    let replacement = &plan.replacements()[0];
-    let expected_hash = hex::encode(openssl::sha::sha256(b"image bytes"));
-
-    assert!(matches!(
-        replacement.backup(),
-        ReplacementBackup::Known { path, sha256 }
-            if path == Path::new(&format!("settings.conf.bootc_{expected_hash}"))
-                && sha256 == &expected_hash
-    ));
     Ok(())
 }
 
@@ -122,7 +95,7 @@ fn host_priority_image_account_directory_is_a_conflict_not_an_account_path() -> 
 
     assert!(plan.account_paths().is_empty());
     assert!(plan.added_paths().is_empty());
-    assert!(plan.replacements().is_empty());
+    assert!(plan.overwritten_paths().is_empty());
     assert_eq!(plan.unmergable_paths().len(), 1);
     assert_eq!(plan.unmergable_paths()[0].path, Path::new("passwd"));
     Ok(())
@@ -181,37 +154,6 @@ fn host_priority_traversal_reports_full_paths_for_same_named_fifos() -> anyhow::
 }
 
 #[test]
-fn host_priority_unknown_regular_hash_defers_backup_naming_to_preflight() -> anyhow::Result<()> {
-    let mut image_tree = FileSystem::new(Stat::uninitialized());
-    let mut host_tree = FileSystem::new(Stat::uninitialized());
-    image_tree.leaves.push(Leaf {
-        stat: Stat::uninitialized(),
-        content: LeafContent::Regular(CustomMetadata::new(
-            String::new(),
-            Some("verity-digest".to_string()),
-        )),
-    });
-    image_tree
-        .root
-        .insert(OsStr::new("verified"), Inode::leaf(LeafId(0)));
-    host_tree.leaves.push(Leaf {
-        stat: Stat::uninitialized(),
-        content: LeafContent::Regular(CustomMetadata::new(String::new(), None)),
-    });
-    host_tree
-        .root
-        .insert(OsStr::new("verified"), Inode::leaf(LeafId(0)));
-
-    let plan = plan_host_priority_reconciliation(&image_tree, &host_tree)?;
-
-    assert!(matches!(
-        plan.replacements()[0].backup(),
-        ReplacementBackup::NeedsPreflightStaging
-    ));
-    Ok(())
-}
-
-#[test]
 fn host_priority_reserves_only_top_level_account_paths() -> anyhow::Result<()> {
     let tempdir = cap_std_ext::cap_tempfile::tempdir(cap_std::ambient_authority())?;
     tempdir.create_dir("image")?;
@@ -243,13 +185,13 @@ fn host_priority_reserves_only_top_level_account_paths() -> anyhow::Result<()> {
         plan.added_paths(),
         [PathBuf::from("nested"), PathBuf::from("nested/passwd")]
     );
-    assert!(plan.replacements().is_empty());
+    assert!(plan.overwritten_paths().is_empty());
     Ok(())
 }
 
 #[test]
 fn host_priority_ignores_only_selinux_xattr_differences() -> anyhow::Result<()> {
-    for (xattr_name, expect_replacement) in [("security.selinux", false), ("user.example", true)] {
+    for (xattr_name, expect_overwritten) in [("security.selinux", false), ("user.example", true)] {
         let mut image_tree = FileSystem::new(Stat::uninitialized());
         image_tree.leaves.push(Leaf {
             stat: Stat::uninitialized(),
@@ -274,16 +216,13 @@ fn host_priority_ignores_only_selinux_xattr_differences() -> anyhow::Result<()> 
 
         let plan = plan_host_priority_reconciliation(&image_tree, &host_tree)?;
         assert_eq!(
-            plan.replacements()
-                .iter()
-                .map(HostPriorityReplacement::path)
-                .collect::<Vec<_>>(),
-            if expect_replacement {
+            plan.overwritten_paths(),
+            if expect_overwritten {
                 vec![Path::new("settings")]
             } else {
                 vec![]
             },
-            "unexpected replacement result for {xattr_name}"
+            "unexpected overwritten result for {xattr_name}"
         );
     }
 
@@ -304,7 +243,7 @@ fn host_priority_host_account_directory_is_a_conflict_not_an_account_path() -> a
 
     assert!(plan.account_paths().is_empty());
     assert!(plan.added_paths().is_empty());
-    assert!(plan.replacements().is_empty());
+    assert!(plan.overwritten_paths().is_empty());
     assert_eq!(plan.unmergable_paths().len(), 1);
     assert_eq!(plan.unmergable_paths()[0].path, Path::new("group"));
     Ok(())
@@ -339,7 +278,7 @@ fn host_priority_reports_unsupported_indexed_leaf_types_as_conflicts() -> anyhow
         [Path::new("image-pipe"), Path::new("host-socket")]
     );
     assert!(plan.added_paths().is_empty());
-    assert!(plan.replacements().is_empty());
+    assert!(plan.overwritten_paths().is_empty());
     Ok(())
 }
 
@@ -432,7 +371,7 @@ fn host_priority_reports_file_directory_collisions() -> anyhow::Result<()> {
     assert_eq!(plan.unmergable_paths().len(), 1);
     assert_eq!(plan.unmergable_paths()[0].path, Path::new("collision"));
     assert!(plan.added_paths().is_empty());
-    assert!(plan.replacements().is_empty());
+    assert!(plan.overwritten_paths().is_empty());
     Ok(())
 }
 
@@ -467,31 +406,6 @@ fn layered_host_priority_traversal_reports_typed_image_fifo_path() -> anyhow::Re
         assert_eq!(unsupported.path, Path::new("nested/special-pipe"));
     }
 
-    Ok(())
-}
-
-#[test]
-fn host_priority_symlink_replacement_uses_target_bytes_for_backup_name() -> anyhow::Result<()> {
-    let tempdir = cap_std_ext::cap_tempfile::tempdir(cap_std::ambient_authority())?;
-    tempdir.create_dir("image")?;
-    tempdir.create_dir("host")?;
-    let image = tempdir.open_dir("image")?;
-    let host = tempdir.open_dir("host")?;
-    symlinkat("image-target", &image, "link")?;
-    symlinkat("host-target", &host, "link")?;
-
-    let (image_tree, host_tree) = traverse_etc_host_priority(&image, &host)?;
-    let plan = plan_host_priority_reconciliation(&image_tree, &host_tree)?;
-    let replacement = &plan.replacements()[0];
-    let expected_hash = hex::encode(openssl::sha::sha256(b"image-target"));
-
-    assert_eq!(replacement.path(), Path::new("link"));
-    assert!(matches!(
-        replacement.backup(),
-        ReplacementBackup::Known { path, sha256 }
-            if path == Path::new(&format!("link.bootc_{expected_hash}"))
-                && sha256 == &expected_hash
-    ));
     Ok(())
 }
 
@@ -574,28 +488,6 @@ fn host_priority_traversal_collects_large_xattr_lists_and_values() -> anyhow::Re
     assert_eq!(
         user_xattrs[OsStr::new("user.host-priority-large-value")],
         large_value
-    );
-    Ok(())
-}
-
-#[test]
-fn layered_host_priority_plan_records_root_only_replacement_source() -> anyhow::Result<()> {
-    let tempdir = cap_std_ext::cap_tempfile::tempdir(cap_std::ambient_authority())?;
-    tempdir.create_dir("root")?;
-    tempdir.create_dir("usr")?;
-    tempdir.create_dir("host")?;
-    let root = tempdir.open_dir("root")?;
-    let usr = tempdir.open_dir("usr")?;
-    let host = tempdir.open_dir("host")?;
-    root.write("root-only.conf", b"image")?;
-    host.write("root-only.conf", b"host")?;
-
-    let (image, host_tree) = traverse_etc_host_priority_layered(&root, &usr, &host)?;
-    let plan = plan_host_priority_reconciliation_layered(&image, &host_tree)?;
-    assert_eq!(plan.replacements().len(), 1);
-    assert_eq!(
-        plan.image_layer(Path::new("root-only.conf")),
-        Some(ImageEtcLayer::RootEtc)
     );
     Ok(())
 }

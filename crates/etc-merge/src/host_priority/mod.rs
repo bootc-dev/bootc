@@ -49,7 +49,7 @@ pub struct UnsupportedInodeType {
 #[derive(Debug)]
 pub struct HostPriorityReconciliationPlan {
     added: Vec<PathBuf>,
-    replacements: Vec<HostPriorityReplacement>,
+    overwritten: Vec<PathBuf>,
     account_paths: Vec<PathBuf>,
     unmergable_paths: Vec<UnmergablePaths>,
 }
@@ -94,8 +94,8 @@ impl LayeredHostPriorityReconciliationPlan {
         self.plan.added_paths()
     }
 
-    pub fn replacements(&self) -> &[HostPriorityReplacement] {
-        self.plan.replacements()
+    pub fn overwritten_paths(&self) -> &[PathBuf] {
+        self.plan.overwritten_paths()
     }
 
     pub fn account_paths(&self) -> &[PathBuf] {
@@ -117,9 +117,9 @@ impl HostPriorityReconciliationPlan {
         &self.added
     }
 
-    /// Differing same-path leaves to replace with the complete host leaf.
-    pub fn replacements(&self) -> &[HostPriorityReplacement] {
-        &self.replacements
+    /// Non-account paths where differing host content is overwritten by the image.
+    pub fn overwritten_paths(&self) -> &[PathBuf] {
+        &self.overwritten
     }
 
     /// Top-level account files reserved for handling by `bootc-sysusers`.
@@ -131,35 +131,6 @@ impl HostPriorityReconciliationPlan {
     pub fn unmergable_paths(&self) -> &[UnmergablePaths] {
         &self.unmergable_paths
     }
-}
-
-/// A host leaf that differs from the image leaf at the same path.
-#[derive(Debug)]
-pub struct HostPriorityReplacement {
-    path: PathBuf,
-    backup: ReplacementBackup,
-}
-
-impl HostPriorityReplacement {
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Backup naming information for the image leaf being replaced.
-    pub fn backup(&self) -> &ReplacementBackup {
-        &self.backup
-    }
-}
-
-/// Backup information for an image leaf that will be replaced.
-#[derive(Debug)]
-pub enum ReplacementBackup {
-    /// The indexed image leaf contains a reliable digest, so the complete
-    /// adjacent backup path can already be determined.
-    Known { path: PathBuf, sha256: String },
-    /// The image leaf's bytes are not represented by a reliable SHA-256 in the
-    /// index. Preflight must stage its exact bytes and compute the backup name.
-    NeedsPreflightStaging,
 }
 
 /// Traverses image and host `/etc` trees for host-priority reconciliation,
@@ -439,8 +410,8 @@ fn recurse_host_priority_dir(
 
 /// Plans a host-priority `/etc` reconciliation without applying it.
 ///
-/// Host-only paths are additions, differing same-path leaves are complete
-/// host-leaf replacements, and identical leaves are unchanged. Image-only
+/// Host-only paths are additions, differing same-path leaves are reported as
+/// overwritten by the image, and identical leaves are unchanged. Image-only
 /// paths remain untouched. Directory metadata is intentionally ignored so the
 /// image's shared-directory metadata wins. Top-level account files are
 /// returned separately for `bootc-sysusers` rather than being added or
@@ -453,7 +424,7 @@ pub fn plan_host_priority_reconciliation(
 ) -> anyhow::Result<HostPriorityReconciliationPlan> {
     let mut plan = HostPriorityReconciliationPlan {
         added: vec![],
-        replacements: vec![],
+        overwritten: vec![],
         account_paths: collect_account_paths(&image_etc_files.root, &host_etc_files.root),
         unmergable_paths: vec![],
     };
@@ -578,10 +549,7 @@ fn plan_host_priority_directory(
                     push_host_priority_conflict(plan, &current_path, "unsupported inode type");
                 } else if !host_priority_leaf_eq(image_leaf, host_leaf) {
                     if !is_account_path(&current_path) {
-                        plan.replacements.push(HostPriorityReplacement {
-                            path: current_path.clone(),
-                            backup: replacement_backup(&current_path, image_leaf),
-                        });
+                        plan.overwritten.push(current_path.clone());
                     }
                 }
             }
@@ -648,39 +616,6 @@ fn host_priority_leaf_eq(image: &Leaf<CustomMetadata>, host: &Leaf<CustomMetadat
             (LeafContent::Symlink(image), LeafContent::Symlink(host)) => image == host,
             _ => false,
         }
-}
-
-fn replacement_backup(path: &Path, image_leaf: &Leaf<CustomMetadata>) -> ReplacementBackup {
-    let sha256 = match &image_leaf.content {
-        LeafContent::Regular(metadata) if is_sha256_hex(&metadata.content_hash) => {
-            Some(metadata.content_hash.to_ascii_lowercase())
-        }
-        LeafContent::Symlink(target) => Some(hex::encode(openssl::sha::sha256(target.as_bytes()))),
-        _ => None,
-    };
-
-    match sha256 {
-        Some(sha256) => ReplacementBackup::Known {
-            path: backup_path(path, &sha256),
-            sha256,
-        },
-        None => ReplacementBackup::NeedsPreflightStaging,
-    }
-}
-
-fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn backup_path(path: &Path, sha256: &str) -> PathBuf {
-    let mut filename = path
-        .file_name()
-        .expect("reconciliation leaf path has a filename")
-        .to_os_string();
-    filename.push(format!(".bootc_{sha256}"));
-    path.parent()
-        .unwrap_or_else(|| Path::new(""))
-        .join(filename)
 }
 
 fn push_host_priority_conflict(

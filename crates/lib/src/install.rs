@@ -3954,12 +3954,12 @@ mod tests {
             serde_json::json!({
                 "counts": {
                     "added_host_only_paths": 0,
-                    "host_wins_replacements": 0,
+                    "overwritten_by_image": 0,
                     "account_file_merges": 0,
                     "backups": 0
                 },
                 "added_host_only_paths": [],
-                "host_wins_replacements": [],
+                "overwritten_by_image": [],
                 "account_file_merges": [],
                 "backups": []
             })
@@ -4036,12 +4036,12 @@ mod tests {
             serde_json::json!({
                 "counts": {
                     "added_host_only_paths": 0,
-                    "host_wins_replacements": 0,
+                    "overwritten_by_image": 0,
                     "account_file_merges": 0,
                     "backups": 0
                 },
                 "added_host_only_paths": [],
-                "host_wins_replacements": [],
+                "overwritten_by_image": [],
                 "account_file_merges": [],
                 "backups": []
             })
