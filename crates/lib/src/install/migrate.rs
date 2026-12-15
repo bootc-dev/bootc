@@ -110,6 +110,7 @@ use cap_std_ext::cap_std::fs::{
 use cap_std_ext::cap_std::io_lifetimes::AsFilelike;
 use cap_std_ext::cmdext::{CapStdExtCommandExt, CmdFds};
 use cap_std_ext::dirext::CapStdExtDirExt;
+use etc_merge::host_priority::collect_xattrs_with;
 #[cfg(test)]
 use fn_error_context::context;
 #[cfg(test)]
@@ -1676,12 +1677,6 @@ pub(crate) fn validate_exclusions(exclusions: &[String]) -> Result<Vec<String>> 
 
 const AUDIT_SCHEMA_VERSION: u32 = 5;
 const AUDIT_DEFAULT_RELATIVE_PATH: &str = "var/lib/bootc/install-merge-etc";
-const XATTR_INITIAL_BUFFER_SIZE: usize = 256;
-const XATTR_MAX_BUFFER_SIZE: usize = 64 * 1024;
-// Bound retries under concurrent xattr churn while allowing geometric growth
-// up to Linux's 64 KiB xattr name-list/value buffer limit.
-const XATTR_MAX_READ_RETRIES: usize = 16;
-const XATTR_MAX_COLLECTION_ATTEMPTS: usize = 4;
 // Account and NSS inputs are intentionally string-parsed. Keep that bounded;
 // ordinary host-priority files are streamed and have no such in-memory limit.
 const MAX_ACCOUNT_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -4016,125 +4011,10 @@ fn same_inode(left_dev: u64, left_ino: u64, right_dev: u64, right_ino: u64) -> b
 
 fn read_fd_xattrs(fd: impl AsFd) -> Result<std::collections::BTreeMap<OsString, Vec<u8>>> {
     let fd = fd.as_fd();
-    read_fd_xattrs_with(
+    collect_xattrs_with(
         |buffer| rustix::fs::flistxattr(fd, buffer),
         |name, buffer| rustix::fs::fgetxattr(fd, name, buffer),
     )
-}
-
-fn read_fd_xattrs_with(
-    mut list: impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
-    mut get: impl FnMut(&OsStr, &mut [u8]) -> rustix::io::Result<usize>,
-) -> Result<std::collections::BTreeMap<OsString, Vec<u8>>> {
-    for _ in 0..XATTR_MAX_COLLECTION_ATTEMPTS {
-        let names = match read_xattr_name_list(&mut list) {
-            Ok(names) => names,
-            Err(error) if is_xattr_missing(&error) => continue,
-            Err(error) => return Err(xattr_collection_error(error)),
-        };
-        let mut result = std::collections::BTreeMap::new();
-        let mut retry_collection = false;
-        for name in names
-            .split(|byte| *byte == 0)
-            .filter(|name| !name.is_empty())
-        {
-            let name = OsStr::from_bytes(name);
-            match read_xattr_buffer(|buffer| get(name, buffer), "Xattr value") {
-                Ok(value) => {
-                    result.insert(name.to_os_string(), value);
-                }
-                Err(error) if is_xattr_missing(&error) => {
-                    retry_collection = true;
-                    break;
-                }
-                Err(error) => return Err(xattr_collection_error(error)),
-            }
-        }
-        if !retry_collection {
-            return Ok(result);
-        }
-    }
-    anyhow::bail!("Xattrs changed repeatedly during collection")
-}
-
-fn read_xattr_name_list(
-    list: &mut impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
-) -> Result<Vec<u8>> {
-    read_xattr_buffer(list, "Xattr name list")
-}
-
-fn read_xattr_buffer(
-    mut read: impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
-    description: &str,
-) -> Result<Vec<u8>> {
-    anyhow::ensure!(
-        XATTR_INITIAL_BUFFER_SIZE <= XATTR_MAX_BUFFER_SIZE,
-        "{description} exceeds Linux's 64 KiB limit"
-    );
-    let mut buffer = vec![0; XATTR_INITIAL_BUFFER_SIZE];
-    let mut retries = 0;
-    loop {
-        match read(&mut buffer) {
-            Ok(size) => {
-                anyhow::ensure!(size <= buffer.len(), "{description} changed during read");
-                buffer.truncate(size);
-                return Ok(buffer);
-            }
-            Err(rustix::io::Errno::RANGE) => {
-                retries += 1;
-                anyhow::ensure!(
-                    retries <= XATTR_MAX_READ_RETRIES,
-                    "{description} changed repeatedly"
-                );
-                let mut empty = [];
-                let queried_size = match read(&mut empty) {
-                    Ok(size) => size,
-                    Err(rustix::io::Errno::RANGE) => buffer.len(),
-                    Err(error) => return Err(error.into()),
-                };
-                let next_size = next_xattr_buffer_size(buffer.len(), queried_size, description)?;
-                buffer.resize(next_size, 0);
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-}
-
-fn next_xattr_buffer_size(
-    current_size: usize,
-    queried_size: usize,
-    description: &str,
-) -> Result<usize> {
-    anyhow::ensure!(
-        queried_size <= XATTR_MAX_BUFFER_SIZE,
-        "{description} exceeds Linux's 64 KiB limit"
-    );
-    let geometric_size = current_size
-        .checked_mul(2)
-        .with_context(|| format!("{description} buffer size overflow"))?;
-    let next_size = queried_size.max(geometric_size);
-    anyhow::ensure!(
-        next_size <= XATTR_MAX_BUFFER_SIZE,
-        "{description} exceeds Linux's 64 KiB limit"
-    );
-    anyhow::ensure!(next_size > current_size, "{description} is too large");
-    Ok(next_size)
-}
-
-fn is_xattr_missing(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NODATA)
-}
-
-fn xattr_collection_error(error: anyhow::Error) -> anyhow::Error {
-    if error.chain().any(|cause| {
-        cause.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::OPNOTSUPP)
-    }) {
-        error.context(
-            "Filesystem does not support xattrs; xattrs are required for /etc reconciliation",
-        )
-    } else {
-        error
-    }
 }
 
 fn stage_account_output(
@@ -4222,7 +4102,7 @@ fn read_nofollow_xattrs(
     name: &OsStr,
 ) -> Result<std::collections::BTreeMap<OsString, Vec<u8>>> {
     let path = proc_fd_path(parent, name);
-    read_fd_xattrs_with(
+    collect_xattrs_with(
         |buffer| llistxattr(&path, buffer),
         |attr_name, buffer| lgetxattr(&path, attr_name, buffer),
     )
@@ -9214,7 +9094,7 @@ mod tests {
     fn fd_xattr_collection_retries_disappearing_attributes_and_growing_buffers() -> Result<()> {
         let mut list_calls = 0;
         let mut get_calls = 0;
-        let xattrs = read_fd_xattrs_with(
+        let xattrs = collect_xattrs_with(
             |buffer| {
                 list_calls += 1;
                 if list_calls == 1 {
@@ -9233,7 +9113,7 @@ mod tests {
         assert_eq!(get_calls, 1);
 
         let value = vec![b'x'; 600];
-        let xattrs = read_fd_xattrs_with(
+        let xattrs = collect_xattrs_with(
             |buffer| {
                 if buffer.is_empty() {
                     return Ok(300);
@@ -9263,7 +9143,7 @@ mod tests {
     #[test]
     fn fd_xattr_collection_explains_unsupported_filesystem_support() {
         for fail_get in [false, true] {
-            let error = read_fd_xattrs_with(
+            let error = collect_xattrs_with(
                 |buffer| {
                     if fail_get {
                         buffer[..7].copy_from_slice(b"user.x\0");
@@ -9286,9 +9166,14 @@ mod tests {
 
     #[test]
     fn fd_xattr_buffer_obeys_linux_limit() -> Result<()> {
-        let at_limit = vec![b'x'; XATTR_MAX_BUFFER_SIZE];
-        let value = read_xattr_buffer(
+        const MAX_BUFFER_SIZE: usize = 64 * 1024;
+        let at_limit = vec![b'x'; MAX_BUFFER_SIZE];
+        let value = collect_xattrs_with(
             |buffer| {
+                buffer[..7].copy_from_slice(b"user.x\0");
+                Ok(7)
+            },
+            |_, buffer| {
                 if buffer.is_empty() {
                     return Ok(at_limit.len());
                 }
@@ -9298,57 +9183,35 @@ mod tests {
                 buffer[..at_limit.len()].copy_from_slice(&at_limit);
                 Ok(at_limit.len())
             },
-            "test xattr",
         )?;
-        assert_eq!(value, at_limit);
+        assert_eq!(value.get(OsStr::new("user.x")), Some(&at_limit));
 
-        for (query_size, should_succeed) in [
-            (XATTR_MAX_BUFFER_SIZE + 1, false),
-            (XATTR_MAX_BUFFER_SIZE, false),
-        ] {
-            let result = read_xattr_buffer(
+        for (query_size, should_succeed) in [(MAX_BUFFER_SIZE + 1, false), (MAX_BUFFER_SIZE, false)]
+        {
+            let result = collect_xattrs_with(
                 |buffer| {
+                    buffer[..7].copy_from_slice(b"user.x\0");
+                    Ok(7)
+                },
+                |_, buffer| {
                     if buffer.is_empty() {
                         return Ok(query_size);
                     }
                     Err(rustix::io::Errno::RANGE)
                 },
-                "test xattr",
             );
             assert_eq!(result.is_ok(), should_succeed);
         }
 
-        let error = read_xattr_buffer(
+        let error = collect_xattrs_with(
             |buffer| {
-                if buffer.is_empty() {
-                    return Err(rustix::io::Errno::RANGE);
-                }
-                Err(rustix::io::Errno::RANGE)
+                buffer[..7].copy_from_slice(b"user.x\0");
+                Ok(7)
             },
-            "test xattr",
+            |_, _| Err(rustix::io::Errno::RANGE),
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("64 KiB limit"));
-        Ok(())
-    }
-
-    #[test]
-    fn fd_xattr_buffer_growth_checks_bounds_and_overflow() -> Result<()> {
-        let cases = [
-            (256, 300, Some(512)),
-            (32 * 1024, 40 * 1024, Some(XATTR_MAX_BUFFER_SIZE)),
-            (256, XATTR_MAX_BUFFER_SIZE + 1, None),
-            (XATTR_MAX_BUFFER_SIZE, XATTR_MAX_BUFFER_SIZE, None),
-            (usize::MAX / 2 + 1, 1, None),
-        ];
-
-        for (current_size, queried_size, expected) in cases {
-            let result = next_xattr_buffer_size(current_size, queried_size, "Xattr value");
-            match expected {
-                Some(size) => assert_eq!(result?, size),
-                None => assert!(result.is_err()),
-            }
-        }
         Ok(())
     }
 

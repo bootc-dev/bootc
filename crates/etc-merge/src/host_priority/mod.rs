@@ -26,6 +26,7 @@ pub use snapshots::{
     HostPriorityEntrySnapshot, HostPriorityTreeFingerprint, host_priority_entry_snapshot,
     host_priority_root_snapshot, host_priority_tree_fingerprint,
 };
+pub use xattrs::{collect_xattrs_consistently_with, collect_xattrs_with};
 
 use accounts::{collect_account_path_conflicts, collect_account_paths, is_account_path};
 use xattrs::collect_host_priority_xattrs;
