@@ -660,7 +660,8 @@ fn initialize_var_mounts(
 /// `bootc install to-filesystem --initialize-var-mounts` fills each empty
 /// filesystem mounted at the target's /var or below with its part of the
 /// image's /var, and leaves those holding data alone. With `--defer-var`
-/// and no filesystem on /var, the stateroot var gets the rest.
+/// and no filesystem on /var, the stateroot var gets the rest. `bootc state
+/// initialize-var` fills only block-device filesystems, around other mounts.
 fn test_initialize_var_mounts() -> Result<()> {
     use cap_std_ext::cap_std::fs::{MetadataExt, Permissions, PermissionsExt};
     let td = tempfile::tempdir()?;
@@ -790,6 +791,31 @@ fn test_initialize_var_mounts() -> Result<()> {
     let mut value = [0u8; 16];
     let len = rustix::fs::lgetxattr(abs("root2/state/var/opt/app"), c"user.test", &mut value[..])?;
     assert_eq!(&value[..len], b"image");
+
+    // Day two: an empty volume with a mount below it that isn't filled
+    // (on a booted system, a tmpfs, say) is filled around that mount, which
+    // is left alone.
+    d.create_dir_all("image/var/srv/vol/cache")?;
+    d.write("image/var/srv/vol/seed", "vol seed")?;
+    d.write("image/var/srv/vol/cache/x", "image cache")?;
+    for v in ["root3", "vol", "cache"] {
+        d.create_dir(v)?;
+    }
+    d.write("cache/own", "foreign")?;
+    let out = initialize_var_mounts(
+        td.path(),
+        "root3",
+        &["vol:srv/vol", "cache:srv/vol/cache"],
+        &[&args[..], &["--fill", "srv/vol"]].concat(),
+    )?;
+    assert!(
+        out.contains("Initializing /var/srv/vol from the image")
+            && !out.contains("/var/srv/vol/cache"),
+        "{out}"
+    );
+    assert_eq!(d.read_to_string("vol/seed")?, "vol seed");
+    assert!(entries("vol/cache")?.is_empty());
+    assert_eq!(entries("cache")?, ["own"]);
     Ok(())
 }
 

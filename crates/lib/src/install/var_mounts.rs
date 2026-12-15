@@ -12,7 +12,10 @@ use bootc_utils::CommandRunExt;
 use bootc_utils::journal_ids::VAR_INIT_JOURNAL_ID;
 use camino::{Utf8Path, Utf8PathBuf};
 use cap_std_ext::{
-    cap_std::{ambient_authority, fs::Dir},
+    cap_std::{
+        ambient_authority,
+        fs::{Dir, MetadataExt as _},
+    },
     dirext::CapStdExtDirExt,
 };
 use libsystemd::logging::Priority;
@@ -28,6 +31,9 @@ use super::LOST_AND_FOUND;
 /// Older versions leave /var filesystems empty, or reject them entirely.
 pub(crate) const FEATURE: &str = "initialize-var-mounts";
 
+/// Listed by `bootc --version` for `bootc state initialize-var`.
+pub(crate) const STATE_FEATURE: &str = "state-initialize-var";
+
 const VAR: &str = "var";
 
 /// The path of a mount (relative to /var) from the installation root.
@@ -41,28 +47,110 @@ pub(crate) fn target_path(mount: &Utf8Path) -> Utf8PathBuf {
 
 /// Mount paths relative to /var, including the empty path for /var itself.
 pub(crate) fn discover(root: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
+    discover_matching(root, |_| true)
+}
+
+/// Like [`discover`], but only the filesystems for which `keep` is true.
+fn discover_matching(root: &Utf8Path, keep: fn(&Filesystem) -> bool) -> Result<Vec<Utf8PathBuf>> {
     let root = root
         .canonicalize_utf8()
         .context("Resolving installation root")?;
     let mounts =
         bootc_mount::run_findmnt(&["--submounts", "--mountpoint"], None, Some(root.as_str()))?;
     let mut paths = Vec::new();
-    collect(&root.join(VAR), &mounts.filesystems, &mut paths);
+    collect(&root.join(VAR), &mounts.filesystems, keep, &mut paths);
     paths.sort();
     paths.dedup();
     Ok(paths)
 }
 
-fn collect(var: &Utf8Path, mounts: &[Filesystem], paths: &mut Vec<Utf8PathBuf>) {
+fn collect(
+    var: &Utf8Path,
+    mounts: &[Filesystem],
+    keep: fn(&Filesystem) -> bool,
+    paths: &mut Vec<Utf8PathBuf>,
+) {
     for mount in mounts {
         // An error here only means the mount is outside the target's /var.
         if let Ok(path) = Utf8Path::new(&mount.target).strip_prefix(var) {
-            paths.push(path.to_owned());
+            if keep(mount) {
+                paths.push(path.to_owned());
+            }
         }
         if let Some(children) = &mount.children {
-            collect(var, children, paths);
+            collect(var, children, keep, paths);
         }
     }
+}
+
+/// A mount with the directory of its filesystem that it shows (`FSROOT`,
+/// `/` for a whole filesystem), which [`bootc_mount::run_findmnt`] leaves out
+/// (`--nofsroot`).
+#[derive(Debug, serde::Deserialize)]
+struct RootedMount {
+    source: String,
+    target: String,
+    fsroot: String,
+    #[serde(default)]
+    children: Vec<RootedMount>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RootedMounts {
+    filesystems: Vec<RootedMount>,
+}
+
+/// The filesystems at or below the booted /var (as paths relative to it)
+/// that `state initialize-var` may fill: block-device filesystems mounted
+/// from their root, and /var itself if `var_is_state`, that is, if it is
+/// bootc's bind mount of the stateroot's var directory. On a booted system,
+/// /var also holds other software's mounts, such as container tmpfs mounts,
+/// network filesystems, bind mounts of directories and btrfs subvolumes,
+/// which aren't ours to fill or label.
+fn eligible_booted(var_is_state: bool) -> Result<Vec<Utf8PathBuf>> {
+    let mounts: RootedMounts = Command::new("findmnt")
+        .args([
+            "-J",
+            "--output=SOURCE,TARGET,FSROOT",
+            "--submounts",
+            "--mountpoint",
+            "/",
+        ])
+        .log_debug()
+        .run_and_parse_json()?;
+    let mut paths = Vec::new();
+    collect_eligible(&mounts.filesystems, var_is_state, &mut paths);
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+fn collect_eligible(mounts: &[RootedMount], var_is_state: bool, paths: &mut Vec<Utf8PathBuf>) {
+    for mount in mounts {
+        // An error here only means the mount is outside /var.
+        if let Ok(path) = Utf8Path::new(&mount.target).strip_prefix(Utf8Path::new("/").join(VAR)) {
+            let whole = mount.fsroot == "/" || (path.as_str().is_empty() && var_is_state);
+            if mount.source.starts_with("/dev/") && whole {
+                paths.push(path.to_owned());
+            }
+        }
+        collect_eligible(&mount.children, var_is_state, paths);
+    }
+}
+
+/// Whether the booted /var is the stateroot's var directory `stateroot_var`
+/// (relative to the physical root), as bootc's bind mount makes it on ostree
+/// and composefs, rather than another mount there, such as a btrfs subvolume.
+fn var_is_state(physical_root: &Dir, stateroot_var: &str) -> Result<bool> {
+    let Some(state) = physical_root
+        .open_dir_optional(stateroot_var)
+        .with_context(|| format!("Opening {stateroot_var}"))?
+    else {
+        return Ok(false);
+    };
+    let state = state.dir_metadata()?;
+    let var = std::fs::metadata("/var").context("Reading /var")?;
+    Ok((state.dev(), state.ino()) == (var.dev(), var.ino()))
 }
 
 /// The filesystems directly below `parent` among `mounts`: the ones with no
@@ -373,8 +461,30 @@ pub(crate) fn populate(
     source: &ImageVar,
     prepared: &mut Prepared,
 ) -> Result<()> {
+    populate_targets(
+        root,
+        root_path,
+        stateroot_var,
+        mounts,
+        mounts,
+        source,
+        prepared,
+    )
+}
+
+/// [`populate`], filling only the `targets` among `mounts`; the others are
+/// still boundaries, hidden from the copies and not counted as data.
+fn populate_targets(
+    root: &Dir,
+    root_path: &Utf8Path,
+    stateroot_var: Option<&Utf8Path>,
+    mounts: &[Utf8PathBuf],
+    targets: &[Utf8PathBuf],
+    source: &ImageVar,
+    prepared: &mut Prepared,
+) -> Result<()> {
     let stateroot_var = stateroot_var.filter(|_| !mounts.iter().any(|m| m.as_str().is_empty()));
-    if mounts.is_empty() && stateroot_var.is_none() {
+    if targets.is_empty() && stateroot_var.is_none() {
         return Ok(());
     }
     let root_path = root_path
@@ -409,7 +519,7 @@ pub(crate) fn populate(
         }
         prepared.stateroot_var = true;
     }
-    for mount in mounts {
+    for mount in targets {
         let target = target_path(mount);
         let nested = children(mount, mounts);
         let target_dir = root
@@ -701,13 +811,15 @@ fn fresh_roots_of(path: &Utf8Path, lost_found_mounted: Option<bool>) -> Vec<Utf8
 /// Implementation of `bootc internals initialize-var-mounts`: [`populate`]
 /// the filesystems mounted below `root_path`'s /var, and a deferred
 /// `stateroot_var`, from `image_var`, then [`finish`] them without SELinux
-/// labeling. The container integration tests run it on mounts they set up
-/// in a private user and mount namespace.
+/// labeling. With `fill`, only those mounts are filled, as on day two
+/// ([`populate_scope`]). The container integration tests run it on mounts
+/// they set up in a private user and mount namespace.
 pub(crate) fn initialize_for_tests(
     root_path: &Utf8Path,
     image_var: &Utf8Path,
     hardlinks: bool,
     stateroot_var: Option<&Utf8Path>,
+    fill: &[Utf8PathBuf],
 ) -> Result<()> {
     let root = Dir::open_ambient_dir(root_path, ambient_authority())
         .with_context(|| format!("Opening {root_path}"))?;
@@ -718,15 +830,136 @@ pub(crate) fn initialize_for_tests(
         _mount: None,
     };
     let mut prepared = Prepared::default();
-    let populated = populate(
+    let populated = if fill.is_empty() {
+        populate(
+            &root,
+            root_path,
+            stateroot_var,
+            &mounts,
+            &source,
+            &mut prepared,
+        )
+    } else {
+        populate_scope(
+            &root,
+            root_path,
+            "".into(),
+            &mounts,
+            fill,
+            &source,
+            &mut prepared,
+        )
+    };
+    finish(&root, stateroot_var, &prepared, None, populated)
+}
+
+/// Implementation of `bootc state initialize-var`: on a booted system, fill
+/// the empty filesystems mounted at or below `scope` in /var from the booted
+/// deployment's image, like `install to-filesystem --initialize-var-mounts`
+/// does at installation.
+pub(crate) async fn initialize_booted(scope: &Utf8Path) -> Result<()> {
+    let resolved = scope
+        .canonicalize_utf8()
+        .with_context(|| format!("Resolving {scope}"))?;
+    let scope = resolved
+        .strip_prefix(Utf8Path::new("/").join(VAR))
+        .map_err(|_| anyhow::anyhow!("{resolved} is not in /var"))?;
+    let storage = crate::cli::get_storage().await?;
+    let stateroot_var = match storage.kind()? {
+        crate::store::BootedStorageKind::Ostree(booted) => {
+            format!("ostree/deploy/{}/var", booted.stateroot())
+        }
+        crate::store::BootedStorageKind::Composefs(_) => {
+            crate::composefs_consts::SHARED_VAR_PATH.to_owned()
+        }
+    };
+    // Every mount is a boundary; only whole block-device filesystems are filled.
+    let mounts = discover("/".into())?;
+    let eligible = eligible_booted(var_is_state(&storage.physical_root, &stateroot_var)?)?;
+    // Fail early, before setting up the image
+    scope_targets(scope, &mounts, &eligible)?;
+    let source = match storage.kind()? {
+        crate::store::BootedStorageKind::Ostree(booted) => {
+            let deployment = booted.sysroot.deployment_dirpath(&booted.deployment);
+            let deployment = storage.physical_root_path.join(deployment.as_str());
+            let deployment_dir = Dir::open_ambient_dir(&deployment, ambient_authority())
+                .with_context(|| format!("Opening {deployment}"))?;
+            // Something mounted there would not be the image's /var.
+            if deployment_dir.is_mountpoint(VAR)? == Some(true) {
+                bail!("{deployment}/{VAR} is a mountpoint");
+            }
+            ImageVar::ostree(&deployment)
+        }
+        crate::store::BootedStorageKind::Composefs(booted) => ImageVar::composefs(
+            &storage.physical_root,
+            &booted.cmdline.digest,
+            booted.cmdline.allow_missing_fsverity,
+        )?,
+    };
+    let root = Dir::open_ambient_dir("/", ambient_authority())?;
+    let policy = if crate::lsm::selinux_enabled() {
+        crate::lsm::new_sepolicy_at(&root)?
+    } else {
+        None
+    };
+    let mut prepared = Prepared::default();
+    let populated = populate_scope(
         &root,
-        root_path,
-        stateroot_var,
+        "/".into(),
+        scope,
         &mounts,
+        &eligible,
         &source,
         &mut prepared,
     );
-    finish(&root, stateroot_var, &prepared, None, populated)
+    drop(source);
+    finish(&root, None, &prepared, policy.as_ref(), populated)
+}
+
+/// The filesystems among `eligible` (relative to /var, like all of
+/// `mounts`) at or below `scope`, or an error naming what is mounted there
+/// if none is.
+fn scope_targets(
+    scope: &Utf8Path,
+    mounts: &[Utf8PathBuf],
+    eligible: &[Utf8PathBuf],
+) -> Result<Vec<Utf8PathBuf>> {
+    let in_scope = |m: &&Utf8PathBuf| m.starts_with(scope);
+    let targets: Vec<_> = eligible.iter().filter(in_scope).cloned().collect();
+    if targets.is_empty() {
+        let scope = Utf8Path::new("/").join(target_path(scope));
+        let found: Vec<_> = mounts
+            .iter()
+            .filter(in_scope)
+            .map(|m| format!("/{}", target_path(m)))
+            .collect();
+        if found.is_empty() {
+            bail!("No filesystem is mounted at or below {scope}");
+        }
+        bail!(
+            "No filesystem that bootc initializes is mounted at or below {scope}, only {}: \
+             it initializes block-device filesystems mounted from their root",
+            found.join(", ")
+        );
+    }
+    Ok(targets)
+}
+
+/// Day two: fill the `eligible` filesystems at or below `scope` with
+/// [`populate_targets`], keeping all of `mounts` as boundaries: a tmpfs or
+/// network filesystem mounted below an empty volume is left alone, and
+/// doesn't make the volume count as holding data.
+fn populate_scope(
+    root: &Dir,
+    root_path: &Utf8Path,
+    scope: &Utf8Path,
+    mounts: &[Utf8PathBuf],
+    eligible: &[Utf8PathBuf],
+    source: &ImageVar,
+    prepared: &mut Prepared,
+) -> Result<()> {
+    let targets = scope_targets(scope, mounts, eligible)?;
+    populate_targets(root, root_path, None, mounts, &targets, source, prepared)
 }
 
 /// Flush the filesystem of a mount, surfacing writeback errors.
@@ -1312,9 +1545,89 @@ mod tests {
         collect(
             "/target with spaces/var".into(),
             &mounts.filesystems,
+            |_| true,
             &mut paths,
         );
         assert_eq!(paths, vec![Utf8PathBuf::from("opt"), "opt/app".into()]);
+        Ok(())
+    }
+
+    #[test]
+    fn day_two_targets() {
+        let mounts = paths(&["", "opt/app", "opt/app/cache", "srv/nfs"]);
+        let eligible = paths(&["", "opt/app"]);
+        let targets = |scope: &str| {
+            scope_targets(scope.into(), &mounts, &eligible).map_err(|e| e.to_string())
+        };
+        let ineligible = |scope: &str, found: &str| -> Result<Vec<Utf8PathBuf>, String> {
+            Err(format!(
+                "No filesystem that bootc initializes is mounted at or below {scope}, only \
+                 {found}: it initializes block-device filesystems mounted from their root"
+            ))
+        };
+        assert_eq!(targets(""), Ok(paths(&["", "opt/app"])));
+        assert_eq!(targets("opt"), Ok(paths(&["opt/app"])));
+        assert_eq!(targets("opt/app"), Ok(paths(&["opt/app"])));
+        assert_eq!(
+            targets("opt/app/cache"),
+            ineligible("/var/opt/app/cache", "/var/opt/app/cache")
+        );
+        assert_eq!(targets("srv"), ineligible("/var/srv", "/var/srv/nfs"));
+        assert_eq!(
+            targets("log"),
+            Err("No filesystem is mounted at or below /var/log".into())
+        );
+    }
+
+    #[test]
+    fn collect_eligible_whole_filesystems() -> Result<()> {
+        // A booted system's /var, as `findmnt -J --output=SOURCE,TARGET,FSROOT`
+        // shows it: only whole block-device filesystems are ours, and /var
+        // itself when it is the stateroot's var directory.
+        let mounts: RootedMounts = serde_json::from_value(serde_json::json!({
+            "filesystems": [{"source": "/dev/vda4[/ostree/deploy/default/deploy/x.0]", "target": "/",
+                "fsroot": "/ostree/deploy/default/deploy/x.0", "children": [
+                {"source": "/dev/vda4[/ostree/deploy/default/var]", "target": "/var",
+                 "fsroot": "/ostree/deploy/default/var", "children": [
+                    {"source": "/dev/mapper/vg_data-app", "target": "/var/opt/app", "fsroot": "/"},
+                    {"source": "/dev/vdb", "target": "/var/srv/whole", "fsroot": "/"},
+                    {"source": "shm", "target": "/var/lib/containers/storage/overlay-containers/x/userdata/shm",
+                     "fsroot": "/"},
+                    {"source": "sunrpc", "target": "/var/lib/nfs/rpc_pipefs", "fsroot": "/"},
+                    {"source": "server:/export", "target": "/var/srv/nfs", "fsroot": "/export"},
+                    {"source": "/dev/vda4[/ostree/deploy/default/var/lib/kubelet/x]",
+                     "target": "/var/lib/kubelet/pods/p/volume-subpaths/v",
+                     "fsroot": "/ostree/deploy/default/var/lib/kubelet/x"},
+                    {"source": "/dev/vda5[/@data]", "target": "/var/lib/data", "fsroot": "/@data"},
+                    {"source": "/dev/vdc[/srv]", "target": "/var/srv/part", "fsroot": "/srv"}
+                ]},
+                {"source": "/dev/vdd", "target": "/variable", "fsroot": "/"}
+            ]}]
+        }))?;
+        // A btrfs subvolume mounted at /var itself.
+        let subvolume: RootedMounts = serde_json::from_value(serde_json::json!({
+            "filesystems": [{"source": "/dev/vda4[/@root]", "target": "/", "fsroot": "/@root", "children": [
+                {"source": "/dev/vda4[/@var]", "target": "/var", "fsroot": "/@var", "children": [
+                    {"source": "/dev/vdb", "target": "/var/log", "fsroot": "/"}
+                ]}
+            ]}]
+        }))?;
+        for (mounts, var_is_state, expected) in [
+            (&mounts, true, vec!["", "opt/app", "srv/whole"]),
+            (&mounts, false, vec!["opt/app", "srv/whole"]),
+            (&subvolume, false, vec!["log"]),
+        ] {
+            let mut paths = Vec::new();
+            collect_eligible(&mounts.filesystems, var_is_state, &mut paths);
+            assert_eq!(
+                paths,
+                expected
+                    .into_iter()
+                    .map(Utf8PathBuf::from)
+                    .collect::<Vec<_>>(),
+                "var_is_state={var_is_state}"
+            );
+        }
         Ok(())
     }
 
