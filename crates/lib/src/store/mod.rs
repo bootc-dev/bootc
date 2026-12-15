@@ -498,6 +498,30 @@ fn get_boot_dir_for_grub(physical_root: &Dir) -> Result<(Dir, Utf8PathBuf)> {
     ))
 }
 
+/// Whether the mounted ESP `esp` carries boot entries written by bootc.
+///
+/// We can be fairly sure an ESP is ours if it has bootc-prefixed entries in
+/// `loader/entries`.
+#[context("Checking ESP for bootc entries")]
+fn esp_has_bootc_entries(esp: &Dir) -> Result<bool> {
+    let Some(entries_dir) = esp
+        .open_dir_optional(TYPE1_ENT_PATH)
+        .context("Opening entries dir")?
+    else {
+        tracing::debug!("No {TYPE1_ENT_PATH} in ESP");
+        return Ok(false);
+    };
+    for entry in entries_dir
+        .entries_utf8()
+        .context("Reading directory entries")?
+    {
+        if entry?.file_name()?.starts_with(BLS_ENTRY_FILE_PREFIX) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 const LOADER_DEVICE_PART_UUID: &str = "LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 
 /// Find the ESP from which the system was booted
@@ -530,27 +554,8 @@ pub(crate) fn find_booted_from_esp(physical_root: &Dir) -> Result<String> {
             for esp in all_esps {
                 let tmp_mount = mount_esp(&esp.path()).context("Mounting ESP")?;
 
-                // Check if we have bootc owned entries in loader/entries
-                let entries = tmp_mount
-                    .fd
-                    .open_dir_optional(TYPE1_ENT_PATH)
-                    .context("Opening entries dir")?;
-
-                let Some(entries_dir) = entries else {
-                    tracing::debug!("No entries found in ESP {}", esp.path());
-                    continue;
-                };
-
-                for entry in entries_dir
-                    .entries_utf8()
-                    .context("Reading directory entries")?
-                {
-                    let entry = entry?;
-
-                    // We can be fairly sure we put our entries in this ESP
-                    if entry.file_name()?.starts_with(BLS_ENTRY_FILE_PREFIX) {
-                        return Ok(esp.path());
-                    }
+                if esp_has_bootc_entries(&tmp_mount.fd)? {
+                    return Ok(esp.path());
                 }
 
                 tracing::debug!("ESP {} not owned by us", esp.path());
@@ -1173,6 +1178,25 @@ mod tests {
     /// etc.) in addition to permission bits. This constant masks to only
     /// the permission bits (owner/group/other rwx).
     const PERMS: Mode = Mode::from_raw_mode(0o777);
+
+    #[test]
+    fn test_esp_has_bootc_entries() -> Result<()> {
+        let td = cap_std_ext::cap_tempfile::TempDir::new(cap_std::ambient_authority())?;
+        // No loader/entries at all
+        assert!(!esp_has_bootc_entries(&td)?);
+
+        // Entries from another OS only
+        td.create_dir_all(TYPE1_ENT_PATH)?;
+        td.write(format!("{TYPE1_ENT_PATH}/fedora-6.12.conf"), "")?;
+        assert!(!esp_has_bootc_entries(&td)?);
+
+        td.write(
+            format!("{TYPE1_ENT_PATH}/{BLS_ENTRY_FILE_PREFIX}1.conf"),
+            "",
+        )?;
+        assert!(esp_has_bootc_entries(&td)?);
+        Ok(())
+    }
 
     #[test]
     fn test_touch_ostree_bootc_root() -> Result<()> {
