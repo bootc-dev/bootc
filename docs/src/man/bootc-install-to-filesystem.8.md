@@ -49,7 +49,9 @@ below a nested mount goes to the nested filesystem only. Without that option,
 such filesystems are left alone: the image's initial `/var` contents stay in
 the deployment's state directory, where these mounts hide them at boot.
 `--initialize-var-mounts` is an error over an existing ostree system or with
-`--replace=alongside`.
+`--replace=alongside`. To carry the `/var` of an existing system over
+instead, see the experimental `--preserve-var` of
+**bootc-install-to-existing-root**(8).
 
 Empty `lost+found` directories and directories needed to reach nested
 mountpoints do not prevent initialization. Mountpoints in or directly below a
@@ -83,6 +85,12 @@ source); see **bootc-journal**(7). This does not change
 upgrade semantics: subsequent image updates do not update `/var`. The caller
 remains responsible for configuring `/etc/fstab` or mount units so the
 filesystems are mounted at the same locations on subsequent boots.
+
+Combined with `--defer-var` (see above), bootc instead copies the image's
+`/var` into `/var` as it will be at boot: the deferred state directory gets
+what is not on a mounted filesystem, and each empty mounted filesystem gets its
+part, so nothing is stored twice. With a filesystem mounted on `/var` itself,
+the state directory keeps only its marker.
 
 Tools can tell whether a bootc binary supports `--initialize-var-mounts` by
 looking for `initialize-var-mounts` in the `Features:` list of

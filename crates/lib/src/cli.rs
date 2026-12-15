@@ -942,6 +942,10 @@ pub(crate) enum InternalsOpts {
         /// Keep hardlinks, as for a composefs image
         #[clap(long)]
         hardlinks: bool,
+        /// Fill this stateroot var (relative to ROOT) too, as `--defer-var`
+        /// leaves it
+        #[clap(long)]
+        stateroot_var: Option<Utf8PathBuf>,
         /// The installation root, a mountpoint
         root: Utf8PathBuf,
     },
@@ -3022,8 +3026,14 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
             InternalsOpts::InitializeVarMounts {
                 image_var,
                 hardlinks,
+                stateroot_var,
                 root,
-            } => crate::install::var_mounts::initialize_for_tests(&root, &image_var, hardlinks),
+            } => crate::install::var_mounts::initialize_for_tests(
+                &root,
+                &image_var,
+                hardlinks,
+                stateroot_var.as_deref(),
+            ),
             InternalsOpts::DirDiff {
                 pristine_etc,
                 current_etc,

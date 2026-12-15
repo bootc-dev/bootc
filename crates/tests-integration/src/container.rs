@@ -659,7 +659,8 @@ fn initialize_var_mounts(
 
 /// `bootc install to-filesystem --initialize-var-mounts` fills each empty
 /// filesystem mounted at the target's /var or below with its part of the
-/// image's /var, and leaves those holding data alone.
+/// image's /var, and leaves those holding data alone. With `--defer-var`
+/// and no filesystem on /var, the stateroot var gets the rest.
 fn test_initialize_var_mounts() -> Result<()> {
     use cap_std_ext::cap_std::fs::{MetadataExt, Permissions, PermissionsExt};
     let td = tempfile::tempdir()?;
@@ -680,6 +681,13 @@ fn test_initialize_var_mounts() -> Result<()> {
     d.write("image/var/opt/app/seed", "seed")?;
     d.set_permissions("image/var/opt/app/seed", Permissions::from_mode(0o640))?;
     d.set_permissions("image/var/opt/app", Permissions::from_mode(0o750))?;
+    let abs = |p: &str| td.path().join(p);
+    rustix::fs::lsetxattr(
+        abs("image/var/opt/app"),
+        c"user.test",
+        b"image",
+        rustix::fs::XattrFlags::empty(),
+    )?;
     d.hard_link("image/var/opt/app/seed", &d, "image/var/parent-link")?;
     d.hard_link(
         "image/var/opt/app/seed",
@@ -750,6 +758,38 @@ fn test_initialize_var_mounts() -> Result<()> {
     );
     assert_eq!(d.read_to_string("data/db")?, "image db");
     assert_eq!(d.read_to_string("app/seed")?, "existing state");
+
+    // No /var filesystem, and a stateroot var that --defer-var marked: it
+    // gets everything but what the filesystem on /var/opt/app holds, which
+    // goes only there.
+    d.create_dir_all("root2/state/var")?;
+    d.write("root2/state/var/.bootc-defer-var", "")?;
+    d.create_dir("app2")?;
+    let out = initialize_var_mounts(
+        td.path(),
+        "root2",
+        &["app2:opt/app"],
+        &[&args[..], &["--stateroot-var", "state/var"]].concat(),
+    )?;
+    for line in [
+        "Initializing /var from the image",
+        "Initializing /var/opt/app from the image",
+    ] {
+        assert!(out.contains(line), "{line:?} is missing from:\n{out}");
+    }
+    assert_eq!(
+        entries("root2/state/var")?,
+        [".bootc-defer-var", "opt", "parent-link"]
+    );
+    assert_eq!(entries("root2/state/var/opt")?, ["app", "top"]);
+    assert_eq!(d.read_to_string("root2/state/var/parent-link")?, "seed");
+    assert_eq!(d.read_to_string("app2/seed")?, "seed");
+    // Only the mountpoint, with the metadata of the image's directory
+    assert!(entries("root2/state/var/opt/app")?.is_empty());
+    assert_eq!(mode("root2/state/var/opt/app")?, 0o750);
+    let mut value = [0u8; 16];
+    let len = rustix::fs::lgetxattr(abs("root2/state/var/opt/app"), c"user.test", &mut value[..])?;
+    assert_eq!(&value[..len], b"image");
     Ok(())
 }
 
