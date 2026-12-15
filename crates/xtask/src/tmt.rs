@@ -611,6 +611,11 @@ pub(crate) fn run_tmt(sh: &Shell, args: &RunTmtArgs) -> Result<()> {
 
             let mut opts = Vec::new();
 
+            tmt_env_vars.push(format!(
+                "BOOTC_seal_state={}",
+                args.seal_state.as_ref().unwrap_or(&SealState::Unsealed)
+            ));
+
             // If test wants bind storage, the distro supports it, and it wasn't
             // explicitly disabled, add --bind-storage-ro
             let use_bind_storage =
