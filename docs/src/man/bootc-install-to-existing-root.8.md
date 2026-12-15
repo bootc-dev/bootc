@@ -361,7 +361,7 @@ of migrating the fstab entries. See the "Injecting kernel arguments" section abo
 
 **--merge-etc**
 
-    Reconcile package-mode host `/etc` with the image before first boot. Host-only entries are added, image-only entries remain, and the host wins differing ordinary files. Top-level `passwd`, `group`, `shadow`, and `gshadow` merge by name; host records win, but matching `passwd` UID/GID and `group` GID must agree or preflight fails. Shared directories keep image metadata. Requires OSTree and `--replace=alongside`; does not support `--source-imgref`
+    Reconcile package-mode host `/etc` with the image before first boot. The image is authoritative for paths it provides; existing paths it does not provide are preserved as local modifications. Account files merge by record. The plan is shown for acceptance before changes; bypass the prompt with `--acknowledge-destructive`. Requires OSTree and `--replace=alongside`; does not support `--source-imgref`
 
 **--merge-etc-report**=*PATH*
 

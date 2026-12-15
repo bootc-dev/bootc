@@ -149,7 +149,7 @@ mod osbuild;
 pub(crate) mod osconfig;
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -687,12 +687,11 @@ pub(crate) struct InstallToExistingRootOpts {
     pub(crate) preserve_var_skip: Vec<String>,
 
     /// Reconcile package-mode host `/etc` with the image before first boot.
-    /// Host-only entries are added, image-only entries remain, and the host
-    /// wins differing ordinary files. Top-level `passwd`, `group`, `shadow`,
-    /// and `gshadow` merge by name; host records win, but matching `passwd`
-    /// UID/GID and `group` GID must agree or preflight fails. Shared directories
-    /// keep image metadata. Requires OSTree and `--replace=alongside`; does not
-    /// support `--source-imgref`.
+    /// The image is authoritative for paths it provides; existing paths it
+    /// does not provide are preserved as local modifications. Account files
+    /// merge by record. The plan is shown for acceptance before changes; bypass
+    /// the prompt with `--acknowledge-destructive`. Requires OSTree and
+    /// `--replace=alongside`; does not support `--source-imgref`.
     #[clap(long)]
     pub(crate) merge_etc: bool,
 
@@ -3163,6 +3162,24 @@ async fn install_to_filesystem_inner(
         })();
         let unmount = source_image.unmount();
         let preflight = combine_preflight_and_unmount(preflight, unmount)?;
+        let report_path = audit_state
+            .as_ref()
+            .context("Missing --merge-etc audit state after preflight")?
+            .report_path()
+            .to_path_buf();
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let interactive = stdin.is_terminal();
+        let mut input = stdin.lock();
+        let mut output = stdout.lock();
+        migrate::prompt_merge_etc_plan(
+            &preflight,
+            &report_path,
+            fsopts.acknowledge_destructive,
+            interactive,
+            &mut input,
+            &mut output,
+        )?;
         Some(preflight)
     } else {
         None

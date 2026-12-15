@@ -1996,6 +1996,10 @@ impl MergeEtcAuditState {
         Ok(())
     }
 
+    pub(crate) fn report_path(&self) -> &Path {
+        &self.relative_path
+    }
+
     pub(crate) fn set_preflight(&mut self, preflight: &EtcHostPriorityPreflight) -> Result<()> {
         let mut added = Vec::new();
         let mut overwritten = preflight
@@ -2570,6 +2574,8 @@ pub(crate) struct EtcHostPriorityPreflight {
     operations: Vec<HostPriorityOperation>,
     directories: Vec<HostPriorityEntry>,
     overwritten: Vec<PathBuf>,
+    preserved: Vec<PathBuf>,
+    account_paths: Vec<PathBuf>,
     labels: Vec<(PathBuf, u32)>,
     staged_etc: CapStdDir,
     _staging: tempfile::TempDir,
@@ -2581,6 +2587,14 @@ impl EtcHostPriorityPreflight {
         &self.overwritten
     }
 
+    pub(crate) fn preserved_paths(&self) -> &[PathBuf] {
+        &self.preserved
+    }
+
+    pub(crate) fn account_paths(&self) -> &[PathBuf] {
+        &self.account_paths
+    }
+
     pub(crate) fn labels(&self) -> &[(PathBuf, u32)] {
         &self.labels
     }
@@ -2588,6 +2602,94 @@ impl EtcHostPriorityPreflight {
     pub(crate) fn staging_identity(&self) -> (u64, u64) {
         self.staging_identity
     }
+}
+
+/// Show the host-priority reconciliation plan and require explicit acceptance
+/// unless the caller has acknowledged the destructive operation.
+pub(crate) fn prompt_merge_etc_plan(
+    preflight: &EtcHostPriorityPreflight,
+    report_path: &Path,
+    acknowledged: bool,
+    interactive: bool,
+    input: &mut impl std::io::BufRead,
+    output: &mut impl std::io::Write,
+) -> Result<()> {
+    let overwritten = preflight.overwritten_paths();
+    let preserved = preflight.preserved_paths();
+    let accounts = preflight.account_paths();
+    writeln!(output, "--merge-etc reconciliation plan:")?;
+    if acknowledged {
+        writeln!(
+            output,
+            "The full plan will be recorded in the audit report at {}",
+            report_path.display()
+        )?;
+        writeln!(
+            output,
+            "--merge-etc plan: {} overwritten, {} preserved, {} account files; continuing (--acknowledge-destructive)",
+            overwritten.len(),
+            preserved.len(),
+            accounts.len()
+        )?;
+        return Ok(());
+    }
+
+    write_plan_paths(output, "Paths the image will overwrite", overwritten)?;
+    write_plan_paths(
+        output,
+        "Existing paths preserved as local modifications",
+        preserved,
+    )?;
+    let account_paths = accounts
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(
+        output,
+        "Account files merged by record ({}): {}",
+        accounts.len(),
+        account_paths
+    )?;
+    writeln!(
+        output,
+        "The full plan will be recorded in the audit report at {}",
+        report_path.display()
+    )?;
+
+    if !interactive {
+        anyhow::bail!(
+            "Cannot accept the --merge-etc plan without an interactive terminal; re-run with --acknowledge-destructive"
+        );
+    }
+
+    writeln!(
+        output,
+        "Press <enter> to continue, Ctrl-D to cancel. Interrupting the process (Ctrl-C) aborts without writing the audit report."
+    )?;
+    output.flush()?;
+    let mut response = String::new();
+    if input.read_line(&mut response)? == 0 {
+        anyhow::bail!("End of input while waiting to accept the --merge-etc plan");
+    }
+    Ok(())
+}
+
+fn write_plan_paths(
+    output: &mut impl std::io::Write,
+    title: &str,
+    paths: &[PathBuf],
+) -> Result<()> {
+    const MAX_DISPLAYED_PATHS: usize = 50;
+
+    writeln!(output, "{title} ({}):", paths.len())?;
+    for path in paths.iter().take(MAX_DISPLAYED_PATHS) {
+        writeln!(output, "  {}", path.display())?;
+    }
+    if paths.len() > MAX_DISPLAYED_PATHS {
+        writeln!(output, "  ... {} more", paths.len() - MAX_DISPLAYED_PATHS)?;
+    }
+    Ok(())
 }
 
 /// Production entrypoint: the mounted image root supplies the NSS altfiles
@@ -2938,16 +3040,12 @@ fn preflight_etc_host_priority_impl(
         "Host /etc tree changed during host-priority preflight"
     );
 
-    println!(
-        "  Host-priority /etc plan: {} additions, {} overwritten by the image, {} account files",
-        plan.added_paths().len(),
-        plan.overwritten_paths().len(),
-        plan.account_paths().len()
-    );
     Ok(EtcHostPriorityPreflight {
         operations,
         directories,
         overwritten: plan.overwritten_paths().to_vec(),
+        preserved: plan.added_paths().to_vec(),
+        account_paths: plan.account_paths().to_vec(),
         labels,
         staged_etc,
         _staging: staging,
@@ -6668,6 +6766,159 @@ mod tests {
 
     fn cap_dir(path: &Path) -> CapStdDir {
         CapStdDir::open_ambient_dir(path, ambient_authority()).unwrap()
+    }
+
+    fn prompt_test_preflight() -> Result<EtcHostPriorityPreflight> {
+        let staging = tempfile::tempdir()?;
+        Ok(EtcHostPriorityPreflight {
+            operations: Vec::new(),
+            directories: Vec::new(),
+            overwritten: vec![PathBuf::from("image.conf")],
+            preserved: vec![PathBuf::from("local.conf")],
+            account_paths: vec![PathBuf::from("passwd"), PathBuf::from("group")],
+            labels: Vec::new(),
+            staged_etc: cap_dir(staging.path()),
+            _staging: staging,
+            staging_identity: (0, 0),
+        })
+    }
+
+    #[test]
+    fn acknowledged_merge_etc_plan_prints_summary_without_lists() -> Result<()> {
+        let preflight = prompt_test_preflight()?;
+        let mut input = std::io::Cursor::new(b"".to_vec());
+        let mut output = Vec::new();
+
+        prompt_merge_etc_plan(
+            &preflight,
+            Path::new("var/lib/bootc/install-merge-etc/report.json"),
+            true,
+            false,
+            &mut input,
+            &mut output,
+        )?;
+
+        let output = String::from_utf8(output)?;
+        assert!(output.contains("The full plan will be recorded in the audit report at var/lib/bootc/install-merge-etc/report.json\n"));
+        assert!(output.contains(
+            "--merge-etc plan: 1 overwritten, 1 preserved, 2 account files; continuing (--acknowledge-destructive)\n"
+        ));
+        assert!(!output.contains("image.conf"));
+        assert!(!output.contains("local.conf"));
+        Ok(())
+    }
+
+    #[test]
+    fn interactive_merge_etc_plan_prints_lists_and_accepts_a_line() -> Result<()> {
+        let preflight = prompt_test_preflight()?;
+        let mut input = std::io::Cursor::new(b"yes\n".to_vec());
+        let mut output = Vec::new();
+
+        prompt_merge_etc_plan(
+            &preflight,
+            Path::new("var/audit/report.json"),
+            false,
+            true,
+            &mut input,
+            &mut output,
+        )?;
+
+        let output = String::from_utf8(output)?;
+        assert!(output.contains("Paths the image will overwrite (1):\n  image.conf\n"));
+        assert!(
+            output.contains("Existing paths preserved as local modifications (1):\n  local.conf\n")
+        );
+        assert!(output.contains("Account files merged by record (2): passwd, group\n"));
+        assert!(output.contains(
+            "The full plan will be recorded in the audit report at var/audit/report.json\n"
+        ));
+        assert!(output.contains(
+            "Press <enter> to continue, Ctrl-D to cancel. Interrupting the process (Ctrl-C) aborts without writing the audit report.\n"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn interactive_merge_etc_plan_rejects_eof() -> Result<()> {
+        let preflight = prompt_test_preflight()?;
+        let mut input = std::io::Cursor::new(b"".to_vec());
+        let mut output = Vec::new();
+
+        let error = prompt_merge_etc_plan(
+            &preflight,
+            Path::new("var/audit/report.json"),
+            false,
+            true,
+            &mut input,
+            &mut output,
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("End of input"));
+        Ok(())
+    }
+
+    #[test]
+    fn noninteractive_merge_etc_plan_requires_acknowledgment() -> Result<()> {
+        let preflight = prompt_test_preflight()?;
+        let mut input = std::io::Cursor::new(b"".to_vec());
+        let mut output = Vec::new();
+
+        let error = prompt_merge_etc_plan(
+            &preflight,
+            Path::new("var/audit/report.json"),
+            false,
+            false,
+            &mut input,
+            &mut output,
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("--acknowledge-destructive"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_merge_etc_plan_is_a_plain_preflight_audit_failure() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::create_dir_all(temp.path().join("var/audit"))?;
+        let target = cap_dir(temp.path());
+        let preflight = prompt_test_preflight()?;
+        let mut audit = MergeEtcAuditState::new(
+            Some(Path::new("var/audit/rejected-plan.json")),
+            "sha256:source-digest",
+        )?;
+        audit.set_target_root(&target)?;
+        audit.set_preflight(&preflight)?;
+
+        let mut input = std::io::Cursor::new(b"".to_vec());
+        let mut output = Vec::new();
+        let prompt_error = prompt_merge_etc_plan(
+            &preflight,
+            audit.report_path(),
+            false,
+            false,
+            &mut input,
+            &mut output,
+        )
+        .unwrap_err();
+        let mut audit_state = Some(audit);
+        let error = crate::install::finish_install_to_filesystem_result::<()>(
+            Err(prompt_error),
+            &mut audit_state,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("--acknowledge-destructive"));
+
+        let json: serde_json::Value =
+            serde_json::from_slice(&fs::read(temp.path().join("var/audit/rejected-plan.json"))?)?;
+        assert_eq!(json["outcome"], "failed");
+        assert_eq!(json["code"], "preflight_failed");
+        assert_eq!(json["phase"], "preflight");
+        assert_eq!(json["conflicts"], serde_json::json!([]));
+        assert_eq!(json["plan"]["counts"]["overwritten_by_image"], 1);
+        assert_eq!(json["completed"]["counts"]["overwritten_by_image"], 0);
+        Ok(())
     }
 
     fn preflight_etc_host_priority(
