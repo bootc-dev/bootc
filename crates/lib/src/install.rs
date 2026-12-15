@@ -686,13 +686,14 @@ pub(crate) struct InstallToExistingRootOpts {
     )]
     pub(crate) preserve_var_skip: Vec<String>,
 
-    /// Reconcile package-mode host `/etc` with the image before first boot.
+    /// Experimental. Requires `--experimental`; reconcile package-mode host
+    /// `/etc` with the image before first boot.
     /// The image is authoritative for paths it provides; existing paths it
     /// does not provide are preserved as local modifications. Account files
     /// merge by record. The plan is shown for acceptance before changes; bypass
     /// the prompt with `--acknowledge-destructive`. Requires OSTree and
     /// `--replace=alongside`; does not support `--source-imgref`.
-    #[clap(long)]
+    #[clap(long, requires = "experimental")]
     pub(crate) merge_etc: bool,
 
     /// Write a machine-readable audit report for `--merge-etc`.
@@ -701,7 +702,7 @@ pub(crate) struct InstallToExistingRootOpts {
     /// publication, so reports cannot add unplanned files under `/etc`. It must
     /// not contain `..` or control characters. By default, bootc writes a unique
     /// JSON report under `var/lib/bootc/install-merge-etc/`.
-    #[clap(long, value_name = "PATH")]
+    #[clap(long, value_name = "PATH", requires = "merge_etc")]
     pub(crate) merge_etc_report: Option<std::path::PathBuf>,
 }
 
@@ -4549,6 +4550,34 @@ UUID=boot-uuid /boot ext4 defaults 0 0
                 "--preserve-var",
                 "--preserve-var-skip",
                 "lib/rpm"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn merge_etc_requires_experimental_and_report_requires_merge_etc() {
+        assert!(InstallToExistingRootOpts::try_parse_from(["bootc"]).is_ok());
+        assert!(InstallToExistingRootOpts::try_parse_from(["bootc", "--merge-etc"]).is_err());
+        assert!(
+            InstallToExistingRootOpts::try_parse_from(["bootc", "--experimental", "--merge-etc"])
+                .is_ok()
+        );
+        assert!(
+            InstallToExistingRootOpts::try_parse_from([
+                "bootc",
+                "--merge-etc-report",
+                "var/x.json"
+            ])
+            .is_err()
+        );
+        assert!(
+            InstallToExistingRootOpts::try_parse_from([
+                "bootc",
+                "--experimental",
+                "--merge-etc",
+                "--merge-etc-report",
+                "var/x.json"
             ])
             .is_ok()
         );

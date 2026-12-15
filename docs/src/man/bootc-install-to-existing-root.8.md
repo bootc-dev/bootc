@@ -57,7 +57,8 @@ configuration files:
 2. **After rebooting**: Migrating configuration from the old system to the new system
 
 By default, the old host `/etc` is not migrated into the new deployment. The
-ostree-only `--merge-etc` option reconciles it before the first reboot. The image
+ostree-only `--merge-etc` option currently requires `--experimental`; it
+reconciles the old host `/etc` before the first reboot. The image
 is authoritative for the paths it provides: image-only paths remain, and where a
 path exists on both sides and differs, the image's entry is used. Existing paths
 the image does not provide are preserved as local modifications. Top-level
@@ -371,7 +372,7 @@ of migrating the fstab entries. See the "Injecting kernel arguments" section abo
 
 **--merge-etc**
 
-    Reconcile package-mode host `/etc` with the image before first boot. The image is authoritative for paths it provides; existing paths it does not provide are preserved as local modifications. Account files merge by record. The plan is shown for acceptance before changes; bypass the prompt with `--acknowledge-destructive`. Requires OSTree and `--replace=alongside`; does not support `--source-imgref`
+    Experimental. Requires `--experimental`; reconcile package-mode host `/etc` with the image before first boot. The image is authoritative for paths it provides; existing paths it does not provide are preserved as local modifications. Account files merge by record. The plan is shown for acceptance before changes; bypass the prompt with `--acknowledge-destructive`. Requires OSTree and `--replace=alongside`; does not support `--source-imgref`
 
 **--merge-etc-report**=*PATH*
 

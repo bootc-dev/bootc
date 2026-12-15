@@ -300,11 +300,11 @@ old `/var` into the new deployment before rebooting. See the
 [experimental `/var` preservation guide](bootc-experimental-preserve-var.7.md)
 for its usage, exclusions, configuration, and limitations.
 
-The OSTree-only `--merge-etc` option requires alongside replacement mode and
-reconciles the existing package-mode system's `/etc` with the image before the
-first reboot. The image is authoritative for the paths it provides; existing
-paths the image does not provide are preserved as local modifications. At a
-high level, each path is handled as follows:
+The OSTree-only `--merge-etc` option currently requires both `--experimental`
+and alongside replacement mode. It reconciles the existing package-mode system's
+`/etc` with the image before the first reboot. The image is authoritative for
+the paths it provides; existing paths the image does not provide are preserved
+as local modifications. At a high level, each path is handled as follows:
 
 ```mermaid
 flowchart TD
