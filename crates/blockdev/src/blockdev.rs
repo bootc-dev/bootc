@@ -319,6 +319,33 @@ impl Device {
             .ok_or_else(|| anyhow!("Missing partition for index {partno}"))
     }
 
+    /// Find this device or a descendant partition by its PARTUUID (case-insensitive).
+    ///
+    /// Walks the device tree depth-first: `self` is checked first, then each
+    /// child and its descendants before moving to the next sibling. Unlike
+    /// [`Self::find_partition_of_esp_optional`], recursion is not gated on the
+    /// child carrying its own partition table — a PARTUUID is unique, so any
+    /// intermediate device (LVM, dm, md) may sit between the disk and the
+    /// partition.
+    ///
+    /// Returns `None` when neither `self` nor any descendant carries the given
+    /// PARTUUID.
+    pub fn find_partuuid(&self, partuuid: &str) -> Option<&Device> {
+        if self
+            .partuuid
+            .as_ref()
+            .is_some_and(|uuid| uuid.eq_ignore_ascii_case(partuuid))
+        {
+            return Some(self);
+        }
+        for child in self.children.iter().flatten() {
+            if let Some(found) = child.find_partuuid(partuuid) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     /// Re-query this device's information from lsblk, updating all fields.
     /// This is useful after partitioning when the device's children have changed.
     pub fn refresh(&mut self) -> Result<()> {
@@ -497,6 +524,69 @@ pub fn list_dev(dev: &Utf8Path) -> Result<Device> {
         .into_iter()
         .next()
         .ok_or_else(|| anyhow!("no device output from lsblk for {dev}"))
+}
+
+/// Parse the output of `blkid -o device`: one device path per line.
+fn parse_blkid_devices(output: &str) -> Vec<Utf8PathBuf> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(Utf8PathBuf::from)
+        .collect()
+}
+
+/// Find the partition carrying `partuuid` anywhere on the system.
+///
+/// The partition need not be related to the root filesystem's disk: e.g. the
+/// booted ESP when the root lives in a loopback image file on another disk, or
+/// in a dual-boot layout with root and ESP on separate disks.
+/// See <https://github.com/bootc-dev/bootc/issues/2761>
+///
+/// The udev `/dev/disk/by-partuuid` symlink is used when present. Otherwise
+/// (e.g. udev is unavailable) devices are probed with `blkid`, and a warning
+/// is logged if more than one partition carries the PARTUUID, as happens with
+/// a cloned disk.
+///
+/// Returns `Ok(None)` when no partition carries the PARTUUID.
+#[context("Finding partition with PARTUUID {partuuid}")]
+pub fn find_partuuid_device(partuuid: &str) -> Result<Option<Utf8PathBuf>> {
+    // udev creates these links in lowercase, while e.g. LoaderDevicePartUUID
+    // is uppercase.
+    let partuuid = partuuid.to_ascii_lowercase();
+    let link = format!("/dev/disk/by-partuuid/{partuuid}");
+    match std::fs::canonicalize(&link) {
+        Ok(path) => {
+            let path = Utf8PathBuf::try_from(path)
+                .map_err(|_| anyhow!("Non-UTF8 device path for {link}"))?;
+            return Ok(Some(path));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(anyhow::Error::new(e).context(format!("Resolving {link}"))),
+    }
+    tracing::debug!("{link} not found, probing with blkid");
+    let mut cmd = Command::new("blkid");
+    cmd.args(["-o", "device", "-t"])
+        .arg(format!("PARTUUID={partuuid}"));
+    cmd.log_debug();
+    let output = cmd.output().context("Failed to run blkid")?;
+    if !output.status.success() {
+        // blkid exits with 2 when no device matches
+        if output.status.code() == Some(2) {
+            return Ok(None);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("blkid failed (exit status {}): {stderr}", output.status);
+    }
+    let text = String::from_utf8(output.stdout).context("blkid output is not UTF-8")?;
+    let mut devices = parse_blkid_devices(&text);
+    if devices.len() > 1 {
+        tracing::warn!(
+            "Multiple partitions carry PARTUUID {partuuid}: {devices:?}; using {}",
+            devices[0]
+        );
+    }
+    Ok((!devices.is_empty()).then(|| devices.remove(0)))
 }
 
 #[context("Finding block device for ZFS dataset {dataset}")]
@@ -998,6 +1088,69 @@ mod test {
                     })
                     .collect(),
             ),
+        }
+    }
+
+    #[test]
+    fn test_find_partuuid() {
+        let fixture = include_str!("../tests/fixtures/lsblk-loop-root.json");
+        let devs: DevicesOutput = serde_json::from_str(fixture).unwrap();
+        assert_eq!(devs.blockdevices.len(), 3);
+        let (loop0, sda, nvme) = (
+            &devs.blockdevices[0],
+            &devs.blockdevices[1],
+            &devs.blockdevices[2],
+        );
+
+        const BOOTED_ESP: &str = "646b5a27-5cf0-49d8-94d1-e594db642a72";
+        let upper_booted_esp = BOOTED_ESP.to_ascii_uppercase();
+        let sda1 = &sda.children.as_ref().unwrap()[0];
+
+        let cases = [
+            // Not a partition of the root disk
+            (loop0, BOOTED_ESP, None),
+            // Present on another disk, matched case-insensitively
+            (sda, upper_booted_esp.as_str(), Some("sda1")),
+            // Direct match when called on the partition itself
+            (sda1, BOOTED_ESP, Some("sda1")),
+            // Loop image's own ESP on the root disk
+            (
+                loop0,
+                "11111111-2222-3333-4444-555555555555",
+                Some("loop0p1"),
+            ),
+            // Nested inside a firmware RAID array
+            (
+                nvme,
+                "55555555-6666-7777-8888-999999999999",
+                Some("md126p1"),
+            ),
+            // Absent everywhere
+            (sda, "00000000-0000-0000-0000-000000000000", None),
+        ];
+        for (dev, query, expected) in cases {
+            assert_eq!(
+                dev.find_partuuid(query).map(|d| d.name.as_str()),
+                expected,
+                "dev={} query={query}",
+                dev.name
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_blkid_devices() {
+        let cases: &[(&str, &[&str])] = &[
+            ("", &[]),
+            ("\n", &[]),
+            ("/dev/sda1\n", &["/dev/sda1"]),
+            // Cloned disk: same PARTUUID on two partitions
+            ("/dev/sda1\n/dev/sdb1\n", &["/dev/sda1", "/dev/sdb1"]),
+            ("  /dev/nvme0n1p1  \n\n", &["/dev/nvme0n1p1"]),
+        ];
+        for (input, expected) in cases {
+            let expected: Vec<Utf8PathBuf> = expected.iter().map(Utf8PathBuf::from).collect();
+            assert_eq!(parse_blkid_devices(input), expected, "input={input:?}");
         }
     }
 
