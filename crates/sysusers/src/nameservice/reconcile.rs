@@ -71,7 +71,8 @@ pub struct AccountFiles {
 /// record replaces an image record with the same name only when the associated
 /// UID/GID identity is unchanged. Comments, blank lines, and NSS compatibility
 /// lines are copied verbatim from both inputs. Errors deliberately identify only
-/// the file and line number, never record contents.
+/// the file and line number; same-name identity conflicts also include the
+/// account name and both numeric identities.
 pub fn reconcile_account_files(image: &AccountFiles, host: &AccountFiles) -> Result<AccountFiles> {
     reconcile_account_files_with_altfiles(image, host, "", "")
 }
@@ -194,6 +195,16 @@ enum Identity {
     NoNumericIdentity,
 }
 
+impl std::fmt::Display for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::User { uid, gid } => write!(f, "{uid}:{gid}"),
+            Self::Group { gid } => write!(f, "{gid}"),
+            Self::NoNumericIdentity => f.write_str("no numeric identity"),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Record {
     name: String,
@@ -219,8 +230,11 @@ fn merge_file(image: &str, host: &str, kind: FileKind) -> Result<String> {
             && image_record.identity != host_record.identity
         {
             return Err(anyhow!(
-                "conflicting {} identity at line {}",
+                "conflicting {} identity for '{}': host has {}, image has {} at host line {}",
                 kind.name(),
+                host_record.name,
+                host_record.identity,
+                image_record.identity,
                 host_record.line_number
             ));
         }
@@ -632,6 +646,30 @@ mod tests {
             assert!(
                 reconcile_account_files(&image, &host).is_err(),
                 "{name} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn same_name_identity_conflicts_report_name_both_identities_and_line() {
+        let cases = [
+            (
+                files("dhcpcd:x:993:996::/:/bin/sh\n", ""),
+                files("dhcpcd:x:992:995::/:/bin/sh\n", ""),
+                "conflicting passwd identity for 'dhcpcd': host has 992:995, image has 993:996 at host line 1",
+            ),
+            (
+                files("", "wheel:x:993:\n"),
+                files("", "wheel:x:992:\n"),
+                "conflicting group identity for 'wheel': host has 992, image has 993 at host line 1",
+            ),
+        ];
+
+        for (image, host, expected) in cases {
+            let error = reconcile_account_files(&image, &host).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(expected),
+                "expected error to contain {expected:?}, got {error:#}"
             );
         }
     }
