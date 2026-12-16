@@ -593,13 +593,14 @@ pub(crate) fn find_booted_from_esp(physical_root: &Dir) -> Result<String> {
     // In a dual-boot layout the firmware may have started from an ESP that
     // isn't ours (e.g. another OS's boot loader chainloading ours), so only
     // accept an ESP off the root disk if it carries bootc entries.
-    let tmp_mount = mount_esp_readonly(esp.as_str()).context("Mounting ESP")?;
+    let esp = esp.path();
+    let tmp_mount = mount_esp_readonly(&esp).context("Mounting ESP")?;
     if !esp_has_bootc_entries(&tmp_mount.fd)? {
         anyhow::bail!(
             "ESP {esp} (uuid {device_uuid}) is not on the root disk and has no bootc entries"
         );
     }
-    Ok(esp.into_string())
+    Ok(esp)
 }
 
 impl BootedStorage {
