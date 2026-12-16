@@ -508,6 +508,20 @@ async fn pull_composefs_unified(
     Ok(pull_result)
 }
 
+/// Checks the update reference against the host's containers-policy.json before an upgrade or
+/// switch changes any deployment. A delta fetches nothing, so a verified reference is refused.
+pub(crate) fn check_host_sigverify(
+    imgref: &crate::spec::ImageReference,
+    from_delta: bool,
+) -> Result<()> {
+    ostree_ext::container::store::check_sigverify(
+        &imgref.clone().into(),
+        &Dir::open_ambient_dir("/", ambient_authority())?,
+        !from_delta,
+        true,
+    )
+}
+
 /// Pulls an image into a composefs repository at /sysroot.
 ///
 /// When `use_unified` is true, the image is first pulled into bootc-owned
