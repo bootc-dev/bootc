@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::IsTerminal;
 use std::io::Read;
 use std::io::Write;
@@ -191,6 +191,14 @@ pub(crate) fn labels_of_config(
     config: &oci_spec::image::ImageConfiguration,
 ) -> Option<&std::collections::HashMap<String, String>> {
     config.config().as_ref().and_then(|c| c.labels().as_ref())
+}
+
+/// Return a copy of the config labels of an image, sorted by key so that
+/// serialized output is stable. An image without labels gives an empty map.
+pub(crate) fn sorted_labels_of_config(config: &ImageConfiguration) -> BTreeMap<String, String> {
+    labels_of_config(config)
+        .map(|l| l.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default()
 }
 
 /// Return when the image was created.
@@ -1173,6 +1181,60 @@ mod tests {
                 "{}",
                 case.name
             );
+        }
+    }
+
+    #[test]
+    fn test_sorted_labels_of_config() {
+        use std::collections::HashMap;
+
+        use oci_spec::image::{ConfigBuilder, ImageConfigurationBuilder};
+
+        struct Case {
+            name: &'static str,
+            /// `None` builds an image configuration without a `config` section.
+            labels: Option<&'static [(&'static str, &'static str)]>,
+        }
+        let cases = [
+            Case {
+                name: "no config section",
+                labels: None,
+            },
+            Case {
+                name: "no labels",
+                labels: Some(&[]),
+            },
+            Case {
+                name: "several labels",
+                labels: Some(&[
+                    ("org.opencontainers.image.version", "42.20260513.0"),
+                    ("containers.bootc", "1"),
+                    ("ostree.bootable", "true"),
+                ]),
+            },
+        ];
+        for case in cases {
+            let mut config = ImageConfigurationBuilder::default();
+            if let Some(labels) = case.labels {
+                let mut c = ConfigBuilder::default();
+                if !labels.is_empty() {
+                    let labels: HashMap<String, String> = labels
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                        .collect();
+                    c = c.labels(labels);
+                }
+                config = config.config(c.build().unwrap());
+            }
+            let config = config.build().unwrap();
+
+            let expected: BTreeMap<String, String> = case
+                .labels
+                .unwrap_or_default()
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            assert_eq!(sorted_labels_of_config(&config), expected, "{}", case.name);
         }
     }
 

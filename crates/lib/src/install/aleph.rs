@@ -58,11 +58,8 @@ impl InstallAleph {
         selinux_state: &SELinuxFinalState,
     ) -> Result<Self> {
         let uname = rustix::system::uname();
-        let oci_labels = crate::status::labels_of_config(config);
+        let labels = crate::status::sorted_labels_of_config(config);
         let timestamp = crate::status::image_created(manifest, config);
-        let labels: BTreeMap<String, String> = oci_labels
-            .map(|l| l.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-            .unwrap_or_default();
         let r = InstallAleph {
             image: src_imageref.map(|r| r.imgref.name.clone()),
             target_image: target_imgref.imgref.name.clone(),
