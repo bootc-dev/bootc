@@ -241,6 +241,7 @@ fn create_imagestatus(
         timestamp,
         image_digest: manifest_digest.to_string(),
         architecture,
+        labels: sorted_labels_of_config(config),
     }
 }
 

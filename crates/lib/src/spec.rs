@@ -1,5 +1,6 @@
 //! The definition for host system state.
 
+use std::collections::BTreeMap;
 use std::fmt::Display;
 
 use std::str::FromStr;
@@ -214,6 +215,9 @@ pub struct ImageStatus {
     pub image_digest: String,
     /// The hardware architecture of this image
     pub architecture: String,
+    /// The OCI labels from the image configuration
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
 }
 
 /// A bootable entry
@@ -824,6 +828,27 @@ mod tests {
         let canonicalized = imgref.clone().canonicalize().unwrap();
         // TODO For now this is known to incorrectly pass
         assert_eq!(imgref, canonicalized);
+    }
+
+    #[test]
+    fn test_image_status_labels_serde() {
+        let status = ImageStatus {
+            image: ImageReference {
+                image: "quay.io/example/os:latest".into(),
+                transport: "registry".into(),
+                signature: None,
+            },
+            version: None,
+            timestamp: None,
+            image_digest: "sha256:0123".into(),
+            architecture: "amd64".into(),
+            labels: BTreeMap::new(),
+        };
+        // An image without labels still serializes the field, so a missing
+        // field means the bootc that wrote it does not report labels. The
+        // spec fixtures, which have no labels, cover parsing older output.
+        let v = serde_json::to_value(&status).unwrap();
+        assert_eq!(v["labels"], serde_json::json!({}));
     }
 
     #[test]

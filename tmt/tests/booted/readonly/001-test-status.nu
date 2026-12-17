@@ -38,6 +38,9 @@ if not $is_composefs {
 } # else { TODO composefs: timestamp is not populated with composefs }
 assert (($st.status | get rollback | default null) == null)
 assert (($st.status | get staged | default null) == null)
+# Every bootc image carries the containers.bootc label
+let labels = $st.status.booted.image.labels
+assert ($labels | get "containers.bootc" | is-not-empty) "containers.bootc label should be present"
 
 # Verify /sysroot is still not writable after bootc status (regression test for PR #1718)
 let is_writable = (do -i { /bin/test -w /sysroot } | complete | get exit_code) == 0
