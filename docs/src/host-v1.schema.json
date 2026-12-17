@@ -469,6 +469,14 @@
           "description": "The digest of the fetched image (e.g. sha256:a0...);",
           "type": "string"
         },
+        "labels": {
+          "description": "The OCI labels from the image configuration",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
         "timestamp": {
           "description": "The build timestamp, if any",
           "type": [

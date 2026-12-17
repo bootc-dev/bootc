@@ -67,6 +67,7 @@ if $labels != null {
     # A bootc image should always carry the containers.bootc label
     let bootc_label = $labels | get "containers.bootc"
     assert ($bootc_label | is-not-empty) "containers.bootc label should be present"
+    assert equal $labels $booted.image.labels "labels should match the booted image's labels"
 }
 
 # The version field is optional (skip_serializing_if = Option::is_none),

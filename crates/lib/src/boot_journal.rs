@@ -110,6 +110,7 @@ mod tests {
             }),
             image_digest: "sha256:0123".into(),
             architecture: "amd64".into(),
+            labels: Default::default(),
         }
     }
 

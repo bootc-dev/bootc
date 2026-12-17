@@ -669,6 +669,7 @@ pub(crate) fn image_status_from_origin(
 
     let architecture = img_conf.config.architecture().to_string();
     let (version, timestamp) = image_version_and_created(&img_conf.manifest, &img_conf.config);
+    let labels = crate::status::sorted_labels_of_config(&img_conf.config);
 
     Ok(Some(ImageStatus {
         image: img_ref,
@@ -676,6 +677,7 @@ pub(crate) fn image_status_from_origin(
         timestamp,
         image_digest,
         architecture,
+        labels,
     }))
 }
 
