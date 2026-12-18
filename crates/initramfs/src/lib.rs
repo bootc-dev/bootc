@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result};
 use clap::Parser;
 use rustix::{
-    fs::{CWD, Mode, OFlags, major, minor, mkdirat, openat, stat, symlink},
+    fs::{CWD, FileType, Mode, OFlags, major, minor, mkdirat, openat, stat, symlink},
     io::Errno,
     mount::{
         FsMountFlags, MountAttrFlags, OpenTreeFlags, UnmountFlags, fsconfig_create,
@@ -608,16 +608,42 @@ fn originating_device(sysfs: &Path, devnum: &str) -> Result<String> {
     }
 }
 
+/// The source of the last mount on `target` in `mountinfo`, as findmnt shows
+/// it, when it is a device node. Escaped paths (with spaces) never match.
+fn mount_source<'a>(mountinfo: &'a str, target: &Path) -> Option<&'a str> {
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (mount, fs) = line.split_once(" - ")?;
+            let mountpoint = mount.split(' ').nth(4)?;
+            let source = fs.split(' ').nth(1)?;
+            (Path::new(mountpoint) == target).then_some(source)
+        })
+        .next_back()
+        .filter(|source| source.starts_with("/dev/"))
+}
+
 #[context("GPT workaround")]
 /// Workaround for /dev/gpt-auto-root
-pub fn gpt_workaround() -> Result<()> {
+pub fn gpt_workaround(sysroot: &Path) -> Result<()> {
     // https://github.com/systemd/systemd/issues/35017
-    let rootdev = stat("/dev/gpt-auto-root");
-
-    let rootdev = match rootdev {
-        Ok(r) => r,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+    let devnum = match stat("/dev/gpt-auto-root") {
+        Ok(r) => r.st_rdev,
+        // With root=, the device behind the mounted sysroot, as ostree-prepare-root does
+        Err(e) if e.kind() == ErrorKind::NotFound => stat(sysroot)?.st_dev,
         Err(e) => Err(e)?,
+    };
+    // An anonymous device, e.g. a btrfs subvolume or a network filesystem:
+    // take the block device the filesystem was mounted from, if any
+    let devnum = if major(devnum) == 0 {
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+        let source = mount_source(&mountinfo, sysroot).and_then(|s| stat(s).ok());
+        match source.filter(|s| FileType::from_raw_mode(s.st_mode) == FileType::BlockDevice) {
+            Some(s) => s.st_rdev,
+            None => return Ok(()),
+        }
+    } else {
+        devnum
     };
 
     // systemd-gpt-auto-generator takes the device named by volatile-root as it
@@ -625,7 +651,7 @@ pub fn gpt_workaround() -> Result<()> {
     // filesystem, and looks for the ESP and XBOOTLDR partitions on its disk.
     let device = originating_device(
         Path::new("/sys"),
-        &format!("{}:{}", major(rootdev.st_rdev), minor(rootdev.st_rdev)),
+        &format!("{}:{}", major(devnum), minor(devnum)),
     )?;
     let target = format!("/dev/block/{device}");
     // Handle the case where the symlink was already created before bootc
@@ -1070,6 +1096,26 @@ mod tests {
             std::os::unix::fs::symlink(slave, dir.join("slaves").join(slave.file_name().unwrap()))?;
         }
         Ok(dir)
+    }
+
+    #[test]
+    fn test_mount_source() {
+        let mountinfo = "\
+22 1 0:21 / / rw - overlay overlay rw
+31 1 0:35 /root /sysroot ro,relatime - btrfs /dev/mapper/luks-1 rw,subvol=/root
+32 1 0:40 / /mnt rw - ext4 /dev/vda3 rw
+33 31 0:41 / /sysroot rw - nfs host:/export rw
+";
+        let source = |t: &str| mount_source(mountinfo, Path::new(t));
+        assert_eq!(source("/mnt"), Some("/dev/vda3"));
+        // The last mount on a path wins, and only a device node counts
+        assert_eq!(source("/sysroot"), None);
+        assert_eq!(source("/"), None);
+        let first = mountinfo.lines().take(2).collect::<Vec<_>>().join("\n");
+        assert_eq!(
+            mount_source(&first, Path::new("/sysroot")),
+            Some("/dev/mapper/luks-1")
+        );
     }
 
     #[test]
