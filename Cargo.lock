@@ -319,6 +319,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bootc-internal-fstab"
+version = "1.17.7"
+
+[[package]]
 name = "bootc-internal-mount"
 version = "1.17.7"
 dependencies = [
@@ -366,6 +370,7 @@ dependencies = [
  "anyhow",
  "bootc-initramfs-setup",
  "bootc-internal-blockdev",
+ "bootc-internal-fstab",
  "bootc-internal-mount",
  "bootc-internal-utils",
  "bootc-sysusers",
