@@ -97,6 +97,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use bootc_mount::tempmount::TempMount;
 use bootc_mount::{Filesystem, run_findmnt};
+use bootc_utils::{EfiError, read_uefi_var};
 use camino::{Utf8Path, Utf8PathBuf};
 use cap_std_ext::cap_std;
 use cap_std_ext::cap_std::fs::{
@@ -129,7 +130,7 @@ use crate::install::{BOOT, RootSetup};
 use crate::lsm;
 use crate::podstorage::CStorage;
 use crate::spec::{BootloaderKind, ImageStatus};
-use crate::utils::{EfiError, deployment_fd, open_dir_remount_rw, read_uefi_var};
+use crate::utils::{deployment_fd, open_dir_remount_rw};
 
 pub(crate) mod reflink;
 
