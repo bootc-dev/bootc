@@ -121,6 +121,7 @@ use crate::bootc_composefs::boot::{
     BootType, EFI_LINUX, mount_esp, mount_esp_readonly, mount_esp_writable,
 };
 use crate::bootc_composefs::boot_partition::BootPartition;
+use crate::bootc_composefs::boot_sync::generation_or_warn;
 use crate::bootc_composefs::repo::open_composefs_repo;
 use crate::bootc_composefs::status::{ComposefsCmdline, composefs_booted, get_bootloader};
 use crate::bootc_composefs::{aboot, state::read_boot_type};
@@ -527,6 +528,9 @@ pub(crate) fn find_booted_from_esp(physical_root: &Dir) -> Result<String> {
                 return Ok(all_esps.first().unwrap().path());
             }
 
+            // bootc keeps its entries on every ESP (see `boot_sync`), so take
+            // the one with the newest of them, which they are copied from.
+            let mut found: Option<(Option<u64>, String)> = None;
             for esp in all_esps {
                 let tmp_mount = mount_esp(&esp.path()).context("Mounting ESP")?;
 
@@ -541,22 +545,35 @@ pub(crate) fn find_booted_from_esp(physical_root: &Dir) -> Result<String> {
                     continue;
                 };
 
+                let mut owned = false;
                 for entry in entries_dir
                     .entries_utf8()
                     .context("Reading directory entries")?
                 {
-                    let entry = entry?;
-
                     // We can be fairly sure we put our entries in this ESP
-                    if entry.file_name()?.starts_with(BLS_ENTRY_FILE_PREFIX) {
-                        return Ok(esp.path());
+                    if entry?.file_name()?.starts_with(BLS_ENTRY_FILE_PREFIX) {
+                        owned = true;
+                        break;
                     }
                 }
+                if !owned {
+                    tracing::debug!("ESP {} not owned by us", esp.path());
+                    continue;
+                }
 
-                tracing::debug!("ESP {} not owned by us", esp.path());
+                let generation = generation_or_warn(&tmp_mount.fd, &esp.path());
+                if found
+                    .as_ref()
+                    .is_none_or(|(newest, _)| generation > *newest)
+                {
+                    found = Some((generation, esp.path()));
+                }
             }
 
-            anyhow::bail!("Failed to find bootc owned ESP");
+            match found {
+                Some((_, esp)) => return Ok(esp),
+                None => anyhow::bail!("Failed to find bootc owned ESP"),
+            }
         }
         Err(e) => {
             anyhow::bail!("Reading {LOADER_DEVICE_PART_UUID}: {e:?}")
