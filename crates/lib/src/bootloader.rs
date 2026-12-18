@@ -130,6 +130,20 @@ fn bootupd_install_help(chroot_target: Option<&Utf8Path>) -> Result<String> {
     Ok(output)
 }
 
+/// Arguments passed to `bootupctl backend install` for bootloader selection
+/// and firmware updates.
+///
+/// `--generic-image` installs every bootloader type and does not touch
+/// firmware. `--skip-firmware` keeps the normal platform bootloader and only
+/// skips the firmware update.
+fn bootupd_firmware_args(generic_image: bool, skip_firmware: bool) -> &'static [&'static str] {
+    match (generic_image, skip_firmware) {
+        (true, _) => &[],
+        (false, true) => &["--auto"],
+        (false, false) => &["--update-firmware", "--auto"],
+    }
+}
+
 /// Install the bootloader via bootupd.
 ///
 /// When the target bootupd supports `--filesystem` we pass it pointing at a
@@ -159,8 +173,10 @@ pub(crate) fn install_via_bootupd(
     bind_boot_path: Option<&Utf8Path>,
 ) -> Result<()> {
     let verbose = std::env::var_os("BOOTC_BOOTLOADER_DEBUG").map(|_| "-vvvv");
-    // bootc defaults to only targeting the platform boot method.
-    let bootupd_opts = (!configopts.generic_image).then_some(["--update-firmware", "--auto"]);
+
+    // `--auto` selects the platform bootloader. `--update-firmware` changes
+    // EFI boot variables; `--skip-firmware` and `--generic-image` omit it.
+    let bootupd_opts = bootupd_firmware_args(configopts.generic_image, configopts.skip_firmware);
 
     // Probe the target bootupd's install options once, up front.
     let help = bootupd_install_help(chroot_target)?;
@@ -189,9 +205,7 @@ pub(crate) fn install_via_bootupd(
         bootupd_args.push(v);
     }
 
-    if let Some(ref opts) = bootupd_opts {
-        bootupd_args.extend(opts.iter().copied());
-    }
+    bootupd_args.extend_from_slice(bootupd_opts);
 
     // When the target bootupd lacks --filesystem support, fall back to the
     // legacy --device flag.  For --device we need the whole-disk device path
@@ -302,8 +316,12 @@ pub(crate) fn install_systemd_boot(
         // XBOOTLDR partition if there is one (see `BootPartition`).
     ];
 
-    if configopts.generic_image {
+    // `--no-variables` stops systemd-boot from changing EFI boot entries.
+    if configopts.generic_image || configopts.skip_firmware {
         bootctl_args.push("--no-variables");
+    }
+
+    if configopts.generic_image {
         // `--random-seed` was only added to `bootctl install` in systemd 257.
         let systemd_version = systemd_version()?;
         if systemd_version >= BOOTCTL_RANDOM_SEED_MIN_VERSION {
@@ -520,6 +538,23 @@ pub(crate) fn install_via_zipl(device: &bootc_blockdev::Device, boot_uuid: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_bootupd_firmware_args() {
+        let cases = [
+            (false, false, &["--update-firmware", "--auto"][..]),
+            (false, true, &["--auto"][..]),
+            (true, false, &[][..]),
+            (true, true, &[][..]),
+        ];
+        for (generic_image, skip_firmware, expected) in cases {
+            assert_eq!(
+                bootupd_firmware_args(generic_image, skip_firmware),
+                expected,
+                "generic_image={generic_image} skip_firmware={skip_firmware}"
+            );
+        }
+    }
 
     #[test]
     fn test_help_advertises_flag() {
