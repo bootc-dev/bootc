@@ -281,6 +281,7 @@ name = "bootc-initramfs-setup"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bootc-internal-mount",
  "bootc-internal-utils",
  "cap-std-ext",
  "clap",
