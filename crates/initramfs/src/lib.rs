@@ -3,12 +3,13 @@
 use std::{
     ffi::OsString,
     fmt::Debug,
-    io::ErrorKind,
+    io::{ErrorKind, Read as _},
     os::fd::{AsFd, AsRawFd, OwnedFd},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result};
+use bootc_fstab::Fstab;
 use bootc_utils::{EfiError, read_uefi_var_byte};
 use cap_std_ext::{cap_std::ambient_authority, dirext::CapStdExtDirExt};
 use clap::Parser;
@@ -696,6 +697,147 @@ fn secure_boot_status() -> Result<bool> {
     }
 }
 
+/// The fstab, relative to the root.
+const FSTAB: &str = "etc/fstab";
+
+/// Set by `bootc install --defer-var` on the stateroot's var, before the
+/// first deployment: the image's /var was not copied there, and /var is the
+/// caller's to provide.
+pub const DEFER_VAR_XATTR: &str = "user.bootc.defer-var";
+
+/// Where the kernel exposes the EFI variables.
+const EFIVARS: &str = "/sys/firmware/efi/efivars";
+/// Set by systemd-stub when it boots a UKI.
+const STUB_INFO_EFIVAR: &str = "StubInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+/// Set by the bootloader on an aboot (Android boot image) system; bootc's
+/// aboot backend keys on it too.
+const ABOOT_SLOT_KARG: &str = "androidboot.slot_suffix";
+
+/// Whether the boot artifact pins the root filesystem, so that setup-root
+/// must not let unverified state decide where /var comes from. That is the
+/// case for a sealed image as bootc-sealed-images(7) defines it: the
+/// composefs digest came in a boot artifact (systemd-stub's StubInfo EFI
+/// variable for a UKI, or the aboot slot argument for an Android boot
+/// image) and is strict, so fs-verity enforces it. Secure Boot doesn't come
+/// into it: bootc's sealing is orthogonal to it, booting a sealed UKI with
+/// Secure Boot off is a supported workflow, and /var should come from the
+/// same place either way.
+///
+/// This only gates whether the deployment state's var xattrs and /etc/fstab
+/// may pick the /var mount; it is not a sealed-status report for anything
+/// else. `strict_digest` is whether the composefs argument lacks the `?`
+/// that makes fs-verity optional.
+fn boot_artifact_pins_root(efivars: &Path, cmdline: &Cmdline, strict_digest: bool) -> bool {
+    strict_digest
+        && (cmdline.value_of(ABOOT_SLOT_KARG).is_some() || efivars.join(STUB_INFO_EFIVAR).exists())
+}
+
+/// Whether `bootc install --defer-var` marked the stateroot var that the
+/// deployment `state` directory's var symlink points to. Errors count as no.
+fn var_deferred(state: impl AsFd) -> bool {
+    let var = match openat(
+        &state,
+        "var",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(var) => var,
+        Err(e) => {
+            eprintln!("warning: opening the state's var: {e}; assuming /var was not deferred");
+            return false;
+        }
+    };
+    match rustix::fs::fgetxattr_query(&var, DEFER_VAR_XATTR) {
+        Ok(_) => true,
+        Err(Errno::NODATA | Errno::NOTSUP) => false,
+        Err(e) => {
+            eprintln!(
+                "warning: reading {DEFER_VAR_XATTR} of the state's var: {e}; assuming /var was not deferred"
+            );
+            false
+        }
+    }
+}
+
+/// Open `path` below `root` read-only, with symlinks (also absolute ones)
+/// resolving within `root`, as the booted system will see it. This is what
+/// `cap_std_ext::RootDir::open()` does, but with `O_NONBLOCK`, which it has
+/// no way to pass: a FIFO at the path must not hang the boot.
+fn open_in_root(root: impl AsFd, path: &str) -> rustix::io::Result<OwnedFd> {
+    use rustix::fs::{ResolveFlags, openat2};
+    loop {
+        match openat2(
+            &root,
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY,
+            Mode::empty(),
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+        ) {
+            // A concurrent rename may have let `..` escape; openat2(2) says
+            // to retry, and so does RootDir
+            Err(Errno::AGAIN | Errno::INTR) => continue,
+            opened => return opened,
+        }
+    }
+}
+
+/// The fstab below `root`, as the booted system will see it. `None` if
+/// there is none, or it isn't a regular file.
+fn read_fstab(root: impl AsFd) -> std::io::Result<Option<Fstab>> {
+    let fd = match open_in_root(root, FSTAB) {
+        Ok(fd) => fd,
+        // Also when /etc is a file, or the fstab a socket
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::NXIO) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut file = std::fs::File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+    Ok(Some(Fstab::parse(&contents)))
+}
+
+/// Whether the fstab below `root` mounts a filesystem on /var. This runs on
+/// every composefs boot, which must not fail over the fstab: when it can't be
+/// read, the default /var bind mount is kept, with a warning.
+fn fstab_mounts_var(root: impl AsFd) -> bool {
+    match read_fstab(root) {
+        Ok(fstab) => fstab.is_some_and(|f| f.find_mount("/var").is_some()),
+        Err(e) => {
+            // No tracing subscriber in the initramfs; stderr reaches the journal.
+            eprintln!(
+                "warning: reading /{FSTAB}: {e}; bind-mounting /var from the deployment state"
+            );
+            false
+        }
+    }
+}
+
+/// The `[var]` configuration to mount /var with. Without a `mount` or
+/// `transient` setting, /var is left to the fstab of `root` (the root as it
+/// will be after switch-root, with /etc mounted) when it mounts /var and
+/// `bootc install --defer-var` marked the deployment `state` directory's var,
+/// except when the boot artifact pins the root (`pinned`, see
+/// [`boot_artifact_pins_root`]), where only the configuration counts. The
+/// state and the fstab are only read when the checks before them passed.
+fn var_config(var: MountConfig, pinned: bool, state: impl AsFd, root: impl AsFd) -> MountConfig {
+    if var.mount.is_some() || var.transient || pinned {
+        return var;
+    }
+    if !var_deferred(state) || !fstab_mounts_var(root) {
+        return var;
+    }
+    eprintln!(
+        "/var was deferred at installation and /etc/fstab mounts it: not bind-mounting the deployment state's var"
+    );
+    MountConfig {
+        mount: Some(MountType::None),
+        ..var
+    }
+}
+
 /// Sets up /sysroot for switch-root
 #[context("Setting up /sysroot")]
 pub fn setup_root(args: Args) -> Result<()> {
@@ -844,7 +986,19 @@ pub fn setup_root(args: Args) -> Result<()> {
     // [var] mount = "none" in setup-root-conf.toml) can change this to
     // MountType::None, which skips the bind-mount entirely and leaves /var
     // as an empty directory from the composefs image for systemd to fill.
-    mount_subdir(visible_root, &state, "var", config.var, MountType::Bind)?;
+    //
+    // So does an fstab entry for /var on a system installed with
+    // --defer-var, like in ostree's generator: binding the state
+    // directory's var over it would make systemd consider /var mounted, and
+    // the filesystem would go unused. Other systems keep the bind mount, as
+    // they had it before. The fstab is read through the /etc mounted above,
+    // as systemd will read it after switch-root. When the boot artifact pins
+    // the root (a sealed image: UKI or aboot with a strict digest), nothing
+    // in the deployment state decides this, since none of it is verified:
+    // the configuration in the initramfs (part of the boot artifact) does.
+    let pinned = boot_artifact_pins_root(Path::new(EFIVARS), &cmdline, !allow_missing_fsverity);
+    let var = var_config(config.var, pinned, &state, visible_root);
+    mount_subdir(visible_root, &state, "var", var, MountType::Bind)?;
 
     if cfg!(not(feature = "pre-6.15")) {
         // Replace the /sysroot with the new composed root filesystem.
@@ -920,6 +1074,188 @@ mod tests {
 
     fn parse(toml: &str) -> Config {
         toml::from_str(toml).expect("TOML parse failed")
+    }
+
+    #[test]
+    fn test_read_fstab() -> Result<()> {
+        use cap_std_ext::cap_tempfile::TempDir;
+        use cap_std_ext::dirext::CapStdExtDirExt;
+        const TEXT: &[u8] = b"UUID=v /var ext4 defaults 0 0\n";
+        let td = TempDir::new(cap_std_ext::cap_std::ambient_authority())?;
+        td.create_dir_all("usr/etc")?;
+        td.write("usr/etc/fstab", TEXT)?;
+        let root = td.open_dir(".")?;
+        // A FIFO or a socket there isn't an fstab either, and doesn't hang
+        td.create_dir("etc")?;
+        rustix::fs::mknodat(
+            &*td,
+            FSTAB,
+            rustix::fs::FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )?;
+        assert_eq!(read_fstab(&root)?, None);
+        td.remove_file(FSTAB)?;
+        let _socket = std::os::unix::net::UnixListener::bind(format!(
+            "/proc/self/fd/{}/{FSTAB}",
+            td.as_raw_fd()
+        ))?;
+        assert_eq!(read_fstab(&root)?, None);
+        let symlink = |target: &str| -> Result<()> {
+            td.remove_all_optional("etc")?;
+            td.create_dir("etc")?;
+            // cap-std refuses to create absolute symlinks
+            Ok(rustix::fs::symlinkat(target, &*td, FSTAB)?)
+        };
+        // Symlinks, also absolute ones, resolve below the root
+        symlink("/usr/etc/fstab")?;
+        assert!(read_fstab(&root)?.unwrap().find_mount("/var").is_some());
+        symlink("../usr/etc/fstab")?;
+        assert!(read_fstab(&root)?.unwrap().find_mount("/var").is_some());
+        // An absolute target outside the root doesn't resolve on the host
+        symlink("/etc/os-release")?;
+        assert_eq!(read_fstab(&root)?, None);
+        symlink("/missing")?;
+        assert_eq!(read_fstab(&root)?, None);
+        // A symlink loop is an error, which keeps the bind mount
+        symlink("fstab")?;
+        assert!(read_fstab(&root).is_err());
+        assert!(!fstab_mounts_var(&root));
+        // /etc itself may be a symlink too
+        td.remove_all_optional("etc")?;
+        rustix::fs::symlinkat("/usr/etc", &*td, "etc")?;
+        assert!(fstab_mounts_var(&root));
+        // Anything but a regular file is no fstab
+        td.remove_file("etc")?;
+        td.create_dir_all(FSTAB)?;
+        assert_eq!(read_fstab(&root)?, None);
+        assert!(!fstab_mounts_var(&root));
+        td.remove_all_optional("etc")?;
+        assert_eq!(read_fstab(&root)?, None);
+        // Also when /etc itself is not a directory
+        td.write("etc", "")?;
+        assert_eq!(read_fstab(&root)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_var_deferred() -> Result<()> {
+        use cap_std_ext::cap_tempfile::TempDir;
+        use cap_std_ext::dirext::CapStdExtDirExt;
+        // A deployment state directory's var is a relative symlink to the
+        // stateroot's, as write_composefs_state() makes it
+        let td = TempDir::new(cap_std_ext::cap_std::ambient_authority())?;
+        td.create_dir_all("state/os/default/var")?;
+        td.create_dir_all("state/deploy/abc")?;
+        td.symlink("../../os/default/var", "state/deploy/abc/var")?;
+        let state = td.open_dir("state/deploy/abc")?;
+        assert!(!var_deferred(&state));
+        td.setxattr("state/os/default/var", DEFER_VAR_XATTR, b"")?;
+        assert!(var_deferred(&state));
+        // Any other attribute doesn't count
+        td.create_dir_all("state/deploy/def")?;
+        td.create_dir_all("state/os/other/var")?;
+        td.setxattr("state/os/other/var", "user.bootc.other", b"")?;
+        td.symlink("../../os/other/var", "state/deploy/def/var")?;
+        assert!(!var_deferred(td.open_dir("state/deploy/def")?));
+        // Nor does a missing var
+        td.create_dir_all("state/deploy/ghi")?;
+        assert!(!var_deferred(td.open_dir("state/deploy/ghi")?));
+        Ok(())
+    }
+
+    #[test]
+    fn test_boot_artifact_pins_root() -> Result<()> {
+        // (systemd-stub's EFI variable, the aboot slot argument, strict digest, pinned)
+        let cases = [
+            // A UKI or an Android boot image whose digest fs-verity enforces
+            (true, false, true, true),
+            (false, true, true, true),
+            (true, true, true, true),
+            // The same with fs-verity optional: nothing authenticates the root
+            (true, false, false, false),
+            (false, true, false, false),
+            // Not booted from a boot artifact, e.g. a BLS entry or BIOS,
+            // whatever the digest
+            (false, false, true, false),
+            (false, false, false, false),
+        ];
+        for (stub, aboot, strict, expected) in cases {
+            let td = tempfile::tempdir()?;
+            if stub {
+                fs::write(td.path().join(STUB_INFO_EFIVAR), b"\x06\0\0\0s\0d\0")?;
+            }
+            let cmdline = if aboot {
+                Cmdline::from("composefs=abc androidboot.slot_suffix=_a")
+            } else {
+                Cmdline::from("composefs=abc root=UUID=x rw")
+            };
+            assert_eq!(
+                boot_artifact_pins_root(td.path(), &cmdline, strict),
+                expected,
+                "{stub} {aboot} {strict}"
+            );
+        }
+        // No EFI at all (setup_root has already refused a boot without a
+        // composefs argument, so the digest is always known here)
+        let none = Path::new("/nonexistent/efivars");
+        assert!(!boot_artifact_pins_root(none, &Cmdline::from(""), true));
+        assert!(boot_artifact_pins_root(
+            none,
+            &Cmdline::from("androidboot.slot_suffix=_b"),
+            true
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_var_config() -> Result<()> {
+        use MountType::{Bind, Overlay};
+        use cap_std_ext::cap_tempfile::TempDir;
+        use cap_std_ext::dirext::CapStdExtDirExt;
+        const VAR_FSTAB: &str = "UUID=v /var ext4 defaults 0 0\n";
+        const NO_MOUNT: Option<MountType> = Some(MountType::None);
+        // ([var] mount, transient, pinned, deferred, fstab mounts /var, expected mount)
+        let cases = [
+            // Deferred, and the fstab mounts /var: leave it to the fstab
+            (None, false, false, true, true, NO_MOUNT),
+            // Otherwise keep the bind mount
+            (None, false, false, true, false, None),
+            (None, false, false, false, true, None),
+            (None, false, false, false, false, None),
+            // When the boot artifact pins the root, only the configuration counts
+            (None, false, true, true, true, None),
+            (NO_MOUNT, false, true, false, false, NO_MOUNT),
+            // An explicit setting wins, whatever the rest
+            (Some(Bind), false, false, true, true, Some(Bind)),
+            (Some(Overlay), false, false, true, true, Some(Overlay)),
+            (NO_MOUNT, false, false, false, false, NO_MOUNT),
+            (None, true, false, true, true, None),
+        ];
+        for (mount, transient, pinned, deferred, fstab, expected) in cases {
+            let td = TempDir::new(cap_std_ext::cap_std::ambient_authority())?;
+            td.create_dir_all("state/os/default/var")?;
+            td.create_dir_all("state/deploy/abc")?;
+            td.symlink("../../os/default/var", "state/deploy/abc/var")?;
+            if deferred {
+                td.setxattr("state/os/default/var", DEFER_VAR_XATTR, b"")?;
+            }
+            td.create_dir_all("root/etc")?;
+            if fstab {
+                td.write("root/etc/fstab", VAR_FSTAB)?;
+            }
+            let var = MountConfig { mount, transient };
+            let got = var_config(
+                var,
+                pinned,
+                td.open_dir("state/deploy/abc")?,
+                td.open_dir("root")?,
+            );
+            let case = format!("{mount:?} {transient} {pinned} {deferred} {fstab}");
+            assert_eq!(got.mount, expected, "{case}");
+            assert_eq!(got.transient, transient, "{case}");
+        }
+        Ok(())
     }
 
     #[test]

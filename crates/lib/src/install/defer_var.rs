@@ -14,11 +14,10 @@ pub(crate) const FEATURE: &str = "defer-var";
 
 /// The extended attribute that marks a stateroot var which bootc left
 /// without the image's /var. Set before the first deployment, it keeps
-/// bootc's composefs deployment from seeding it, and it stays as a record
-/// that /var was deferred. Its value is empty. It is in the `user.`
-/// namespace because the kernel refuses `system.` names that the filesystem
-/// doesn't implement itself (such as POSIX ACLs) with EOPNOTSUPP.
-pub(crate) const XATTR: &str = "user.bootc.defer-var";
+/// bootc's composefs deployment from seeding it. It stays afterwards: on
+/// composefs, setup-root leaves a /var that the fstab mounts to systemd
+/// only on a system with it. See [`bootc_initramfs_setup::DEFER_VAR_XATTR`].
+pub(crate) const XATTR: &str = bootc_initramfs_setup::DEFER_VAR_XATTR;
 
 /// The stamp libostree writes into the stateroot var once it labeled it.
 const OSTREE_SELABELED: &str = ".ostree-selabeled";
