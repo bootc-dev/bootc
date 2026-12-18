@@ -82,6 +82,15 @@ Controls how `/var` is mounted from the deployment state directory.
     empty `/var` directory is used.  Combine with `systemd.volatile=state`
     (see below) to get a fresh tmpfs on every boot.
 
+  Without a `mount` (or `transient`) setting, `none` also applies to a system
+  installed with `bootc install --defer-var`, or with `--initialize-var-mounts`
+  onto a filesystem mounted on `/var` (its stateroot `/var` holds
+  `.bootc-defer-var` or `.bootc-var-mounts`), when the deployment's
+  `/etc/fstab` has a mount entry for `/var`, so that systemd mounts that
+  filesystem there, like on ostree systems. As in ostree, an entry with
+  `noauto` counts too. Swap entries and lines with fewer than three fields
+  don't. An explicit `mount = "bind"` keeps the bind mount.
+
 For a fresh, ephemeral `/var` on every boot (e.g. for stateless or kiosk
 systems), use the `systemd.volatile=state` kernel argument.  `bootc-root-setup`
 detects this karg automatically and skips the `/var` bind-mount, so no
