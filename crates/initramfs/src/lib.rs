@@ -610,22 +610,25 @@ fn originating_device(sysfs: &Path, devnum: &str) -> Result<String> {
 
 #[context("GPT workaround")]
 /// Workaround for /dev/gpt-auto-root
-pub fn gpt_workaround() -> Result<()> {
+pub fn gpt_workaround(sysroot: &Path) -> Result<()> {
     // https://github.com/systemd/systemd/issues/35017
-    let rootdev = stat("/dev/gpt-auto-root");
-
-    let rootdev = match rootdev {
-        Ok(r) => r,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+    let devnum = match stat("/dev/gpt-auto-root") {
+        Ok(r) => r.st_rdev,
+        // With root=, the device behind the mounted sysroot, as ostree-prepare-root does
+        Err(e) if e.kind() == ErrorKind::NotFound => stat(sysroot)?.st_dev,
         Err(e) => Err(e)?,
     };
+    // Not a block device, e.g. btrfs or a network filesystem
+    if major(devnum) == 0 {
+        return Ok(());
+    }
 
     // systemd-gpt-auto-generator takes the device named by volatile-root as it
     // is, without looking beneath dm-crypt as it does for a real root
     // filesystem, and looks for the ESP and XBOOTLDR partitions on its disk.
     let device = originating_device(
         Path::new("/sys"),
-        &format!("{}:{}", major(rootdev.st_rdev), minor(rootdev.st_rdev)),
+        &format!("{}:{}", major(devnum), minor(devnum)),
     )?;
     let target = format!("/dev/block/{device}");
     // Handle the case where the symlink was already created before bootc
