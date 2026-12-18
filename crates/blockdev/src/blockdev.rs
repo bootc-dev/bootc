@@ -30,7 +30,7 @@ fn have_udev() -> bool {
         let r = Path::new("/run/udev/data").exists();
         if !r {
             tracing::debug!(
-                "udev database not available, will use blkid -p for partition metadata"
+                "udev database not available, will use blkid -p for partition and filesystem metadata"
             );
         }
         r
@@ -355,8 +355,8 @@ impl Device {
     ///
     /// Older versions of util-linux may lack `start` and `partn`; these are
     /// backfilled from sysfs. When the udev database is unavailable (e.g.
-    /// inside a container sandbox), `parttype` and `pttype` are backfilled
-    /// via `blkid -p` which reads directly from the disk.
+    /// inside a container sandbox), `parttype`, `pttype` and `fstype` are
+    /// backfilled via `blkid -p` which reads directly from the disk.
     pub fn backfill_missing(&mut self) -> Result<()> {
         // The "start" parameter was only added in a version of util-linux that's only
         // in Fedora 40 as of this writing.
@@ -368,16 +368,21 @@ impl Device {
         if self.partn.is_none() {
             self.partn = self.read_sysfs_property("partition")?;
         }
-        // When udev is unavailable, lsblk can't populate parttype/pttype from
-        // the udev database. Fall back to blkid -p which probes the disk
+        // When udev is unavailable, lsblk can't populate parttype/pttype/fstype
+        // from the udev database. Fall back to blkid -p which probes the disk
         // directly. See https://github.com/osbuild/osbuild/pull/2428
-        if !have_udev() && (self.parttype.is_none() || self.pttype.is_none()) {
+        if !have_udev()
+            && (self.parttype.is_none() || self.pttype.is_none() || self.fstype.is_none())
+        {
             let props = blkid_probe(&self.path())?;
             if self.parttype.is_none() {
                 self.parttype = props.get("PART_ENTRY_TYPE").cloned();
             }
             if self.pttype.is_none() {
                 self.pttype = props.get("PTTYPE").cloned();
+            }
+            if self.fstype.is_none() {
+                self.fstype = props.get("TYPE").cloned();
             }
         }
         // Recurse to child devices
