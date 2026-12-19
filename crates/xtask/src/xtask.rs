@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 
 use anyhow::{Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -563,23 +563,31 @@ fn vendor_denied_entries(archive: impl std::io::Read) -> Result<Vec<String>> {
     Ok(denied)
 }
 
-/// Verify that the vendor archive contains no files from [`VENDOR_DENYLIST`].
-#[context("Checking vendor archive {vendorpath}")]
-fn check_vendor_archive(vendorpath: &Utf8Path) -> Result<()> {
+/// Decompress a file with zstd, and pass its content to `f`.
+fn read_zstd<T>(path: &Utf8Path, f: impl FnOnce(ChildStdout) -> Result<T>) -> Result<T> {
     let mut child = Command::new("zstd")
         .args(["-dc", "--"])
-        .arg(vendorpath)
+        .arg(path)
         .stdout(Stdio::piped())
         .spawn()
         .context("Spawning zstd")?;
     let stdout = child.stdout.take().expect("stdout is piped");
-    let denied = vendor_denied_entries(stdout);
+    let r = f(stdout);
     // Wait for zstd even if reading failed, so its error is not lost
     let status = child.wait().context("Waiting for zstd")?;
-    let denied = denied.context("Reading tar entries")?;
+    let r = r?;
     if !status.success() {
         anyhow::bail!("zstd failed: {status}");
     }
+    Ok(r)
+}
+
+/// Verify that the vendor archive contains no files from [`VENDOR_DENYLIST`].
+#[context("Checking vendor archive {vendorpath}")]
+fn check_vendor_archive(vendorpath: &Utf8Path) -> Result<()> {
+    let denied = read_zstd(vendorpath, |archive| {
+        vendor_denied_entries(archive).context("Reading tar entries")
+    })?;
     if !denied.is_empty() {
         let n = denied.len();
         let shown = denied[..n.min(VENDOR_DENIED_SHOWN)].join("\n  ");
