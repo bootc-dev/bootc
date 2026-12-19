@@ -133,6 +133,21 @@ pub(crate) enum UpdateAction {
     Proceed,
 }
 
+/// A digest collision refuses to reuse an existing deployment state directory.
+///
+/// When the match is the booted deployment, the tracked image reference can
+/// still be changed with `bootc switch --mutate-in-place`.
+fn same_verity_collision_error(slot: &Option<crate::status::Slot>) -> anyhow::Error {
+    let hint = if matches!(slot, Some(crate::status::Slot::Booted)) {
+        "; use --mutate-in-place to change only the tracked image reference"
+    } else {
+        ""
+    };
+    anyhow::anyhow!(
+        "Target image has the same fs-verity digest as the existing {slot:?} deployment{hint}."
+    )
+}
+
 /// Determines what action should be taken for the update
 ///
 /// Cases:
@@ -209,10 +224,7 @@ pub(crate) fn validate_update(
             // from different sources can produce identical composefs roots and we
             // cannot safely reuse an existing state directory seeded from a
             // different image.
-            anyhow::bail!(
-                "Target image has the same fs-verity digest as the existing {:?} deployment.",
-                collision.ty,
-            );
+            return Err(same_verity_collision_error(&collision.ty));
         }
         // For `bootc upgrade`, matching the booted deployment means nothing to
         // do; matching a non-booted deployment (staged/rollback) means skip.
@@ -381,10 +393,7 @@ pub(crate) async fn do_upgrade(
         .iter()
         .find(|d| d.deployment.verity == id.to_hex())
     {
-        anyhow::bail!(
-            "Target image has the same fs-verity digest as the existing {:?} deployment.",
-            collision.ty,
-        );
+        return Err(same_verity_collision_error(&collision.ty));
     }
 
     let mounted_fs = Dir::reopen_dir(

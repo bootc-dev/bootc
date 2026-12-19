@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use bootc_initramfs_setup::{mount_at_wrapper, overlay_transient};
 use bootc_mount::tempmount::TempMount;
 use bootc_utils::CommandRunExt;
+use bootc_utils::journal_ids::SWITCH_INPLACE_JOURNAL_ID;
 use camino::Utf8PathBuf;
 use canon_json::CanonJsonSerialize;
 use cap_std_ext::cap_std::ambient_authority;
@@ -223,6 +224,64 @@ pub(crate) fn update_boot_digest_in_origin(
         ORIGIN_KEY_BOOT,
         &[(ORIGIN_KEY_BOOT_DIGEST, boot_digest)],
     )
+}
+
+/// Rewrite only the tracked image reference of one deployment.
+///
+/// Boot and manifest keys are left in place. A direct reference change drops a
+/// stale offline delivery source when that key is present.
+pub(crate) fn switch_origin(
+    storage: &Storage,
+    deployment_id: &str,
+    imgref: &ImageReference,
+) -> Result<()> {
+    use crate::deploy::{ORIGIN_BOOTC, ORIGIN_SOURCE_IMAGE};
+
+    tracing::info!(
+        message_id = SWITCH_INPLACE_JOURNAL_ID,
+        bootc.image.reference = &imgref.image,
+        bootc.image.transport = &imgref.transport,
+        bootc.switch_type = "in_place",
+        "Performing in-place switch to image: {}",
+        imgref
+    );
+
+    let container_ref = origin_container_ref(imgref)?;
+    let path = Path::new(STATE_DIR_RELATIVE).join(deployment_id);
+    let state_dir = storage
+        .physical_root
+        .open_dir(path)
+        .context("Opening state dir")?;
+    let origin_filename = format!("{deployment_id}.origin");
+    let origin_file = state_dir
+        .read_to_string(&origin_filename)
+        .context("Reading origin file")?;
+
+    let mut ini =
+        tini::Ini::from_string(&origin_file).context("Failed to parse file origin file as ini")?;
+    ini = ini
+        .section("origin")
+        .item(ORIGIN_CONTAINER, &container_ref)
+        .section(ORIGIN_BOOTC)
+        .erase(ORIGIN_SOURCE_IMAGE);
+    // Drop the delivery section when the source image was its only key.
+    if ini.section_iter(ORIGIN_BOOTC).next().is_none() {
+        ini = ini.section(ORIGIN_BOOTC).clear();
+    }
+
+    state_dir
+        .atomic_replace_with(origin_filename, move |f| -> std::io::Result<_> {
+            f.write_all(ini.to_string().as_bytes())?;
+            f.flush()?;
+
+            let perms = Permissions::from_mode(0o644);
+            f.get_mut().as_file_mut().set_permissions(perms)?;
+
+            Ok(())
+        })
+        .context("Writing to origin file")?;
+
+    Ok(())
 }
 
 /// Later upgrades read the signature verification from the origin's reference and enforce it.
@@ -446,5 +505,120 @@ mod tests {
             assert_eq!(parsed.image, imgref.image);
             assert_eq!(parsed.transport, imgref.transport);
         }
+    }
+
+    #[test]
+    fn test_switch_origin_rewrites_container_ref() -> Result<()> {
+        let root = cap_std_ext::cap_tempfile::tempdir(ambient_authority())?;
+        let run = cap_std_ext::cap_tempfile::tempdir(ambient_authority())?;
+        let storage = Storage::new_composefs_for_test(&root, &run)?;
+
+        // source-image is the only bootc key, so that section goes away.
+        write_origin(
+            &root,
+            "only-source",
+            "\
+[origin]
+container-image-reference = ostree-unverified-image:docker://quay.io/example/os:old
+
+[bootc]
+source-image-reference = containers-storage:localhost/offline:old
+
+[boot]
+boot_type = bls
+digest = bootdigest
+
+[image]
+manifest_digest = sha256:manifest
+",
+        )?;
+        // Another bootc key must survive removal of the delivery source.
+        write_origin(
+            &root,
+            "keep-bootc",
+            "\
+[origin]
+container-image-reference = ostree-unverified-image:docker://quay.io/example/os:old
+
+[bootc]
+source-image-reference = containers-storage:localhost/offline:old
+other = keep
+
+[boot]
+digest = bootdigest
+",
+        )?;
+
+        let imgref = ImageReference {
+            image: "quay.io/example/os:new".into(),
+            transport: "registry".into(),
+            signature: None,
+        };
+        switch_origin(&storage, "only-source", &imgref)?;
+        switch_origin(&storage, "keep-bootc", &imgref)?;
+
+        let only = read_back(&root, "only-source");
+        assert_eq!(
+            only.get::<String>("origin", ORIGIN_CONTAINER).as_deref(),
+            Some("ostree-unverified-image:docker://quay.io/example/os:new")
+        );
+        assert!(
+            only.get::<String>("bootc", "source-image-reference")
+                .is_none()
+        );
+        assert!(only.section_iter("bootc").next().is_none());
+        assert_eq!(
+            only.get::<String>("boot", "digest").as_deref(),
+            Some("bootdigest")
+        );
+        assert_eq!(
+            only.get::<String>("boot", "boot_type").as_deref(),
+            Some("bls")
+        );
+        assert_eq!(
+            only.get::<String>("image", "manifest_digest").as_deref(),
+            Some("sha256:manifest")
+        );
+
+        let kept = read_back(&root, "keep-bootc");
+        assert_eq!(
+            kept.get::<String>("origin", ORIGIN_CONTAINER).as_deref(),
+            Some("ostree-unverified-image:docker://quay.io/example/os:new")
+        );
+        assert!(
+            kept.get::<String>("bootc", "source-image-reference")
+                .is_none()
+        );
+        assert_eq!(
+            kept.get::<String>("bootc", "other").as_deref(),
+            Some("keep")
+        );
+        assert_eq!(
+            kept.get::<String>("boot", "digest").as_deref(),
+            Some("bootdigest")
+        );
+
+        let state = root.open_dir(format!("{STATE_DIR_RELATIVE}/only-source"))?;
+        let mode = state.metadata("only-source.origin")?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
+        Ok(())
+    }
+
+    fn write_origin(root: &Dir, id: &str, contents: &str) -> Result<()> {
+        let path = format!("{STATE_DIR_RELATIVE}/{id}");
+        root.create_dir_all(&path)?;
+        root.open_dir(&path)?
+            .atomic_write(format!("{id}.origin"), contents.as_bytes())?;
+        Ok(())
+    }
+
+    fn read_back(root: &Dir, id: &str) -> tini::Ini {
+        let path = format!("{STATE_DIR_RELATIVE}/{id}");
+        let contents = root
+            .open_dir(&path)
+            .unwrap()
+            .read_to_string(format!("{id}.origin"))
+            .unwrap();
+        tini::Ini::from_string(contents).unwrap()
     }
 }
