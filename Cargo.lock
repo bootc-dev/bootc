@@ -4383,6 +4383,7 @@ dependencies = [
  "clap",
  "fn-error-context",
  "itertools 0.16.0",
+ "object",
  "owo-colors",
  "pulldown-cmark",
  "rand 0.10.5",

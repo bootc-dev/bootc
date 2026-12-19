@@ -1,0 +1,15 @@
+#!/bin/bash
+# Write a reproducible tar archive of a `make install` tree to stdout, meant to
+# be extracted to /.
+set -euo pipefail
+
+root="${1:?Usage: pack-release-binaries <directory>}"
+cd "${root}"
+
+# Only add directories if they are empty: extracting the others would change the
+# metadata of existing ones, like /usr. The skipped script uses rpm, and is only
+# there because we build on a Fedora derivative.
+find . \( ! -type d -o -empty \) ! -name fedora-bootc-destructive-cleanup -printf '%P\0' |
+    LC_ALL=C sort -z |
+    tar --null --no-recursion --files-from=- --format=gnu \
+        --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH}" -cf -

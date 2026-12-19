@@ -97,6 +97,11 @@ testimage_label := "bootc.testimage=1"
 # :latest tag, so the default sigstoreSigned policy rejects pulling it by tag.
 # Keep in sync with hack/lbi.
 lbi_images := "quay.io/curl/curl:latest quay.io/curl/curl-base:latest registry.access.redhat.com/ubi9/podman:9.8-1793032728"
+# Distribution to build the release binaries on. They need at least the glibc
+# version that they are built with, so this is the oldest one that we build on.
+release_buildroot := "centos-9"
+# Distributions that don't package bootc, to test the release binaries on
+release_test_images := "docker.io/library/debian:13 docker.io/library/ubuntu:24.04 docker.io/library/ubuntu:26.04 registry.opensuse.org/opensuse/tumbleweed:latest"
 fedora-coreos := "quay.io/fedora/fedora-coreos:testing-devel"
 generic_buildargs := ""
 _extra_src_args := if extra_src != "" { "-v " + extra_src + ":/run/extra-src:ro --security-opt=label=disable" } else { "" }
@@ -614,6 +619,46 @@ package:
     podman run --rm localhost/bootc-pkg tar -C /out/ -cf - . | tar -C "${packages}"/ -xvf -
     chmod a+rx target "${packages}"
     chmod a+r "${packages}"/*.rpm
+
+# Build binaries that bundle libostree into a tarball in target/release-binaries/
+#
+# Needs `git submodule update --init --recursive`.
+[group('maintenance')]
+build-release-binaries:
+    #!/bin/bash
+    set -xeuo pipefail
+    eval $(just _git-build-vars)
+    base=$(just pullspec-for-os buildroot-base {{release_buildroot}})
+    image=localhost/bootc-release-binaries
+    podman pull -q --retry 5 --retry-delay 5s "${base}"
+    # By default, the Makefile enables features for the distribution it runs on
+    podman build {{generic_buildargs}} {{_nocache_arg}} \
+        --build-arg=CARGO_INCREMENTAL={{env("CARGO_INCREMENTAL", "")}} \
+        --build-arg=base="${base}" --build-arg=make_args=CARGO_FEATURES= \
+        --build-context=libostree-src=third_party/ostree \
+        --target=make-install -t "${image}" .
+    arch=$(podman run --rm --network=none "${image}" uname -m)
+    outdir=target/release-binaries
+    mkdir -p "${outdir}"
+    rm -vf "${outdir}"/*.tar.zst
+    podman run --rm --network=none -e SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" "${image}" \
+        contrib/packaging/pack-release-binaries /out |
+        zstd -q -19 -T0 -o "${outdir}/bootc-${VERSION}-${arch}.tar.zst"
+    ls -l "${outdir}"
+    cargo xtask check-release-binaries "${outdir}/bootc-${VERSION}-${arch}.tar.zst"
+
+# Run the binaries from build-release-binaries on other distributions
+[group('testing')]
+test-release-binaries: build-release-binaries
+    #!/bin/bash
+    set -euo pipefail
+    for image in {{release_test_images}}; do
+        echo "--- ${image}"
+        podman pull -q --retry 5 --retry-delay 5s "${image}"
+        podman build {{generic_buildargs}} {{_nocache_arg}} --build-arg=base="${image}" \
+            -t "localhost/bootc-release-binaries/${image##*/}" \
+            -f hack/Containerfile.release-binaries target/release-binaries
+    done
 
 # Build unit tests into a container image
 [group('maintenance')]

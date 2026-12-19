@@ -245,22 +245,23 @@ echo "Fast sysext created (binary only):"
 find /out/bootc -type f
 EORUN
 
-# The libostree git submodule. It stays out of the main build context, so that
-# it only affects the stage below. Pass it with
-# --build-context=libostree-src=third_party/ostree; otherwise it is empty.
-FROM scratch as libostree-src
-
 # Install bootc into /out with `make install`, without any packaging, linked to
 # the libostree from our git submodule (WITH_BUNDLED_LIBOSTREE in the Makefile).
+# The submodule stays out of the main build context, so that it only affects this
+# stage. Pass it with --build-context=libostree-src=third_party/ostree. Don't
+# declare a libostree-src stage as a default: podman would then reuse its cache
+# when the submodule changes.
 FROM buildroot as make-install
 # One target cache per base: what a newer base builds may not run on an older one.
 ARG base
+# More arguments for make, for example to override variables
+ARG make_args=
 # No package splits out the debug info here, and bootc copies itself to /tmp
 # when it re-execs for SELinux, so leave the debug info out.
 RUN --network=none --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
     --mount=type=bind,from=libostree-src,target=/src/third_party/ostree \
     --mount=type=cache,id=make-install-${base},target=/src/target --mount=type=cache,target=/var/roothome \
-    CARGO_PROFILE_RELEASE_DEBUG=false make install DESTDIR=/out DISABLE_DOCS=1 WITH_BUNDLED_LIBOSTREE=1
+    CARGO_PROFILE_RELEASE_DEBUG=false make install DESTDIR=/out DISABLE_DOCS=1 WITH_BUNDLED_LIBOSTREE=1 ${make_args}
 
 # What base-penultimate copies over the image. It is empty unless
 # bundled_libostree=1, so that only then does the build need make-install.
