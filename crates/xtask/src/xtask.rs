@@ -19,6 +19,7 @@ use xshell::{Shell, cmd};
 mod bcvk;
 mod buildsys;
 mod man;
+mod release_binaries;
 mod sysext;
 mod tmt;
 
@@ -110,6 +111,12 @@ enum Commands {
     TmtProvision(TmtProvisionArgs),
     /// Check build system properties (e.g., reproducible builds)
     CheckBuildsys,
+    /// Check that the binaries from `just build-release-binaries` can run on the
+    /// distributions that we support
+    CheckReleaseBinaries {
+        /// The tarball to check
+        path: Utf8PathBuf,
+    },
     /// Validate composefs digests match between build-time and install-time views
     ValidateComposefsDigest(ValidateComposefsDigestArgs),
     /// Print podman bind mount arguments for local path dependencies
@@ -439,6 +446,7 @@ fn try_main() -> Result<()> {
         }
         Commands::TmtProvision(args) => tmt::tmt_provision(&sh, &args),
         Commands::CheckBuildsys => buildsys::check_buildsys(&sh, "Dockerfile".into()),
+        Commands::CheckReleaseBinaries { path } => release_binaries::check(&path),
         Commands::ValidateComposefsDigest(args) => validate_composefs_digest(&sh, &args),
         Commands::LocalRustDeps(args) => local_rust_deps(&sh, &args),
         Commands::Bcvk { command } => match command {

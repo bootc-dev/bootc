@@ -254,12 +254,14 @@ EORUN
 FROM buildroot as make-install
 # One target cache per base: what a newer base builds may not run on an older one.
 ARG base
+# More arguments for make, for example to override variables
+ARG make_args=
 # No package splits out the debug info here, and bootc copies itself to /tmp
 # when it re-execs for SELinux, so leave the debug info out.
 RUN --network=none --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
     --mount=type=bind,from=libostree-src,target=/src/third_party/ostree \
     --mount=type=cache,id=make-install-${base},target=/src/target --mount=type=cache,target=/var/roothome \
-    CARGO_PROFILE_RELEASE_DEBUG=false make install DESTDIR=/out DISABLE_DOCS=1 WITH_BUNDLED_LIBOSTREE=1
+    CARGO_PROFILE_RELEASE_DEBUG=false make install DESTDIR=/out DISABLE_DOCS=1 WITH_BUNDLED_LIBOSTREE=1 ${make_args}
 
 # What base-penultimate copies over the image. It is empty unless
 # bundled_libostree=1, so that only then does the build need make-install.
