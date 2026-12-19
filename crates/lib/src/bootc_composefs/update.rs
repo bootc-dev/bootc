@@ -47,6 +47,7 @@ use crate::{
     },
     progress_jsonl::ProgressWriter,
     spec::{Host, ImageReference},
+    status::Slot,
     store::{BootedComposefs, ComposefsRepository, Storage},
 };
 
@@ -129,53 +130,59 @@ fn rm_staged_type1_ent(boot_dir: &Dir) -> Result<()> {
 pub(crate) enum UpdateAction {
     /// Skip the update. We probably have the update in our deployments
     Skip,
+    /// Keep the booted deployment and change only its update reference.
+    ChangeOrigin,
     /// Proceed with the update
     Proceed,
 }
 
-/// Determines what action should be taken for the update
-///
-/// Cases:
-///
-/// - The verity is the same as that of the currently booted deployment
-///
-///    Nothing to do here as we're currently booted
-///
-/// - The verity is the same as that of the staged deployment
-///
-///    Nothing to do, as we only get a "staged" deployment if we have
-///    /run/composefs/staged-deployment which is the last thing we create while upgrading
-///
-/// - The verity is the same as that of the rollback deployment
-///
-///    Nothing to do since this is a rollback deployment which means this was unstaged at some
-///    point
-///
-/// - The verity is not found
-///
-///    The update/switch might've been canceled before /run/composefs/staged-deployment
-///    was created, or at any other point in time, or it's a new one.
-///    Any which way, we can overwrite everything
-///
-/// # Arguments
-///
-/// * `storage`       - The global storage object
-/// * `booted_cfs`    - Reference to the booted composefs deployment
-/// * `host`          - Object returned by `get_composefs_status`
-/// * `img_digest`    - The SHA256 sum of the target image
-/// * `config_verity` - The verity of the Image config splitstream
-/// * `is_switch`     - Whether this is an update operation or a switch operation
-///
-/// # Returns
-/// * UpdateAction::Skip    - Skip the update/switch as we have it as a deployment
-/// * UpdateAction::Proceed - Proceed with the update
+#[derive(Clone, Copy)]
+pub(crate) enum CollisionPolicy {
+    Skip,
+    Reject,
+    AllowOriginChange,
+}
+
+/// Never initialize a new deployment in an occupied state directory. Only
+/// a direct switch can retain the running deployment and its existing /etc.
+fn collision_action(
+    host: &Host,
+    image_ids: &[Sha512HashValue],
+    policy: CollisionPolicy,
+) -> Result<UpdateAction> {
+    let mut action = UpdateAction::Proceed;
+    for entry in host.all_composefs_deployments()? {
+        if !image_ids
+            .iter()
+            .any(|id| entry.deployment.verity == id.to_hex())
+        {
+            continue;
+        }
+        match policy {
+            CollisionPolicy::Skip => return Ok(UpdateAction::Skip),
+            CollisionPolicy::AllowOriginChange
+                if matches!(entry.ty, Some(Slot::Booted)) && host.status.staged.is_none() =>
+            {
+                // Check the other serialization for collisions too.
+                action = UpdateAction::ChangeOrigin;
+            }
+            _ => anyhow::bail!(
+                "Target image has the same fs-verity digest as the existing {:?} deployment.",
+                entry.ty,
+            ),
+        }
+    }
+    Ok(action)
+}
+
+/// Check both filesystem formats before cleaning up an interrupted deployment.
 pub(crate) fn validate_update(
     storage: &Storage,
     booted_cfs: &BootedComposefs,
     host: &Host,
     img_digest: &str,
     config_verity: &Sha512HashValue,
-    is_switch: bool,
+    policy: CollisionPolicy,
 ) -> Result<UpdateAction> {
     let repo = &*booted_cfs.repo;
 
@@ -195,28 +202,9 @@ pub(crate) fn validate_update(
         fs.compute_image_id(FormatVersion::V2),
     ];
 
-    let all_deployments = host.all_composefs_deployments()?;
-
-    let found_depl = all_deployments.iter().find(|d| {
-        image_ids
-            .iter()
-            .any(|id| d.deployment.verity == id.to_hex())
-    });
-
-    if let Some(collision) = found_depl {
-        if is_switch {
-            // For `bootc switch`, any digest collision is an error: two images
-            // from different sources can produce identical composefs roots and we
-            // cannot safely reuse an existing state directory seeded from a
-            // different image.
-            anyhow::bail!(
-                "Target image has the same fs-verity digest as the existing {:?} deployment.",
-                collision.ty,
-            );
-        }
-        // For `bootc upgrade`, matching the booted deployment means nothing to
-        // do; matching a non-booted deployment (staged/rollback) means skip.
-        return Ok(UpdateAction::Skip);
+    match collision_action(host, &image_ids, policy)? {
+        UpdateAction::Proceed => {}
+        action => return Ok(action),
     }
 
     let booted = host.require_composefs_booted()?;
@@ -284,6 +272,7 @@ pub(crate) fn discard_failed_aboot_update(storage: &Storage, host: &Host) -> Res
 
 /// This is just an intersection of SwitchOpts and UpgradeOpts
 pub(crate) struct DoUpgradeOpts<'a> {
+    pub(crate) collision_policy: CollisionPolicy,
     pub(crate) apply: bool,
     pub(crate) soft_reboot: Option<SoftRebootMode>,
     pub(crate) download_only: bool,
@@ -372,19 +361,13 @@ pub(crate) async fn do_upgrade(
         );
     }
 
-    // If the target image produces the same fs-verity digest as any existing
-    // deployment (booted, staged, rollback, or pinned), error out.  Two images
-    // from different sources can have identical content; we cannot silently reuse
-    // an existing state directory whose /etc was seeded from a different image.
-    let all_deployments = host.all_composefs_deployments()?;
-    if let Some(collision) = all_deployments
-        .iter()
-        .find(|d| d.deployment.verity == id.to_hex())
-    {
-        anyhow::bail!(
-            "Target image has the same fs-verity digest as the existing {:?} deployment.",
-            collision.ty,
-        );
+    match collision_action(host, std::slice::from_ref(&id), opts.collision_policy)? {
+        UpdateAction::ChangeOrigin => {
+            let booted = host.require_composefs_booted()?;
+            return super::state::switch_origin(storage, &booted.verity, imgref);
+        }
+        UpdateAction::Skip => return Ok(()),
+        UpdateAction::Proceed => {}
     }
 
     let mounted_fs = Dir::reopen_dir(
@@ -658,6 +641,7 @@ pub(crate) async fn upgrade_composefs(
     let prog: ProgressWriter = opts.progress.try_into()?;
 
     let mut do_upgrade_opts = DoUpgradeOpts {
+        collision_policy: CollisionPolicy::Reject,
         soft_reboot: opts.soft_reboot,
         apply: opts.apply,
         download_only: opts.download_opts.download_only,
@@ -751,11 +735,11 @@ pub(crate) async fn upgrade_composefs(
                 &host,
                 manifest.config().digest().as_ref(),
                 &cfg_verity,
-                false,
+                CollisionPolicy::Skip,
             )?;
 
             match action {
-                UpdateAction::Skip => {
+                UpdateAction::Skip | UpdateAction::ChangeOrigin => {
                     println!("No changes in staged image: {booted_imgref:#}");
                     return Ok(());
                 }
@@ -784,11 +768,11 @@ pub(crate) async fn upgrade_composefs(
             &host,
             manifest.config().digest().as_ref(),
             &cfg_verity,
-            false,
+            CollisionPolicy::Skip,
         )?;
 
         match action {
-            UpdateAction::Skip => {
+            UpdateAction::Skip | UpdateAction::ChangeOrigin => {
                 println!("No changes in: {booted_imgref:#}");
                 return Ok(());
             }

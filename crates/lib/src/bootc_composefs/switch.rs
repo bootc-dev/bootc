@@ -7,7 +7,7 @@ use crate::{
         repo::check_host_sigverify,
         status::get_composefs_status,
         update::{
-            DoUpgradeOpts, UpdateAction, apply_upgrade_from_downloaded,
+            CollisionPolicy, DoUpgradeOpts, UpdateAction, apply_upgrade_from_downloaded,
             discard_failed_aboot_update, do_upgrade, ensure_delta_source_present, is_image_pulled,
             lookup_config_splitstream, validate_update,
         },
@@ -36,6 +36,7 @@ pub(crate) async fn switch_composefs(
     let prog: ProgressWriter = opts.progress.clone().try_into()?;
 
     let mut do_upgrade_opts = DoUpgradeOpts {
+        collision_policy: CollisionPolicy::Reject,
         soft_reboot: opts.soft_reboot,
         apply: opts.apply,
         download_only: opts.download_opts.download_only,
@@ -173,6 +174,14 @@ pub(crate) async fn switch_composefs(
         }
     };
 
+    if !opts.download_opts.download_only
+        && target.is_none()
+        && delta.is_none()
+        && !opts.mutate_in_place
+    {
+        do_upgrade_opts.collision_policy = CollisionPolicy::AllowOriginChange;
+    }
+
     if let Some(cfg_verity) = image {
         let action = validate_update(
             storage,
@@ -180,7 +189,7 @@ pub(crate) async fn switch_composefs(
             &host,
             manifest.config().digest().as_ref(),
             &cfg_verity,
-            true,
+            do_upgrade_opts.collision_policy,
         )?;
 
         match action {
@@ -189,18 +198,11 @@ pub(crate) async fn switch_composefs(
                 return Ok(());
             }
 
-            UpdateAction::Proceed => {
-                return do_upgrade(
-                    storage,
-                    booted_cfs,
-                    &host,
-                    &source,
-                    target.as_ref(),
-                    &do_upgrade_opts,
-                    &manifest,
-                )
-                .await;
+            UpdateAction::ChangeOrigin => {
+                let booted = host.require_composefs_booted()?;
+                return super::state::switch_origin(storage, &booted.verity, &source);
             }
+            UpdateAction::Proceed => {}
         }
     }
 

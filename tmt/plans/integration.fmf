@@ -280,7 +280,7 @@ execute:
   extra-fixme_skip_if_composefs: true
 
 /plan-43-switch-same-digest:
-  summary: Error on bootc switch to image with identical fs-verity digest
+  summary: Switch composefs update origins without redeploying identical content
   discover:
     how: fmf
     test:

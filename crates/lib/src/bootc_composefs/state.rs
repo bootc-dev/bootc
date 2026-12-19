@@ -18,6 +18,7 @@ use fn_error_context::context;
 use linux_kernel_cmdline::utf8::Cmdline;
 
 use ostree_ext::container::deploy::ORIGIN_CONTAINER;
+use ostree_ext::{glib, keyfileext::map_keyfile_optional};
 use rustix::{
     fd::AsFd,
     fs::{Mode, OFlags, StatVfsMountFlags, open},
@@ -169,13 +170,11 @@ pub(crate) fn initialize_state(
     Ok(())
 }
 
-/// Adds or updates the provided key/value pairs in the .origin file of the deployment pointed to
-/// by the `deployment_id`
-fn add_update_in_origin(
+/// Edit an existing deployment origin and replace it atomically.
+fn edit_origin(
     storage: &Storage,
     deployment_id: &str,
-    section: &str,
-    kv_pairs: &[(&str, &str)],
+    edit: impl FnOnce(&str) -> Result<String>,
 ) -> Result<()> {
     let path = Path::new(STATE_DIR_RELATIVE).join(deployment_id);
 
@@ -190,16 +189,11 @@ fn add_update_in_origin(
         .read_to_string(&origin_filename)
         .context("Reading origin file")?;
 
-    let mut ini =
-        tini::Ini::from_string(&origin_file).context("Failed to parse file origin file as ini")?;
-
-    for (key, value) in kv_pairs {
-        ini = ini.section(section).item(*key, *value);
-    }
+    let updated = edit(&origin_file)?;
 
     state_dir
         .atomic_replace_with(origin_filename, move |f| -> std::io::Result<_> {
-            f.write_all(ini.to_string().as_bytes())?;
+            f.write_all(updated.as_bytes())?;
             f.flush()?;
 
             let perms = Permissions::from_mode(0o644);
@@ -217,12 +211,32 @@ pub(crate) fn update_boot_digest_in_origin(
     digest: &str,
     boot_digest: &str,
 ) -> Result<()> {
-    add_update_in_origin(
-        storage,
-        digest,
-        ORIGIN_KEY_BOOT,
-        &[(ORIGIN_KEY_BOOT_DIGEST, boot_digest)],
-    )
+    edit_origin(storage, digest, |contents| {
+        let ini = tini::Ini::from_string(contents).context("Parsing origin file")?;
+        Ok(ini
+            .section(ORIGIN_KEY_BOOT)
+            .item(ORIGIN_KEY_BOOT_DIGEST, boot_digest)
+            .to_string())
+    })
+}
+
+/// Change the update source while retaining the manifest and boot metadata
+/// of the installed image. A direct switch supersedes any offline delivery.
+pub(crate) fn switch_origin(
+    storage: &Storage,
+    deployment_id: &str,
+    imgref: &ImageReference,
+) -> Result<()> {
+    use crate::deploy::{ORIGIN_BOOTC, ORIGIN_SOURCE_IMAGE};
+
+    edit_origin(storage, deployment_id, |contents| {
+        // KeyFile supports removing the delivery source while preserving other keys.
+        let ini = glib::KeyFile::new();
+        ini.load_from_data(contents, glib::KeyFileFlags::KEEP_COMMENTS)?;
+        ini.set_string("origin", ORIGIN_CONTAINER, &origin_container_ref(imgref)?);
+        map_keyfile_optional(ini.remove_key(ORIGIN_BOOTC, ORIGIN_SOURCE_IMAGE))?;
+        Ok(ini.to_data().to_string())
+    })
 }
 
 /// Later upgrades read the signature verification from the origin's reference and enforce it.
