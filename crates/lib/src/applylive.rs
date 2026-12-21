@@ -76,6 +76,16 @@ const STOPPED_UNITS_LIST: &str = "bootc/apply-live/stopped-units.list";
 /// so this is the only proof that an apply of that checksum got that far.
 /// Removed before a new apply changes anything.
 const APPLIED_CHECKSUM: &str = "bootc/apply-live/applied-checksum";
+/// Marker (relative to `/run`) that a `daemon-reload` is still needed after
+/// definitions were written (e.g. `--no-restart`, or a failed reload). Cleared
+/// only after a successful reload so a plain retry does not skip it.
+const RELOAD_PENDING: &str = "bootc/apply-live/reload-pending";
+/// Transient unit installed so a `systemctl soft-reboot` after prepare-only
+/// still clears apply-live `/run` state.
+const SOFT_REBOOT_CLEANUP_UNIT: &str = "run/systemd/system/bootc-clear-apply-live.service";
+/// Wants/ symlink so [`SOFT_REBOOT_CLEANUP_UNIT`] runs before soft-reboot.
+const SOFT_REBOOT_CLEANUP_WANTS: &str =
+    "run/systemd/system/soft-reboot.target.wants/bootc-clear-apply-live.service";
 /// Prefix of the leading marker comment line bootc writes at the top of
 /// each quadlet file it materializes under [`QUADLET_RUN_DIR`]; see
 /// [`marker_line`] and [`parse_marker`].
@@ -165,13 +175,24 @@ struct LiveQuadlet {
     unit: Option<String>,
 }
 
+/// True if a path relative to a quadlet search directory is ignored by the
+/// system generator: rootless `users/` trees and drop-in (`*.d`) directories.
+fn system_quadlet_ignored(rel: &Utf8Path) -> bool {
+    rel.components().any(|c| {
+        let s = c.as_str();
+        s == "users" || s.ends_with(".d")
+    })
+}
+
 /// If `path` (relative to a root) is inside a quadlet search directory,
-/// return the remainder relative to that directory.
+/// return the remainder relative to that directory. Paths under `users/` or
+/// a `*.d` drop-in directory are treated as pull-only (`None`): the system
+/// generator ignores them, so they must not be materialized under `/run`.
 pub(crate) fn quadlet_relpath(path: &Utf8Path) -> Option<&Utf8Path> {
     QUADLET_SEARCH_DIRS
         .iter()
         .find_map(|d| path.strip_prefix(d).ok())
-        .filter(|p| !p.as_str().is_empty())
+        .filter(|p| !p.as_str().is_empty() && !system_quadlet_ignored(p))
 }
 
 /// Compute the systemd service unit that quadlet generates for a `.container`
@@ -688,10 +709,48 @@ pub(crate) fn clear_state_from_host() -> Result<()> {
     let run =
         Dir::open_ambient_dir("/run", cap_std::ambient_authority()).context("Opening /run")?;
     let had_state = run.remove_all_optional(STATE_DIR)?;
+    // Best-effort: the soft-reboot cleanup unit is only needed while live
+    // state exists; leave a dangling wants/ symlink alone if /run is gone.
+    let _ = rootfs.remove_file_optional(SOFT_REBOOT_CLEANUP_WANTS);
+    let _ = rootfs.remove_file_optional(SOFT_REBOOT_CLEANUP_UNIT);
     if live.is_empty() && !had_state {
         return Ok(());
     }
     println!("Cleared live-applied bound image definitions");
+    Ok(())
+}
+
+/// Install a transient oneshot so `systemctl soft-reboot` after a prepare-only
+/// soft-reboot still clears apply-live `/run` state. Preparation itself stays
+/// non-destructive for running containers.
+#[context("Installing soft-reboot apply-live cleanup unit")]
+pub(crate) fn install_soft_reboot_cleanup_unit() -> Result<()> {
+    let rootfs = Dir::open_ambient_dir("/", cap_std::ambient_authority()).context("Opening /")?;
+    if let Some(parent) = Utf8Path::new(SOFT_REBOOT_CLEANUP_UNIT).parent() {
+        rootfs.create_dir_all(parent)?;
+    }
+    if let Some(parent) = Utf8Path::new(SOFT_REBOOT_CLEANUP_WANTS).parent() {
+        rootfs.create_dir_all(parent)?;
+    }
+    let unit = "\
+[Unit]
+Description=Clear bootc apply-live state before soft-reboot
+DefaultDependencies=no
+Before=soft-reboot.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bootc internals clear-apply-live
+";
+    rootfs.atomic_write(SOFT_REBOOT_CLEANUP_UNIT, unit.as_bytes())?;
+    // Relative symlink within /run/systemd/system.
+    let _ = rootfs.remove_file_optional(SOFT_REBOOT_CLEANUP_WANTS);
+    rootfs.symlink_contents(
+        "../bootc-clear-apply-live.service",
+        SOFT_REBOOT_CLEANUP_WANTS,
+    )?;
+    // Pick up the new unit for a subsequent soft-reboot.
+    let _ = systemctl(&["daemon-reload"]);
     Ok(())
 }
 
@@ -760,6 +819,13 @@ fn stop_unit(unit: &str) -> Result<()> {
     r
 }
 
+/// Run `systemctl daemon-reload` and clear [`RELOAD_PENDING`].
+fn daemon_reload(run: &Dir) -> Result<()> {
+    systemctl(&["daemon-reload"])?;
+    run.remove_file_optional(RELOAD_PENDING)?;
+    Ok(())
+}
+
 /// Carry out `actions` and restart the units of the overrides in `live`
 /// still marked pending, clearing each record only once its operations
 /// succeeded, so a failure part way through can be retried on the next run.
@@ -780,9 +846,10 @@ fn run_unit_actions(
             write_list(run, STOPPED_UNITS_LIST, &stopped)?;
         }
     }
+    // Keep the stop list until reload succeeds so a failed reload can retry.
+    daemon_reload(run)?;
     actions.stop.clear();
     actions.store(run)?;
-    systemctl(&["daemon-reload"])?;
     for unit in &actions.restart {
         systemctl(&["restart", unit])?;
         stopped.remove(unit);
@@ -895,6 +962,53 @@ fn quadlets_by_name(
     Ok(ret)
 }
 
+/// Map each quadlet file name in `root`'s search directories to the path the
+/// system generator would use for it (first match wins: `/etc` then vendor,
+/// then walk order within a directory).
+fn winning_quadlet_paths(root: &Dir) -> Result<BTreeMap<String, String>> {
+    let mut ret = BTreeMap::new();
+    for dir in QUADLET_SEARCH_DIRS {
+        let mut paths = Vec::new();
+        walk_quadlets(root, &format!("/{dir}"), &mut paths)?;
+        for path in paths {
+            let path = path.trim_start_matches('/');
+            let Some(name) = Utf8Path::new(path).file_name() else {
+                continue;
+            };
+            ret.entry(name.to_owned()).or_insert_with(|| path.to_owned());
+        }
+    }
+    Ok(ret)
+}
+
+/// True if any search directory on `rootfs` has a drop-in directory for the
+/// quadlet basename `name` (e.g. `foo.container.d` for `foo.container`).
+fn dropin_dir_present(rootfs: &Dir, name: &str) -> Result<bool> {
+    let dropin = format!("{name}.d");
+    for dir in [ETC_QUADLET_DIR, VENDOR_QUADLET_DIR, QUADLET_RUN_DIR] {
+        let mut paths = Vec::new();
+        walk_files(rootfs, &format!("/{dir}"), &mut paths)?;
+        // Also detect empty drop-in dirs: walk_files only yields files, so
+        // probe common locations and any parent that appears in a path.
+        if rootfs
+            .symlink_metadata_optional(Utf8Path::new(dir).join(&dropin))?
+            .is_some_and(|m| m.is_dir())
+        {
+            return Ok(true);
+        }
+        for path in paths {
+            let path = Utf8Path::new(path.trim_start_matches('/'));
+            if path
+                .components()
+                .any(|c| c.as_str() == dropin.as_str())
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Refuse changes whose result on the running system would differ from
 /// what a reboot into the staged deployment gives. Runs before any pull or
 /// write so a conflict can't leave a half-applied `/run` state.
@@ -908,8 +1022,18 @@ fn quadlets_by_name(
 ///   administrator's definition wins in `/etc`, and keeps winning after a
 ///   reboot, but a copy of the vendor one in `/run` would override it, and
 ///   removing the vendor one would stop the unit the `/etc` one defines.
+/// - A bound definition shadowed by another of the same name in the staged
+///   generator inputs must not be copied to `/run` (which would make the
+///   shadowed file win).
+/// - A bound `/etc` definition that the administrator has locally modified
+///   relative to the booted `/usr/etc` defaults must not be overwritten via
+///   `/run`; reboot's 3-way merge would keep those edits.
+/// - Drop-ins (`*.container.d/`) may set `ServiceName=`; we only parse the
+///   main file, so refuse rather than target the wrong unit.
 fn check_destinations(
     rootfs: &Dir,
+    booted_root: &Dir,
+    staged_root: &Dir,
     changes: &[QuadletChange],
     live_by_path: &BTreeMap<&Utf8Path, &LiveQuadlet>,
 ) -> Result<()> {
@@ -922,12 +1046,50 @@ fn check_destinations(
             .is_some_and(|rel| live_by_path.contains_key(Utf8Path::new(rel)))
     })?;
     let etc = quadlets_by_name(rootfs, ETC_QUADLET_DIR, |_| false)?;
+    let staged_winners = winning_quadlet_paths(staged_root)?;
     for c in changes {
-        let Some(name) = c.quadlet.as_deref().and_then(Utf8Path::file_name) else {
+        let Some(quadlet) = c.quadlet.as_deref() else {
+            continue;
+        };
+        let Some(name) = quadlet.file_name() else {
             continue;
         };
         if let Some(path) = foreign_run.get(name) {
             anyhow::bail!("Refusing to change non-bootc quadlet override at {path}");
+        }
+        if dropin_dir_present(rootfs, name)? {
+            anyhow::bail!(
+                "Refusing to apply /{}: drop-ins for {name} may change the unit name; a reboot is required",
+                c.spec.path
+            );
+        }
+        if matches!(c.kind, ChangeKind::Added | ChangeKind::Updated) {
+            if let Some(winner) = staged_winners.get(name) {
+                if winner.as_str() != c.spec.path.as_str() {
+                    anyhow::bail!(
+                        "/{} is shadowed by /{winner} in the staged deployment; a reboot is required to apply it",
+                        c.spec.path
+                    );
+                }
+            }
+        }
+        if matches!(c.kind, ChangeKind::Added | ChangeKind::Updated)
+            && c.spec.path.starts_with(ETC_QUADLET_DIR)
+        {
+            // Local /etc edits are retained across reboot via the 3-way merge
+            // against /usr/etc; copying the staged image default into /run
+            // would override them until reboot.
+            if let Some(host_contents) = rootfs.read_to_string_optional(&c.spec.path)? {
+                let default_path = Utf8Path::new("usr/etc")
+                    .join(c.spec.path.strip_prefix("etc").unwrap_or(c.spec.path.as_path()));
+                let default_contents = booted_root.read_to_string_optional(&default_path)?;
+                if default_contents.as_deref() != Some(host_contents.as_str()) {
+                    anyhow::bail!(
+                        "/{} has local modifications relative to the booted defaults; a reboot is required to apply it",
+                        c.spec.path
+                    );
+                }
+            }
         }
         if !c.spec.path.starts_with(VENDOR_QUADLET_DIR) {
             continue;
@@ -1012,13 +1174,14 @@ pub(crate) async fn apply_bound_images(
     // recorded (after `--no-restart` or a failed `systemctl` call).
     if already_materialized(run, rootfs, &staged_csum, &changes, &live_by_path)? {
         let pending_restarts = live.iter().filter(|q| q.pending).count();
-        if previous.is_empty() && pending_restarts == 0 {
+        let reload_pending = run.try_exists(RELOAD_PENDING)?;
+        if previous.is_empty() && pending_restarts == 0 && !reload_pending {
             println!("Bound images from staged deployment are already applied");
             return Ok(());
         }
         // Again, as an administrator may have added a conflicting quadlet
         // since (e.g. after `--no-restart`).
-        check_destinations(rootfs, &changes, &live_by_path)?;
+        check_destinations(rootfs, &booted_root, &staged_root, &changes, &live_by_path)?;
         for unit in &previous.stop {
             println!("stop pending: {unit}");
         }
@@ -1030,6 +1193,13 @@ pub(crate) async fn apply_bound_images(
             println!("restart pending: {unit}");
         }
         if opts.dry_run || opts.no_restart {
+            return Ok(());
+        }
+        if previous.is_empty() && pending_restarts == 0 {
+            // Definitions are complete; only a deferred daemon-reload remains
+            // (e.g. `.image`-only apply after `--no-restart`).
+            daemon_reload(run)?;
+            println!("Bound images from staged deployment are already applied");
             return Ok(());
         }
         return run_unit_actions(rootfs, run, previous, &live, sepolicy.as_ref());
@@ -1065,7 +1235,7 @@ pub(crate) async fn apply_bound_images(
     }
     // Before any pull/write: a conflict must not leave a half-applied
     // `/run` state that an unrelated daemon-reload could pick up.
-    check_destinations(rootfs, &changes, &live_by_path)?;
+    check_destinations(rootfs, &booted_root, &staged_root, &changes, &live_by_path)?;
     if opts.dry_run {
         return Ok(());
     }
@@ -1073,6 +1243,7 @@ pub(crate) async fn apply_bound_images(
     // From here on `/run` changes, so until this apply is complete a re-run
     // must take the full path again.
     run.remove_file_optional(APPLIED_CHECKSUM)?;
+    run.remove_file_optional(RELOAD_PENDING)?;
 
     tracing::info!(
         message_id = APPLY_LIVE_JOURNAL_ID,
@@ -1153,6 +1324,11 @@ pub(crate) async fn apply_bound_images(
     }
     run.atomic_write(APPLIED_CHECKSUM, staged_csum.as_bytes())
         .with_context(|| format!("Writing /run/{APPLIED_CHECKSUM}"))?;
+    // A reload is still required before units see the new definitions,
+    // including after `--no-restart` and for pull-only / `.image` changes.
+    run.create_dir_all(STATE_DIR)?;
+    run.atomic_write(RELOAD_PENDING, b"1")
+        .with_context(|| format!("Writing /run/{RELOAD_PENDING}"))?;
 
     if opts.no_restart {
         println!(
@@ -1205,6 +1381,15 @@ mod tests {
         );
         assert_eq!(quadlet_relpath("usr/lib/foo/foo.container".into()), None);
         assert_eq!(quadlet_relpath("usr/share/containers/systemd".into()), None);
+        // System generator ignores rootless users/ and drop-in *.d trees.
+        assert_eq!(
+            quadlet_relpath("etc/containers/systemd/users/foo.container".into()),
+            None
+        );
+        assert_eq!(
+            quadlet_relpath("etc/containers/systemd/foo.container.d/x.container".into()),
+            None
+        );
     }
 
     #[test]
@@ -1947,6 +2132,7 @@ mod tests {
     #[test]
     fn test_check_destinations() -> Result<()> {
         let contents = "[Container]\nImage=quay.io/foo/foo:v2\n";
+        let defaults = "[Container]\nImage=quay.io/foo/foo:v1\n";
         let change = |kind, dir: &str| QuadletChange {
             kind,
             spec: spec(
@@ -1957,78 +2143,110 @@ mod tests {
             quadlet: Some("foo.container".into()),
             unit: Some("foo.service".into()),
         };
+        let change_at = |kind, path: &str| QuadletChange {
+            kind,
+            spec: spec(path, "quay.io/foo/foo:v2", contents),
+            quadlet: quadlet_relpath(path.into()).map(ToOwned::to_owned),
+            unit: Some("foo.service".into()),
+        };
         let run_quadlet = format!("{QUADLET_RUN_DIR}/foo.container");
         let etc_quadlet = format!("{ETC_QUADLET_DIR}/foo.container");
+        let vendor_foo = format!("{VENDOR_QUADLET_DIR}/foo.container");
+        let vendor_sub_foo = format!("{VENDOR_QUADLET_DIR}/sub/foo.container");
+        let etc_foo = format!("{ETC_QUADLET_DIR}/foo.container");
         let owned = format!(
             "{}{contents}",
             marker_line("abc123", false, "quay.io/foo/foo:v2")
         );
-        enum File {
+        enum File<'a> {
             /// A quadlet bootc wrote
             Owned,
-            Regular(&'static str),
-            Symlink(&'static str),
+            Regular(&'a str),
+            Symlink(&'a str),
         }
-        // (description, changes, files on the host, expected error)
-        let cases: Vec<(&str, Vec<QuadletChange>, Vec<(&str, File)>, Option<&str>)> = vec![
-            (
-                "nothing in the way",
-                vec![change(ChangeKind::Updated, VENDOR_QUADLET_DIR)],
-                vec![],
-                None,
-            ),
-            (
-                "our own override",
-                vec![change(ChangeKind::Updated, VENDOR_QUADLET_DIR)],
-                vec![(run_quadlet.as_str(), File::Owned)],
-                None,
-            ),
-            (
-                "someone else's override",
-                vec![change(ChangeKind::Updated, VENDOR_QUADLET_DIR)],
-                vec![(run_quadlet.as_str(), File::Regular("[Container]\n"))],
-                Some("non-bootc quadlet override"),
-            ),
-            (
-                "someone else's override of a removed quadlet",
-                vec![change(ChangeKind::Removed, VENDOR_QUADLET_DIR)],
-                vec![(run_quadlet.as_str(), File::Regular("[Container]\n"))],
-                Some("non-bootc quadlet override"),
-            ),
-            (
-                "a masked override",
-                vec![change(ChangeKind::Added, VENDOR_QUADLET_DIR)],
-                vec![(run_quadlet.as_str(), File::Symlink("/dev/null"))],
-                Some("non-bootc quadlet override"),
-            ),
-            (
-                "an /etc quadlet shadowing the vendor one",
-                vec![change(ChangeKind::Updated, VENDOR_QUADLET_DIR)],
-                vec![(etc_quadlet.as_str(), File::Regular("[Container]\n"))],
-                Some("a reboot is required"),
-            ),
-            (
-                "someone else's override of the same name in a subdirectory",
-                vec![change(ChangeKind::Updated, VENDOR_QUADLET_DIR)],
-                vec![(
+        struct Case<'a> {
+            name: &'a str,
+            changes: Vec<QuadletChange>,
+            host: Vec<(&'a str, File<'a>)>,
+            staged: Vec<(&'a str, &'a str)>,
+            booted: Vec<(&'a str, &'a str)>,
+            expected: Option<&'a str>,
+        }
+        let cases = [
+            Case {
+                name: "nothing in the way",
+                changes: vec![change(ChangeKind::Updated, VENDOR_QUADLET_DIR)],
+                host: vec![],
+                staged: vec![(&vendor_foo, contents)],
+                booted: vec![],
+                expected: None,
+            },
+            Case {
+                name: "our own override",
+                changes: vec![change(ChangeKind::Updated, VENDOR_QUADLET_DIR)],
+                host: vec![(&run_quadlet, File::Owned)],
+                staged: vec![(&vendor_foo, contents)],
+                booted: vec![],
+                expected: None,
+            },
+            Case {
+                name: "someone else's override",
+                changes: vec![change(ChangeKind::Updated, VENDOR_QUADLET_DIR)],
+                host: vec![(&run_quadlet, File::Regular("[Container]\n"))],
+                staged: vec![],
+                booted: vec![],
+                expected: Some("non-bootc quadlet override"),
+            },
+            Case {
+                name: "someone else's override of a removed quadlet",
+                changes: vec![change(ChangeKind::Removed, VENDOR_QUADLET_DIR)],
+                host: vec![(&run_quadlet, File::Regular("[Container]\n"))],
+                staged: vec![],
+                booted: vec![],
+                expected: Some("non-bootc quadlet override"),
+            },
+            Case {
+                name: "a masked override",
+                changes: vec![change(ChangeKind::Added, VENDOR_QUADLET_DIR)],
+                host: vec![(&run_quadlet, File::Symlink("/dev/null"))],
+                staged: vec![(&vendor_foo, contents)],
+                booted: vec![],
+                expected: Some("non-bootc quadlet override"),
+            },
+            Case {
+                name: "an /etc quadlet shadowing the vendor one",
+                changes: vec![change(ChangeKind::Updated, VENDOR_QUADLET_DIR)],
+                host: vec![(&etc_quadlet, File::Regular("[Container]\n"))],
+                staged: vec![],
+                booted: vec![],
+                expected: Some("a reboot is required"),
+            },
+            Case {
+                name: "someone else's override of the same name in a subdirectory",
+                changes: vec![change(ChangeKind::Updated, VENDOR_QUADLET_DIR)],
+                host: vec![(
                     "run/containers/systemd/sub/foo.container",
                     File::Regular("[Container]\n"),
                 )],
-                Some("non-bootc quadlet override"),
-            ),
-            (
-                "an /etc quadlet of the same name in a subdirectory",
-                vec![change(ChangeKind::Updated, VENDOR_QUADLET_DIR)],
-                vec![(
+                staged: vec![],
+                booted: vec![],
+                expected: Some("non-bootc quadlet override"),
+            },
+            Case {
+                name: "an /etc quadlet of the same name in a subdirectory",
+                changes: vec![change(ChangeKind::Updated, VENDOR_QUADLET_DIR)],
+                host: vec![(
                     "etc/containers/systemd/sub/foo.container",
                     File::Regular("[Container]\n"),
                 )],
-                Some("a reboot is required"),
-            ),
-            (
-                "unrelated quadlets in /etc and /run",
-                vec![change(ChangeKind::Updated, VENDOR_QUADLET_DIR)],
-                vec![
+                staged: vec![],
+                booted: vec![],
+                expected: Some("a reboot is required"),
+            },
+            Case {
+                name: "unrelated quadlets in /etc and /run",
+                changes: vec![change(ChangeKind::Updated, VENDOR_QUADLET_DIR)],
+                host: vec![
                     (
                         "etc/containers/systemd/bar.container",
                         File::Regular("[Container]\n"),
@@ -2038,59 +2256,116 @@ mod tests {
                         File::Regular("[Container]\n"),
                     ),
                 ],
-                None,
-            ),
-            (
-                "an /etc quadlet shadowing a removed vendor one",
-                vec![change(ChangeKind::Removed, VENDOR_QUADLET_DIR)],
-                vec![(etc_quadlet.as_str(), File::Regular("[Container]\n"))],
-                Some("a reboot is required"),
-            ),
-            (
-                "an /etc mask shadowing the vendor one",
-                vec![change(ChangeKind::Added, VENDOR_QUADLET_DIR)],
-                vec![(etc_quadlet.as_str(), File::Symlink("/dev/null"))],
-                Some("a reboot is required"),
-            ),
-            (
-                "the bound definition moving from /etc to the vendor directory",
-                vec![
+                staged: vec![(&vendor_foo, contents)],
+                booted: vec![],
+                expected: None,
+            },
+            Case {
+                name: "an /etc quadlet shadowing a removed vendor one",
+                changes: vec![change(ChangeKind::Removed, VENDOR_QUADLET_DIR)],
+                host: vec![(&etc_quadlet, File::Regular("[Container]\n"))],
+                staged: vec![],
+                booted: vec![],
+                expected: Some("a reboot is required"),
+            },
+            Case {
+                name: "an /etc mask shadowing the vendor one",
+                changes: vec![change(ChangeKind::Added, VENDOR_QUADLET_DIR)],
+                host: vec![(&etc_quadlet, File::Symlink("/dev/null"))],
+                staged: vec![],
+                booted: vec![],
+                expected: Some("a reboot is required"),
+            },
+            Case {
+                name: "the bound definition moving from /etc to the vendor directory",
+                changes: vec![
                     change(ChangeKind::Added, VENDOR_QUADLET_DIR),
                     change(ChangeKind::Removed, ETC_QUADLET_DIR),
                 ],
-                vec![(etc_quadlet.as_str(), File::Regular("[Container]\n"))],
-                None,
-            ),
-            (
-                "the bound definition itself in /etc",
-                vec![change(ChangeKind::Updated, ETC_QUADLET_DIR)],
-                vec![(etc_quadlet.as_str(), File::Regular("[Container]\n"))],
-                None,
-            ),
+                host: vec![(&etc_quadlet, File::Regular("[Container]\n"))],
+                staged: vec![(&vendor_foo, contents)],
+                booted: vec![],
+                expected: None,
+            },
+            Case {
+                name: "the bound definition itself in /etc without local edits",
+                changes: vec![change(ChangeKind::Updated, ETC_QUADLET_DIR)],
+                host: vec![(&etc_quadlet, File::Regular(defaults))],
+                staged: vec![(&etc_foo, contents)],
+                booted: vec![("usr/etc/containers/systemd/foo.container", defaults)],
+                expected: None,
+            },
+            Case {
+                name: "local /etc edits relative to booted defaults",
+                changes: vec![change(ChangeKind::Updated, ETC_QUADLET_DIR)],
+                host: vec![(&etc_quadlet, File::Regular("[Container]\nLocal=1\n"))],
+                staged: vec![(&etc_foo, contents)],
+                booted: vec![("usr/etc/containers/systemd/foo.container", defaults)],
+                expected: Some("local modifications"),
+            },
+            Case {
+                name: "drop-ins that may change ServiceName",
+                changes: vec![change(ChangeKind::Updated, VENDOR_QUADLET_DIR)],
+                host: vec![(
+                    "etc/containers/systemd/foo.container.d/override.conf",
+                    File::Regular("[Container]\nServiceName=bar\n"),
+                )],
+                staged: vec![(&vendor_foo, contents)],
+                booted: vec![],
+                expected: Some("drop-ins"),
+            },
+            Case {
+                name: "shadowed vendor definition under a subdirectory",
+                changes: vec![change_at(ChangeKind::Updated, &vendor_sub_foo)],
+                host: vec![],
+                staged: vec![(&vendor_foo, defaults), (&vendor_sub_foo, contents)],
+                booted: vec![],
+                expected: Some("shadowed"),
+            },
         ];
-        for (name, changes, files, expected) in cases {
+        for case in cases {
             let rootfs = &tempdir()?;
+            let staged_root = &tempdir()?;
+            let booted_root = &tempdir()?;
             rootfs.create_dir_all(QUADLET_RUN_DIR)?;
             rootfs.create_dir_all(ETC_QUADLET_DIR)?;
-            for (path, file) in files {
+            for (path, file) in case.host {
                 if let Some(parent) = Utf8Path::new(path).parent() {
                     rootfs.create_dir_all(parent)?;
                 }
                 match file {
                     File::Owned => rootfs.write(path, &owned)?,
-                    File::Regular(contents) => rootfs.write(path, contents)?,
+                    File::Regular(body) => rootfs.write(path, body)?,
                     File::Symlink(target) => rootfs.symlink_contents(target, path)?,
                 }
+            }
+            for (path, body) in case.staged {
+                if let Some(parent) = Utf8Path::new(path).parent() {
+                    staged_root.create_dir_all(parent)?;
+                }
+                staged_root.write(path, body)?;
+            }
+            for (path, body) in case.booted {
+                if let Some(parent) = Utf8Path::new(path).parent() {
+                    booted_root.create_dir_all(parent)?;
+                }
+                booted_root.write(path, body)?;
             }
             let live = scan_live_quadlets(rootfs)?;
             let live_by_path: BTreeMap<&Utf8Path, &LiveQuadlet> =
                 live.iter().map(|q| (q.relpath.as_path(), q)).collect();
-            let r = check_destinations(rootfs, &changes, &live_by_path);
-            match expected {
-                None => r.unwrap_or_else(|e| panic!("{name}: {e:#}")),
+            let r = check_destinations(
+                rootfs,
+                booted_root,
+                staged_root,
+                &case.changes,
+                &live_by_path,
+            );
+            match case.expected {
+                None => r.unwrap_or_else(|e| panic!("{}: {e:#}", case.name)),
                 Some(msg) => {
                     let e = format!("{:#}", r.unwrap_err());
-                    assert!(e.contains(msg), "{name}: {e}");
+                    assert!(e.contains(msg), "{}: {e}", case.name);
                 }
             }
         }

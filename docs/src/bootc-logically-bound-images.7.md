@@ -87,14 +87,18 @@ the image is reported this way, since the local copy wins in `/etc`. For the
 same reason, a changed bound quadlet in `/usr/share/containers/systemd` that
 a quadlet of the same name in `/etc/containers/systemd` overrides is refused,
 as is a change that would replace or remove a quadlet in
-`/run/containers/systemd/` that bootc did not write.
+`/run/containers/systemd/` that bootc did not write, a vendor definition
+shadowed by another of the same file name, or a bound `/etc` definition with
+local edits relative to the booted `/usr/etc` defaults. Drop-ins that may
+set `ServiceName=` are also refused, because unit targeting would be wrong.
 
 Because `/run` is transient, the override disappears on the next boot, at
 which point the staged deployment's own content applies. (A soft reboot
 preserves `/run`; the override is cleared at the reboot handoff with
-`--apply`, not when soft-reboot is merely prepared.) Each quadlet written to
-`/run/containers/systemd/` carries a leading marker comment (checksum and
-whether its unit still needs a restart). Small flat lists under
+`--apply`, and a oneshot installed during soft-reboot preparation also
+clears it if `systemctl soft-reboot` is used outside bootc.) Each quadlet
+written to `/run/containers/systemd/` carries a leading marker comment
+(checksum and whether its unit still needs a restart). Small flat lists under
 `/run/bootc/apply-live/` protect the staged images from garbage collection
 until reboot, even if the staged deployment is discarded (for example by
 `bootc rollback`), and record the units still to be stopped (removed or
@@ -103,12 +107,13 @@ well as the units that were stopped, which a later invocation starts again
 if the staged deployment then defines them once more.
 
 Limitations: only the `.container` or `.image` file referenced from
-`bound-images.d` is applied. Quadlet drop-ins (`*.container.d/`) and other
-referenced quadlet files (`.volume`, `.network`, `.pod`) are not copied, and
-changes to them are treated as out of scope. A `.container` unit that
-references a changed `.image` is not restarted unless its own file changed.
-Removed units are stopped but not masked, so a dependency could start them
-again until reboot. Only supported on ostree-backed systems.
+`bound-images.d` is applied. Quadlet drop-ins (`*.container.d/`), rootless
+`users/` trees, and other referenced quadlet files (`.volume`, `.network`,
+`.pod`) are not copied; drop-in presence refuses the apply, while `users/`
+paths are pull-only. A `.container` unit that references a changed `.image`
+is not restarted unless its own file changed. Removed units are stopped but
+not masked, so a dependency could start them again until reboot. Only
+supported on ostree-backed systems.
 
 ## Installation
 

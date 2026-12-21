@@ -922,6 +922,9 @@ pub(crate) enum InternalsOpts {
     Fsck,
     /// Perform cleanup actions
     Cleanup,
+    /// Clear live-applied bound-image `/run` state. Invoked by the transient
+    /// soft-reboot oneshot installed during soft-reboot preparation.
+    ClearApplyLive,
     Relabel {
         #[clap(long)]
         /// Relabel using this path as root
@@ -1384,24 +1387,26 @@ fn has_soft_reboot_capability(deployment: Option<&crate::spec::BootEntry>) -> bo
 /// Does not clear live-applied `/run` state: soft-reboot without `--apply`
 /// leaves containers running, and clearing protection early would allow GC
 /// to prune in-use images. Clear at reboot handoff via
-/// [`clear_live_state_before_reboot`] instead.
+/// [`clear_live_state_before_reboot`], and install a oneshot so a later
+/// `systemctl soft-reboot` still clears state.
 #[context("Preparing soft reboot")]
 fn prepare_soft_reboot(sysroot: &SysrootLock, deployment: &ostree::Deployment) -> Result<()> {
     let cancellable = ostree::gio::Cancellable::NONE;
     sysroot
         .deployment_set_soft_reboot(deployment, false, cancellable)
         .context("Failed to prepare soft-reboot")?;
+    // Soft-reboot may be initiated outside bootc (`systemctl soft-reboot`);
+    // ensure apply-live `/run` state is still cleared at that boundary.
+    crate::applylive::install_soft_reboot_cleanup_unit()?;
     Ok(())
 }
 
-/// Clear live-applied bound-image state immediately before reboot when a
-/// soft reboot was prepared. Soft reboot preserves `/run`, so overrides and
-/// image protection must not leak into the target deployment.
-fn clear_live_state_before_reboot(soft_reboot: Option<SoftRebootMode>) -> Result<()> {
-    if soft_reboot.is_some() {
-        crate::applylive::clear_state_from_host()?;
-    }
-    Ok(())
+/// Clear live-applied bound-image state immediately before reboot.
+/// Soft reboot preserves `/run`, so overrides and image protection must not
+/// leak into the target deployment — including when `--apply` is used
+/// without repeating `--soft-reboot` after an earlier prepare.
+fn clear_live_state_before_reboot(_soft_reboot: Option<SoftRebootMode>) -> Result<()> {
+    crate::applylive::clear_state_from_host()
 }
 
 /// Handle soft reboot based on the configured mode
@@ -3015,6 +3020,7 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                 let storage = get_storage().await?;
                 crate::deploy::cleanup(&storage).await
             }
+            InternalsOpts::ClearApplyLive => crate::applylive::clear_state_from_host(),
             InternalsOpts::Relabel { as_path, path } => {
                 let root = &Dir::open_ambient_dir("/", cap_std::ambient_authority())?;
                 let path = path.strip_prefix("/")?;
