@@ -21,10 +21,22 @@ To use separate filesystems for `/var` or its subdirectories, mount them beneath
 On a fresh installation, bootc then initializes each empty mounted filesystem
 with its part of the image's `/var`, as it will be mounted at boot: content
 below a nested mount goes to the nested filesystem only. Without that option,
-such filesystems are left alone: the image's initial `/var` contents stay in
-the deployment's state directory, where these mounts hide them at boot.
+such filesystems are left alone. Either way, the image's `/var` is also still
+copied into the deployment's state directory (`ostree/deploy/STATEROOT/var`,
+or `state/os/default/var` on composefs), where these mounts hide it at boot.
 `--initialize-var-mounts` is an error over an existing ostree system or with
-`--replace=alongside`.
+`--replace=alongside`. To carry the `/var` of an existing system over
+instead, see the experimental `--preserve-var` of
+**bootc-install-to-existing-root**(8).
+
+On the composefs backend, a filesystem mounted on `/var` itself is initialized
+but by default not used: the initramfs bind-mounts the state directory over
+`/var`, so the system runs on that copy and the filesystem stays hidden. An
+image can set `mount = "none"` in the `[var]` section of
+`/usr/lib/composefs/setup-root-conf.toml` (see **bootc-setup-root-conf**(5)) so
+that the `/etc/fstab` entry for `/var` is used instead; that applies to every
+system installed from the image, not per installation. Filesystems mounted
+below `/var`, such as `/var/log`, work on both backends.
 
 Empty `lost+found` directories and directories needed to reach nested
 mountpoints do not prevent initialization. Mountpoints in or directly below a
