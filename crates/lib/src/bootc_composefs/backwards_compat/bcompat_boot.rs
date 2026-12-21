@@ -4,7 +4,7 @@ use crate::{
     bootc_composefs::{
         boot::{
             BOOTC_UKI_DIR, BootType, FILENAME_PRIORITY_PRIMARY, FILENAME_PRIORITY_SECONDARY,
-            get_efi_uuid_source, get_uki_name, parse_os_release, type1_entry_conf_file_name,
+            get_efi_uuid_source, get_uki_name, parse_os_release, type1_entry_conf_file_name_for,
         },
         rollback::{rename_exchange_bls_entries, rename_exchange_user_cfg},
         status::{
@@ -190,9 +190,9 @@ fn stage_bls_entry_changes(
         let mut new_entry = entry.clone();
 
         let conf_filename = if *cfs_cmdline.digest == digest {
-            type1_entry_conf_file_name(os_id, new_entry.version(), FILENAME_PRIORITY_PRIMARY)
+            type1_entry_conf_file_name_for(os_id, &new_entry, FILENAME_PRIORITY_PRIMARY)
         } else {
-            type1_entry_conf_file_name(os_id, new_entry.version(), FILENAME_PRIORITY_SECONDARY)
+            type1_entry_conf_file_name_for(os_id, &new_entry, FILENAME_PRIORITY_SECONDARY)
         };
 
         match &mut new_entry.cfg_type {

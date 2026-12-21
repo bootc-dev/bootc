@@ -1311,7 +1311,7 @@ mod tests {
     use crate::bootc_composefs::aboot;
     use crate::bootc_composefs::boot::{
         FILENAME_PRIORITY_PRIMARY, FILENAME_PRIORITY_SECONDARY, primary_sort_key,
-        secondary_sort_key, type1_entry_conf_file_name,
+        secondary_sort_key, type1_entry_conf_file_name, type1_entry_conf_file_name_for,
     };
     use crate::composefs_consts::{ABOOT_STATE_DIR, STATE_DIR_RELATIVE};
     use crate::parsers::grub_menuconfig::MenuentryBody;
@@ -2386,6 +2386,52 @@ mod tests {
         // Descending filename order should be: 42-1, 41-0
         assert_eq!(result[0].version(), "41.20251125.0".into());
         assert_eq!(result[1].version(), "42.20251125.0".into());
+
+        Ok(())
+    }
+
+    /// Without VERSION_ID/VERSION in os-release, the entry's version is the
+    /// deployment's digest. GRUB must still put the primary entry first,
+    /// whichever of the two digests sorts higher.
+    /// See <https://github.com/bootc-dev/bootc/issues/2669>
+    #[test]
+    fn test_grub_order_when_version_is_digest() -> Result<()> {
+        const LOW: &str = "3f11ac46e3e022053e7226a20104ac656bf72d1a84e3a398b7cce70e9df188b67e11ac46e3e022053e7226a20104ac656bf72d1a84e3a398b7cce70e9df188b6";
+        const HIGH: &str = "c0bdf62805de2ae7b6b597f2a9775d9c8a753ba1e5f09298fc8fbe0b0d13bf01febdf62805de2ae7b6b597f2a9775d9c8a753ba1e5f09298fc8fbe0b0d13bf01";
+
+        let entry = |digest: &str, sort_key: String| -> Result<BLSConfig> {
+            parse_bls_config(&format!(
+                "title {digest}\nversion {digest}\nsort-key {sort_key}\nlinux /boot/{digest}/vmlinuz\ninitrd /boot/{digest}/initramfs.img\noptions root=UUID=abc123 rw composefs={digest}\n"
+            ))
+        };
+
+        for (primary, secondary) in [(LOW, HIGH), (HIGH, LOW)] {
+            let tempdir = cap_std_ext::cap_tempfile::tempdir(cap_std::ambient_authority())?;
+            tempdir.create_dir_all("loader/entries")?;
+
+            let primary_entry = entry(primary, primary_sort_key("debian"))?;
+            let secondary_entry = entry(secondary, secondary_sort_key("debian"))?;
+            assert!(primary_entry.version_is_digest());
+
+            for (entry, priority) in [
+                (&primary_entry, FILENAME_PRIORITY_PRIMARY),
+                (&secondary_entry, FILENAME_PRIORITY_SECONDARY),
+            ] {
+                let name = type1_entry_conf_file_name_for("debian", entry, priority);
+                tempdir.atomic_write(format!("loader/entries/{name}"), entry.to_string())?;
+            }
+
+            let result = get_sorted_type1_boot_entries_helper(
+                &tempdir,
+                true,
+                false,
+                crate::spec::Bootloader::Grub,
+            )?;
+
+            assert_eq!(result.len(), 2);
+            assert_eq!(result[0].get_verity()?, primary);
+            assert_eq!(result[1].get_verity()?, secondary);
+        }
 
         Ok(())
     }

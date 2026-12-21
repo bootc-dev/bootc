@@ -322,6 +322,22 @@ impl BLSConfig {
             _ => anyhow::bail!("No cmdline found for config"),
         }
     }
+
+    /// Whether `version` is the deployment's digest rather than a real version.
+    ///
+    /// We fall back to the digest when os-release has neither `VERSION_ID`
+    /// nor `VERSION`.
+    pub(crate) fn version_is_digest(&self) -> bool {
+        let digest = match &self.cfg_type {
+            // The UKI is named after the deployment's digest. Older entries
+            // don't have our prefix, so don't require it here.
+            BLSConfigType::EFI { .. } => self.boot_artifact_name().ok().map(str::to_owned),
+            BLSConfigType::NonEFI { .. } => self.get_verity().ok(),
+            BLSConfigType::Unknown => None,
+        };
+
+        digest.is_some_and(|d| d == self.version)
+    }
 }
 
 pub(crate) fn parse_bls_config(input: &str) -> Result<BLSConfig> {
@@ -943,6 +959,33 @@ mod tests {
         assert!(result.contains("options root=UUID=abc123"));
         assert!(!result.contains("efi"));
         assert!(!result.contains("uki"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_version_is_digest() -> Result<()> {
+        let digest = "7e11ac46e3e022053e7226a20104ac656bf72d1a84e3a398b7cce70e9df188b67e11ac46e3e022053e7226a20104ac656bf72d1a84e3a398b7cce70e9df188b6";
+
+        let type1 = |version: &str| {
+            parse_bls_config(&format!(
+                "title Debian\nversion {version}\nlinux /boot/bootc_composefs-abc/vmlinuz\noptions root=UUID=abc123 rw composefs={digest}\n"
+            ))
+        };
+        assert!(type1(digest)?.version_is_digest());
+        assert!(!type1("44")?.version_is_digest());
+
+        // UKIs, with and without our name prefix
+        for path in [
+            format!("/EFI/Linux/bootc/bootc_composefs-{digest}.efi"),
+            format!("/EFI/Linux/{digest}.efi"),
+        ] {
+            let uki = |version: &str| {
+                parse_bls_config(&format!("title Debian\nversion {version}\nuki {path}\n"))
+            };
+            assert!(uki(digest)?.version_is_digest());
+            assert!(!uki("44")?.version_is_digest());
+        }
 
         Ok(())
     }
