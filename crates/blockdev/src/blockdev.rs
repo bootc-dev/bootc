@@ -353,12 +353,24 @@ impl Device {
         Ok(Some(parsed))
     }
 
+    /// Whether lsblk left out partition metadata that `blkid -p` can fill in.
+    ///
+    /// `parttype` only exists for partitions, so it only counts as missing
+    /// once `partn` is known. A missing `pttype` always counts, since there's
+    /// no telling a device without a partition table from one whose table
+    /// lsblk didn't read.
+    fn needs_blkid_probe(&self) -> bool {
+        let missing_parttype = self.partn.is_some() && self.parttype.is_none();
+        missing_parttype || self.pttype.is_none()
+    }
+
     /// Backfill properties that may be missing from lsblk output.
     ///
     /// Older versions of util-linux may lack `start` and `partn`; these are
-    /// backfilled from sysfs. When the udev database is unavailable (e.g.
-    /// inside a container sandbox), `parttype` and `pttype` are backfilled
-    /// via `blkid -p` which reads directly from the disk.
+    /// backfilled from sysfs. When lsblk could not read partition metadata
+    /// from the udev database (e.g. inside a container sandbox without
+    /// `/run/udev`, or with an lsblk built without libudev), `parttype` and
+    /// `pttype` are backfilled via `blkid -p` which reads directly from the disk.
     pub fn backfill_missing(&mut self) -> Result<()> {
         // The "start" parameter was only added in a version of util-linux that's only
         // in Fedora 40 as of this writing.
@@ -373,7 +385,17 @@ impl Device {
         // When udev is unavailable, lsblk can't populate parttype/pttype from
         // the udev database. Fall back to blkid -p which probes the disk
         // directly. See https://github.com/osbuild/osbuild/pull/2428
-        if !have_udev() && (self.parttype.is_none() || self.pttype.is_none()) {
+        //
+        // This deliberately doesn't depend on have_udev(): the database
+        // existing doesn't mean lsblk read it, e.g. util-linux built with
+        // -Dsystemd=disabled has no libudev support at all.
+        if self.needs_blkid_probe() {
+            if have_udev() {
+                tracing::debug!(
+                    "lsblk did not report partition metadata for {}, probing with blkid -p",
+                    self.path()
+                );
+            }
             let props = blkid_probe(&self.path())?;
             if self.parttype.is_none() {
                 self.parttype = props.get("PART_ENTRY_TYPE").cloned();
@@ -918,6 +940,70 @@ mod test {
         // ESP and BIOS boot discovery should fail (no parttype to match)
         assert!(dev.find_partition_of_esp_optional().unwrap().is_none());
         assert!(dev.find_partition_of_bios_boot().is_none());
+    }
+
+    /// lsblk may leave the partition metadata out even when /run/udev/data
+    /// exists (e.g. an lsblk built without libudev), so the decision to
+    /// probe with blkid must only depend on what lsblk returned.
+    #[test]
+    fn test_needs_blkid_probe() {
+        fn collect(dev: &Device, out: &mut Vec<(String, bool)>) {
+            out.push((dev.name.clone(), dev.needs_blkid_probe()));
+            for child in dev.children.iter().flatten() {
+                collect(child, out);
+            }
+        }
+        let cases = [
+            (
+                include_str!("../tests/fixtures/lsblk-no-udev.json"),
+                &[
+                    ("vda", true),
+                    ("vda1", true),
+                    ("vda2", true),
+                    ("vda3", true),
+                ][..],
+            ),
+            (
+                include_str!("../tests/fixtures/lsblk.json"),
+                &[
+                    ("vda", false),
+                    ("vda1", false),
+                    ("vda2", false),
+                    ("vda3", false),
+                ][..],
+            ),
+            (
+                include_str!("../tests/fixtures/lsblk-mbr.json"),
+                &[
+                    ("vda", false),
+                    ("vda1", false),
+                    ("vda2", false),
+                    ("vda3", false),
+                ][..],
+            ),
+        ];
+        for (fixture, expected) in cases {
+            let devs: DevicesOutput = serde_json::from_str(fixture).unwrap();
+            let mut got = Vec::new();
+            for dev in &devs.blockdevices {
+                collect(dev, &mut got);
+            }
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|(name, probe)| (name.to_string(), *probe))
+                .collect();
+            assert_eq!(got, expected);
+        }
+
+        // A partition whose type lsblk left out gets probed, even with the
+        // table type known.
+        let mut disk = make_mbr_disk(&["0x83"]);
+        let part = &mut disk.children.as_mut().unwrap()[0];
+        part.parttype = None;
+        assert!(part.needs_blkid_probe());
+        // So does a whole disk whose table type lsblk left out.
+        disk.pttype = None;
+        assert!(disk.needs_blkid_probe());
     }
 
     #[test]
