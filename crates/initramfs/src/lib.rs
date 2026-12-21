@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use bootc_utils::{EfiError, read_uefi_var_byte};
-use cap_std_ext::dirext::CapStdExtDirExt;
+use cap_std_ext::{cap_std::ambient_authority, dirext::CapStdExtDirExt};
 use clap::Parser;
 use rustix::{
     fs::{CWD, Mode, OFlags, major, minor, mkdirat, openat, stat, symlink},
@@ -681,9 +681,9 @@ impl ComposefsBootState {
     }
 }
 
-/// Created by the initramfs relative to root
+/// Created by the initramfs relative to `/run`
 /// Contains serialized [`ComposefsBootState`]
-pub const COMPOSEFS_STATE_FILE: &str = "run/composefs-booted";
+pub const COMPOSEFS_STATE_FILE: &str = "composefs-booted";
 
 const SECURE_BOOT_EFIVAR: &str = "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
 
@@ -823,18 +823,15 @@ pub fn setup_root(args: Args) -> Result<()> {
 
     // Write /run/composefs-booted with secureboot state
     let cfs_state = ComposefsBootState::new()?;
-    let file_fd = rustix::fs::openat(
-        CWD,
-        // We always want this to be absolute, hence the '/'
-        format!("/{COMPOSEFS_STATE_FILE}"),
-        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
-        Mode::empty(),
-    )
-    .with_context(|| format!("Opening {COMPOSEFS_STATE_FILE} for writing"))?;
 
-    let mut file = std::fs::File::from(file_fd);
-    serde_json::to_writer(&mut file, &cfs_state)
-        .with_context(|| format!("Writing to {COMPOSEFS_STATE_FILE}"))?;
+    let run = cap_std_ext::cap_std::fs::Dir::open_ambient_dir("/run", ambient_authority())
+        .context("Opening /run")?;
+
+    run.atomic_write(
+        COMPOSEFS_STATE_FILE,
+        serde_json::to_vec(&cfs_state)?.as_slice(),
+    )
+    .with_context(|| format!("Writing to {COMPOSEFS_STATE_FILE}"))?;
 
     // etc + var
     let state = open_dir(
