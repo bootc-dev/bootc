@@ -2399,18 +2399,26 @@ mod tests {
         const LOW: &str = "3f11ac46e3e022053e7226a20104ac656bf72d1a84e3a398b7cce70e9df188b67e11ac46e3e022053e7226a20104ac656bf72d1a84e3a398b7cce70e9df188b6";
         const HIGH: &str = "c0bdf62805de2ae7b6b597f2a9775d9c8a753ba1e5f09298fc8fbe0b0d13bf01febdf62805de2ae7b6b597f2a9775d9c8a753ba1e5f09298fc8fbe0b0d13bf01";
 
-        let entry = |digest: &str, sort_key: String| -> Result<BLSConfig> {
-            parse_bls_config(&format!(
-                "title {digest}\nversion {digest}\nsort-key {sort_key}\nlinux /boot/{digest}/vmlinuz\ninitrd /boot/{digest}/initramfs.img\noptions root=UUID=abc123 rw composefs={digest}\n"
-            ))
+        let entry = |digest: &str, sort_key: String| -> BLSConfig {
+            let mut config = BLSConfig::default();
+            config
+                .with_title(digest.into())
+                .with_version(digest.into())
+                .with_sort_key(sort_key)
+                .with_cfg(BLSConfigType::NonEFI {
+                    linux: format!("/boot/{digest}/vmlinuz").into(),
+                    initrd: vec![format!("/boot/{digest}/initramfs.img").into()],
+                    options: Some(format!("root=UUID=abc123 rw composefs={digest}").into()),
+                });
+            config
         };
 
         for (primary, secondary) in [(LOW, HIGH), (HIGH, LOW)] {
             let tempdir = cap_std_ext::cap_tempfile::tempdir(cap_std::ambient_authority())?;
             tempdir.create_dir_all("loader/entries")?;
 
-            let primary_entry = entry(primary, primary_sort_key("debian"))?;
-            let secondary_entry = entry(secondary, secondary_sort_key("debian"))?;
+            let primary_entry = entry(primary, primary_sort_key("debian"));
+            let secondary_entry = entry(secondary, secondary_sort_key("debian"));
             assert!(primary_entry.version_is_digest());
 
             for (entry, priority) in [

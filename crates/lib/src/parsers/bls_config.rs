@@ -328,15 +328,7 @@ impl BLSConfig {
     /// We fall back to the digest when os-release has neither `VERSION_ID`
     /// nor `VERSION`.
     pub(crate) fn version_is_digest(&self) -> bool {
-        let digest = match &self.cfg_type {
-            // The UKI is named after the deployment's digest. Older entries
-            // don't have our prefix, so don't require it here.
-            BLSConfigType::EFI { .. } => self.boot_artifact_name().ok().map(str::to_owned),
-            BLSConfigType::NonEFI { .. } => self.get_verity().ok(),
-            BLSConfigType::Unknown => None,
-        };
-
-        digest.is_some_and(|d| d == self.version)
+        self.get_verity().is_ok_and(|verity| verity == self.version)
     }
 }
 
@@ -975,17 +967,13 @@ mod tests {
         assert!(type1(digest)?.version_is_digest());
         assert!(!type1("44")?.version_is_digest());
 
-        // UKIs, with and without our name prefix
-        for path in [
-            format!("/EFI/Linux/bootc/bootc_composefs-{digest}.efi"),
-            format!("/EFI/Linux/{digest}.efi"),
-        ] {
-            let uki = |version: &str| {
-                parse_bls_config(&format!("title Debian\nversion {version}\nuki {path}\n"))
-            };
-            assert!(uki(digest)?.version_is_digest());
-            assert!(!uki("44")?.version_is_digest());
-        }
+        let uki = |version: &str| {
+            parse_bls_config(&format!(
+                "title Debian\nversion {version}\nuki /EFI/Linux/bootc/bootc_composefs-{digest}.efi\n"
+            ))
+        };
+        assert!(uki(digest)?.version_is_digest());
+        assert!(!uki("44")?.version_is_digest());
 
         Ok(())
     }
