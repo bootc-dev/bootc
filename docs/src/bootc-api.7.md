@@ -14,6 +14,8 @@ In general, most use cases of driving bootc via API are probably
 most easily done by forking off `bootc upgrade` when desired,
 and viewing `bootc status --json --format-version=1`.
 
+There is also an experimental [varlink interface](bootc-experimental-varlink.7.md).
+
 ## JSON Schema
 
 The current API `org.containers.bootc/v1` is stable.

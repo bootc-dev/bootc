@@ -83,6 +83,8 @@ tracing-journald = "0.3.1"
 uzers = "0.12"
 linux-kernel-cmdline = { version = "0.1.1", features = ["serde"] }
 xshell = "0.2.6"
+# Keep the version in sync with composefs-ctl, which also uses it
+zlink = { version = "0.8", default-features = false, features = ["tokio", "service", "tracing"] }
 
 # To develop against a local composefs-rs checkout, add a [patch] section at the end of this file:
 # [patch.crates-io]
