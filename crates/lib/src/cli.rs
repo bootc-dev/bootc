@@ -322,6 +322,42 @@ pub(crate) enum SoftRebootMode {
     Auto,
 }
 
+/// Options for `bootc apply-live bound-images`
+#[derive(Debug, Parser, PartialEq, Eq)]
+pub(crate) struct ApplyLiveBoundImagesOpts {
+    /// Write the definitions and ensure the images are present, but don't
+    /// reload systemd or restart any units.
+    #[clap(long)]
+    pub(crate) no_restart: bool,
+
+    /// Print what would be done without changing the running system.
+    #[clap(long)]
+    pub(crate) dry_run: bool,
+}
+
+/// Subcommands for applying staged content to the running system.
+#[derive(Debug, clap::Subcommand, PartialEq, Eq)]
+pub(crate) enum ApplyLiveOpts {
+    /// Apply the staged deployment's logically bound image definitions to the running system.
+    ///
+    /// The staged deployment must differ from the booted deployment only in
+    /// logically bound image definitions: the `/usr/lib/bootc/bound-images.d`
+    /// symlinks and the `.container` or `.image` files they reference. If
+    /// anything else changed, this command fails and a reboot is required.
+    ///
+    /// Changed quadlet files are written to `/run/containers/systemd/`, which
+    /// podman gives precedence over `/etc` and `/usr`, and the corresponding
+    /// units are restarted (added units are started, removed units stopped).
+    /// The images themselves are already present in the bootc-owned storage
+    /// shared by all deployments.
+    ///
+    /// Because `/run` is transient this state is discarded on reboot, at which
+    /// point the staged deployment's own content applies. Live state lives in
+    /// `/run/containers/systemd/` markers and `/run/bootc/apply-live/`.
+    #[clap(alias = "lbi")]
+    BoundImages(ApplyLiveBoundImagesOpts),
+}
+
 /// Perform an status operation
 #[derive(Debug, Parser, PartialEq, Eq)]
 pub(crate) struct StatusOpts {
@@ -886,6 +922,9 @@ pub(crate) enum InternalsOpts {
     Fsck,
     /// Perform cleanup actions
     Cleanup,
+    /// Clear live-applied bound-image `/run` state. Invoked by the transient
+    /// soft-reboot oneshot installed during soft-reboot preparation.
+    ClearApplyLive,
     Relabel {
         #[clap(long)]
         /// Relabel using this path as root
@@ -1198,6 +1237,11 @@ pub(crate) enum Opt {
     /// Allows temporary package installation that will be discarded on reboot.
     #[clap(alias = "usroverlay")]
     UsrOverlay(UsrOverlayOpts),
+    /// Apply content from the staged deployment to the running system without a reboot.
+    ///
+    /// Stability: This interface is experimental and may change in the future.
+    #[clap(subcommand, hide = true)]
+    ApplyLive(ApplyLiveOpts),
     /// Install the running container to a target.
     ///
     /// Takes a container image and installs it to disk in a bootable format.
@@ -1338,14 +1382,31 @@ fn has_soft_reboot_capability(deployment: Option<&crate::spec::BootEntry>) -> bo
     deployment.map(|d| d.soft_reboot_capable).unwrap_or(false)
 }
 
-/// Prepare a soft reboot for the given deployment
+/// Prepare a soft reboot for the given deployment.
+///
+/// Does not clear live-applied `/run` state: soft-reboot without `--apply`
+/// leaves containers running, and clearing protection early would allow GC
+/// to prune in-use images. Clear at reboot handoff via
+/// [`clear_live_state_before_reboot`], and install a oneshot so a later
+/// `systemctl soft-reboot` still clears state.
 #[context("Preparing soft reboot")]
 fn prepare_soft_reboot(sysroot: &SysrootLock, deployment: &ostree::Deployment) -> Result<()> {
     let cancellable = ostree::gio::Cancellable::NONE;
     sysroot
         .deployment_set_soft_reboot(deployment, false, cancellable)
         .context("Failed to prepare soft-reboot")?;
+    // Soft-reboot may be initiated outside bootc (`systemctl soft-reboot`);
+    // ensure apply-live `/run` state is still cleared at that boundary.
+    crate::applylive::install_soft_reboot_cleanup_unit()?;
     Ok(())
+}
+
+/// Clear live-applied bound-image state immediately before reboot.
+/// Soft reboot preserves `/run`, so overrides and image protection must not
+/// leak into the target deployment — including when `--apply` is used
+/// without repeating `--soft-reboot` after an earlier prepare.
+fn clear_live_state_before_reboot(_soft_reboot: Option<SoftRebootMode>) -> Result<()> {
+    crate::applylive::clear_state_from_host()
 }
 
 /// Handle soft reboot based on the configured mode
@@ -1501,6 +1562,7 @@ async fn apply_from_downloaded_ostree(
 
     handle_staged_soft_reboot(booted_ostree, opts.soft_reboot, &host)?;
     if opts.apply {
+        clear_live_state_before_reboot(opts.soft_reboot)?;
         crate::reboot::reboot()?;
     }
     return Ok(());
@@ -1700,6 +1762,7 @@ async fn upgrade(
                 || soft_reboot_staged(booted_ostree.sysroot),
             )?;
             if opts.apply {
+                clear_live_state_before_reboot(opts.soft_reboot)?;
                 crate::reboot::reboot()?;
             }
         } else if booted_unchanged {
@@ -1743,6 +1806,7 @@ async fn upgrade(
         }
 
         if opts.apply {
+            clear_live_state_before_reboot(opts.soft_reboot)?;
             crate::reboot::reboot()?;
         }
     } else {
@@ -2080,6 +2144,7 @@ async fn switch_ostree(
     // `--apply` cannot be passed along with `--download-only` (handled by clap)
     // but for sanity nonetheless
     if opts.apply {
+        clear_live_state_before_reboot(opts.soft_reboot)?;
         crate::reboot::reboot()?;
     }
 
@@ -2517,11 +2582,25 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
         Opt::Rollback(opts) => {
             rollback(&opts).await?;
             if opts.apply {
+                clear_live_state_before_reboot(opts.soft_reboot)?;
                 crate::reboot::reboot()?;
             }
             Ok(())
         }
         Opt::Edit(opts) => edit(opts).await,
+        Opt::ApplyLive(opts) => {
+            let storage = &get_storage().await?;
+            match storage.kind()? {
+                BootedStorageKind::Ostree(booted_ostree) => match opts {
+                    ApplyLiveOpts::BoundImages(opts) => {
+                        crate::applylive::apply_bound_images(storage, &booted_ostree, &opts).await
+                    }
+                },
+                BootedStorageKind::Composefs(_) => {
+                    anyhow::bail!("apply-live is not yet supported on composefs systems")
+                }
+            }
+        }
         Opt::UsrOverlay(opts) => {
             use crate::store::Environment;
             require_root(false)?;
@@ -2941,6 +3020,7 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                 let storage = get_storage().await?;
                 crate::deploy::cleanup(&storage).await
             }
+            InternalsOpts::ClearApplyLive => crate::applylive::clear_state_from_host(),
             InternalsOpts::Relabel { as_path, path } => {
                 let root = &Dir::open_ambient_dir("/", cap_std::ambient_authority())?;
                 let path = path.strip_prefix("/")?;
