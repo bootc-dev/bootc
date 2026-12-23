@@ -552,4 +552,16 @@ execute:
     how: fmf
     test:
       - /tmt/tests/tests/test-73-upgrade-without-podman
+
+/plan-74-composefs-no-os-version:
+  summary: Test composefs upgrade and rollback without a version in os-release
+  discover:
+    how: fmf
+    test:
+      - /tmt/tests/tests/test-74-composefs-no-os-version
+  adjust:
+  - when: running_env == packit
+    enabled: false
+    because: This test requires composefs, which is unavailable in Packit's OSTree environment
+  extra-skip_if_ostree: true
 # END GENERATED PLANS

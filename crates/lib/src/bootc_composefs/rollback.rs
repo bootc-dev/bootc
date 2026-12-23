@@ -10,7 +10,7 @@ use rustix::fs::{AtFlags, RenameFlags, fsync, renameat_with};
 use crate::bootc_composefs::aboot;
 use crate::bootc_composefs::boot::{
     BootType, FILENAME_PRIORITY_PRIMARY, FILENAME_PRIORITY_SECONDARY, STAGED_GLOBAL_UKI_ADDONS_DIR,
-    os_id_from_sort_key, primary_sort_key, secondary_sort_key, type1_entry_conf_file_name,
+    os_id_from_sort_key, primary_sort_key, secondary_sort_key, type1_entry_conf_file_name_for,
 };
 use crate::bootc_composefs::status::{get_composefs_status, get_sorted_type1_boot_entries};
 use crate::composefs_consts::{
@@ -200,7 +200,7 @@ fn rollback_composefs_entries(host: &Host, boot_dir: &Dir, bootloader: Bootloade
             FILENAME_PRIORITY_PRIMARY
         };
 
-        let file_name = type1_entry_conf_file_name(os_id, &cfg.version(), priority);
+        let file_name = type1_entry_conf_file_name_for(os_id, &cfg, priority);
 
         rollback_entries_dir
             .atomic_write(&file_name, cfg.to_string())
