@@ -147,6 +147,7 @@ pub(crate) mod config;
 pub(crate) mod migrate;
 mod osbuild;
 pub(crate) mod osconfig;
+pub(crate) mod var_mounts;
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -229,6 +230,8 @@ const ALONGSIDE_ROOT_MOUNT: &str = "/target";
 pub(crate) const DESTRUCTIVE_CLEANUP: &str = "etc/bootc-destructive-cleanup";
 /// This is an ext4 special directory we need to ignore.
 const LOST_AND_FOUND: &str = "lost+found";
+/// Optional features of this binary, listed by `bootc --version`.
+pub(crate) const FEATURES: &[&str] = &[var_mounts::FEATURE];
 /// The mount path for selinux
 const SELINUXFS: &str = "/sys/fs/selinux";
 pub(crate) const ARCH_USES_EFI: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
@@ -584,6 +587,14 @@ pub(crate) struct InstallTargetFilesystemOpts {
     /// its UUID will be used.
     #[clap(long)]
     pub(crate) boot_mount_spec: Option<String>,
+
+    /// Initialize empty filesystems mounted at or below /var in the target
+    /// from the image's /var, including nested mounts.
+    ///
+    /// Without this, filesystems that the caller mounted there are left alone,
+    /// and hide the image's /var content at boot.
+    #[clap(long)]
+    pub(crate) initialize_var_mounts: bool,
 
     /// Initialize the system in-place; at the moment, only one mode for this is implemented.
     /// In the future, it may also be supported to set up an explicit "dual boot" system.
@@ -2340,6 +2351,7 @@ async fn install_to_filesystem_impl(
     rootfs: &mut RootSetup,
     cleanup: Cleanup,
     pre_resolved_bound_images: Option<BoundImages>,
+    var_mounts: &[Utf8PathBuf],
 ) -> Result<Option<camino::Utf8PathBuf>> {
     if matches!(state.selinux_state, SELinuxFinalState::ForceTargetDisabled) {
         rootfs.kargs.extend(&Cmdline::from("selinux=0"));
@@ -2362,6 +2374,8 @@ async fn install_to_filesystem_impl(
         }
     }
 
+    // The image's /var, to initialize the caller's /var filesystems from
+    let mut image_var = None;
     let deployment_path = if state.composefs_options.composefs_backend {
         let fetch_ref = state.source.composefs_fetch_reference();
         let (manifest, _) = get_container_manifest_and_config(&fetch_ref).await?;
@@ -2461,6 +2475,17 @@ async fn install_to_filesystem_impl(
             allow_missing_verity,
         )
         .await?;
+        if !var_mounts.is_empty() {
+            let deployments = rootfs
+                .physical_root
+                .open_dir(crate::composefs_consts::STATE_DIR_RELATIVE)?;
+            let id = var_mounts::only_dir(&deployments).context("Finding the deployment")?;
+            image_var = Some(var_mounts::ImageVar::composefs(
+                &rootfs.physical_root,
+                &id,
+                allow_missing_verity,
+            )?);
+        }
 
         // Build the aleph from the image as pulled, so the digest, manifest
         // and config describe the same image. A source running in a
@@ -2509,6 +2534,11 @@ async fn install_to_filesystem_impl(
     } else {
         let deployment_path =
             ostree_install(state, rootfs, cleanup, pre_resolved_bound_images).await?;
+        if !var_mounts.is_empty() {
+            image_var = Some(var_mounts::ImageVar::ostree(
+                &rootfs.physical_root_path.join(&deployment_path),
+            ));
+        }
 
         // For s390x, we set zipl as the bootloader
         // this needs to be done after the ostree commit is deployed,
@@ -2521,13 +2551,42 @@ async fn install_to_filesystem_impl(
         Some(deployment_path)
     };
 
+    // The deployment backend seeds its own state directory, not the caller's
+    // mounted /var tree. Populate fresh external filesystems from the image
+    // while all nested mounts are still visible, before labeling and
+    // finalizing the installation.
+    let policy = state.load_policy()?;
+    let mut prepared_var_mounts = Vec::new();
+    let populated = match image_var {
+        Some(image_var) => var_mounts::populate(
+            &rootfs.physical_root,
+            &rootfs.physical_root_path,
+            var_mounts,
+            &image_var,
+            &mut prepared_var_mounts,
+        ),
+        None => Ok(()),
+    };
+    // Label each newly prepared filesystem by its deployed /var path (the
+    // physical-root walk below skips mountpoints), and flush them, surfacing
+    // any writeback errors, before anything else can fail. Unlike root and
+    // boot they are not remounted read-only or frozen: they may be bind
+    // mounts or lack freeze support, and callers may add content. Then
+    // report a failed copy.
+    var_mounts::finish(
+        &rootfs.physical_root,
+        &prepared_var_mounts,
+        policy.as_ref(),
+        populated,
+    )?;
+
     // As the very last step before filesystem finalization, do a full SELinux
     // relabel of the physical root filesystem.  Any files that are already
     // labeled (e.g. ostree deployment contents, composefs objects) are skipped.
-    if let Some(policy) = state.load_policy()? {
+    if let Some(policy) = &policy {
         tracing::info!("Performing final SELinux relabeling of physical root");
         let mut path = Utf8PathBuf::from("");
-        crate::lsm::ensure_dir_labeled_recurse(&rootfs.physical_root, &mut path, &policy, None)
+        crate::lsm::ensure_dir_labeled_recurse(&rootfs.physical_root, &mut path, policy, None)
             .context("Final SELinux relabeling of physical root")?;
     } else {
         tracing::debug!("Skipping final SELinux relabel (SELinux is disabled)");
@@ -2625,7 +2684,7 @@ pub(crate) async fn install_to_disk(mut opts: InstallToDiskOpts) -> Result<()> {
         (rootfs, loopback_dev)
     };
 
-    install_to_filesystem_impl(&state, &mut rootfs, Cleanup::Skip, None).await?;
+    install_to_filesystem_impl(&state, &mut rootfs, Cleanup::Skip, None, &[]).await?;
 
     // Drop all data about the root except the bits we need to ensure any file descriptors etc. are closed.
     let (root_path, luksdev) = rootfs.into_storage();
@@ -2895,6 +2954,25 @@ pub enum Cleanup {
     TriggerOnNextBoot,
 }
 
+/// Reinstalling over or alongside an existing OS must not initialize its
+/// live state. Checked before anything on the target is changed.
+fn check_initialize_var_mounts(
+    initialize_var_mounts: bool,
+    targeting_host_root: bool,
+    is_already_ostree: bool,
+    replace: Option<ReplaceMode>,
+) -> Result<()> {
+    anyhow::ensure!(
+        !initialize_var_mounts
+            || !(targeting_host_root
+                || is_already_ostree
+                || replace == Some(ReplaceMode::Alongside)),
+        "--initialize-var-mounts is not supported over an existing ostree system \
+         or with --replace=alongside"
+    );
+    Ok(())
+}
+
 /// Implementation of the `bootc install to-filesystem` CLI command.
 #[context("Installing to filesystem")]
 pub(crate) async fn install_to_filesystem(
@@ -2966,6 +3044,12 @@ pub(crate) async fn install_to_filesystem(
         );
         fsopts.root_path = possible_physical_root;
     };
+    check_initialize_var_mounts(
+        fsopts.initialize_var_mounts,
+        targeting_host_root,
+        is_already_ostree,
+        fsopts.replace,
+    )?;
 
     // Get a file descriptor for the root path
     // It will be /target/sysroot on ostree OS, or will be /target
@@ -3181,8 +3265,19 @@ pub(crate) async fn install_to_filesystem(
         skip_finalize,
     };
 
-    let deployment_path =
-        install_to_filesystem_impl(&state, &mut rootfs, cleanup, pre_resolved_bound_images).await?;
+    let var_mounts = if fsopts.initialize_var_mounts {
+        var_mounts::discover(&rootfs.physical_root_path)?
+    } else {
+        Vec::new()
+    };
+    let deployment_path = install_to_filesystem_impl(
+        &state,
+        &mut rootfs,
+        cleanup,
+        pre_resolved_bound_images,
+        &var_mounts,
+    )
+    .await?;
 
     // Drop all data about the root except the path to ensure any file descriptors etc. are closed.
     drop(rootfs);
@@ -3330,6 +3425,7 @@ pub(crate) async fn install_to_existing_root(opts: InstallToExistingRootOpts) ->
             root_path: opts.root_path,
             root_mount_spec: None,
             boot_mount_spec: None,
+            initialize_var_mounts: false,
             replace: opts.replace,
             skip_finalize: true,
             acknowledge_destructive: opts.acknowledge_destructive,
@@ -3710,6 +3806,34 @@ mod tests {
             let original = original.parse().unwrap();
             let fetched = composefs_fetch_reference(&original, config_id);
             assert_eq!(fetched.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn test_check_initialize_var_mounts() {
+        use ReplaceMode::*;
+        // (initialize, host root, already ostree, replace, allowed)
+        let cases = [
+            (false, true, true, Some(Alongside), true),
+            (true, false, false, None, true),
+            (true, false, false, Some(Wipe), true),
+            (true, false, false, Some(Alongside), false),
+            (true, false, true, None, false),
+            (true, true, false, None, false),
+        ];
+        for (init, host_root, ostree, replace, allowed) in cases {
+            let r = check_initialize_var_mounts(init, host_root, ostree, replace);
+            match r {
+                Ok(()) => assert!(allowed, "{init} {host_root} {ostree} {replace:?}"),
+                Err(e) => {
+                    assert!(!allowed, "{init} {host_root} {ostree} {replace:?}: {e}");
+                    assert_eq!(
+                        e.to_string(),
+                        "--initialize-var-mounts is not supported over an existing ostree \
+                         system or with --replace=alongside"
+                    );
+                }
+            }
         }
     }
 

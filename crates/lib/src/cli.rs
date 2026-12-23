@@ -931,6 +931,20 @@ pub(crate) enum InternalsOpts {
         #[clap(long)]
         file_path: Utf8PathBuf,
     },
+    /// Initialize the empty filesystems mounted below ROOT/var from
+    /// IMAGE_VAR, as `install to-filesystem --initialize-var-mounts` does,
+    /// without SELinux labeling (internal use only, for the container
+    /// integration tests)
+    InitializeVarMounts {
+        /// The /var to copy from, in place of the image's
+        #[clap(long)]
+        image_var: Utf8PathBuf,
+        /// Keep hardlinks, as for a composefs image
+        #[clap(long)]
+        hardlinks: bool,
+        /// The installation root, a mountpoint
+        root: Utf8PathBuf,
+    },
     /// Invoked from ostree-ext to complete an installation.
     BootcInstallCompletion {
         /// Path to the sysroot
@@ -1117,6 +1131,22 @@ pub(crate) enum UkiAddonCliOpts {
     },
 }
 
+/// The text of `bootc --version`: the version, then the optional features of
+/// this binary that tools driving bootc can rely on being present.
+fn long_version() -> &'static str {
+    static LONG_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    LONG_VERSION
+        .get_or_init(|| format_long_version(clap::crate_version!(), crate::install::FEATURES))
+}
+
+fn format_long_version(version: &str, features: &[&str]) -> String {
+    let features = features
+        .iter()
+        .map(|f| format!("\n - {f}"))
+        .collect::<String>();
+    format!("{version}\nFeatures:{features}")
+}
+
 /// Deploy and transactionally in-place with bootable container images.
 ///
 /// The `bootc` project currently uses ostree-containers as a backend
@@ -1127,7 +1157,7 @@ pub(crate) enum UkiAddonCliOpts {
 #[derive(Debug, Parser, PartialEq, Eq)]
 #[clap(name = "bootc")]
 #[clap(rename_all = "kebab-case")]
-#[clap(version,long_version=clap::crate_version!())]
+#[clap(version, long_version = long_version())]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Opt {
     /// Download and queue an updated container image to apply.
@@ -2989,6 +3019,11 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                 println!("{}", json);
                 Ok(())
             }
+            InternalsOpts::InitializeVarMounts {
+                image_var,
+                hardlinks,
+                root,
+            } => crate::install::var_mounts::initialize_for_tests(&root, &image_var, hardlinks),
             InternalsOpts::DirDiff {
                 pristine_etc,
                 current_etc,
@@ -4020,6 +4055,19 @@ mod tests {
                 .unwrap();
                 assert!(matches!(opt, Opt::LoaderEntries(_)));
             }
+        }
+    }
+
+    #[test]
+    fn test_long_version() {
+        assert_eq!(
+            format_long_version("1.2.3", &["a", "b"]),
+            "1.2.3\nFeatures:\n - a\n - b"
+        );
+        // Every feature we have shows up in `bootc --version`
+        let long = Opt::command().render_long_version();
+        for f in crate::install::FEATURES {
+            assert!(long.contains(&format!("\n - {f}")), "{long}");
         }
     }
 }
