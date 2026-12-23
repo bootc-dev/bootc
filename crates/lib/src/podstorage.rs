@@ -527,7 +527,7 @@ impl CStorage {
             let mut cmd = self.new_image_cmd()?;
             cmd.stdin(Stdio::null());
             cmd.stdout(Stdio::null());
-            cmd.arg("rm");
+            cmd.args(["rm", "--force"]);
             cmd.args(garbage);
             AsyncCommand::from(cmd).run().await?;
         }
