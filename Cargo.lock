@@ -281,6 +281,7 @@ name = "bootc-initramfs-setup"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bootc-internal-fstab",
  "bootc-internal-utils",
  "cap-std-ext",
  "clap",
@@ -317,6 +318,10 @@ dependencies = [
  "tokio",
  "tracing",
 ]
+
+[[package]]
+name = "bootc-internal-fstab"
+version = "1.17.7"
 
 [[package]]
 name = "bootc-internal-mount"
@@ -366,6 +371,7 @@ dependencies = [
  "anyhow",
  "bootc-initramfs-setup",
  "bootc-internal-blockdev",
+ "bootc-internal-fstab",
  "bootc-internal-mount",
  "bootc-internal-utils",
  "bootc-sysusers",

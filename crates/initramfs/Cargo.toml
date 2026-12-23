@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+bootc-fstab = { package = "bootc-internal-fstab", path = "../fstab", version = "1.17.6" }
 cap-std-ext.workspace = true
 clap = { workspace = true, features = ["std", "help", "usage", "derive"] }
 libc.workspace = true

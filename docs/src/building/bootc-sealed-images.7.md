@@ -50,6 +50,23 @@ is not yet streamlined to regenerate the UKI locally.
 This is independent of [`--allow-missing-verity`](../bootc-composefs.7.md#overview),
 which instead makes fs-verity on the root filesystem optional.
 
+#### A separate `/var`
+
+At boot, bootc's initramfs bind-mounts the deployment's state directory over
+`/var`. On a sealed image (as above: a UKI, or an Android boot image, with
+fs-verity enforced, whether or not Secure Boot is on) it does so regardless of
+the `/etc/fstab` and of the markers `bootc install --defer-var` leaves, since
+nothing verifies them. An image that keeps `/var` on a filesystem of its own
+says so in its setup-root configuration, which is part of the initramfs:
+
+```toml
+# /usr/lib/composefs/setup-root-conf.toml
+[var]
+mount = "none"
+```
+
+See **bootc-setup-root-conf**(5).
+
 ### Build Pattern: Split the Kernel, Then Generate the UKI in a Separate Stage
 
 Building a sealed image involves three stages: build the rootfs, split the kernel and initramfs out of it, and generate the signed UKI from the split rootfs in a tools stage:
