@@ -3,6 +3,8 @@ name: Publish to crates.io
 on:
   push:
     tags: ['v*']
+  # Called by release.yml, whose GITHUB_TOKEN tag push triggers nothing.
+  workflow_call: {}
   workflow_dispatch: {}
 jobs:
   publish:
