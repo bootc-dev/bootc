@@ -2372,6 +2372,11 @@ where
     I: IntoIterator,
     I::Item: Into<OsString> + Clone,
 {
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    // Clients such as `varlinkctl exec:` pass us a socket and no arguments.
+    if args.len() == 1 && crate::varlink::serve_if_activated().await? {
+        return Ok(CliExitStatus::Success);
+    }
     run_from_opt(Opt::parse_including_static(args)).await
 }
 

@@ -498,11 +498,20 @@ pub(crate) fn get_status(
     Ok((deployments, host))
 }
 
-pub(crate) async fn get_host() -> Result<Host> {
+/// Detect the environment, and enter a mount namespace if querying the status
+/// needs one.
+/// IMPORTANT: Like [`crate::cli::prepare_for_write`], this may end up
+/// re-executing the current process.
+pub(crate) fn prepare_for_status() -> Result<crate::store::Environment> {
     let env = crate::store::Environment::detect()?;
     if env.needs_mount_namespace() {
         crate::cli::prepare_for_write()?;
     }
+    Ok(env)
+}
+
+pub(crate) async fn get_host() -> Result<Host> {
+    let env = prepare_for_status()?;
 
     let Some(storage) = BootedStorage::new(env, crate::store::EspAccess::ReadOnly).await? else {
         // If we're not booted, then return a default.

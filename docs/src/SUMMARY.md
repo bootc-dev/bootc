@@ -97,6 +97,7 @@
 - [`/var` preservation](bootc-experimental-preserve-var.7.md)
 - [--progress-fd](bootc-experimental-progress-fd.7.md)
 - [container export](bootc-experimental-container-export.7.md)
+- [varlink](bootc-experimental-varlink.7.md)
 - [`man bootc-uki-addon.8.md`](man/bootc-uki-addon.8.md)
 - [`man bootc-uki-addon-list.8.md`](man/bootc-uki-addon-list.8.md)
 - [`man bootc-uki-addon-add.8.md`](man/bootc-uki-addon-add.8.md)

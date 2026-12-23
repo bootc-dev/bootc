@@ -29,6 +29,7 @@
 //! - [`spec`] - Core types: [`spec::Host`], [`spec::HostSpec`], [`spec::BootEntry`]
 //! - [`install`] - System installation (`bootc install to-disk`)
 //! - [`status`] - Status reporting (`bootc status`)
+//! - [`varlink`] - Varlink interface for other programs
 //!
 //! ## Container and Image Handling
 //!
@@ -104,6 +105,7 @@ mod sysusers_cleanup;
 mod task;
 mod ukify;
 mod utils;
+mod varlink;
 
 #[cfg(test)]
 pub(crate) mod testutils;
