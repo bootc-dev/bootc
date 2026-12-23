@@ -38,6 +38,20 @@ def assert_booted [marker: string] {
     assert equal (open /usr/share/deployment-marker | str trim) $marker
 }
 
+# GRUB puts the entry with the higher version first, whatever the priority is.
+# The booted image has a version, so its entry would win over one without.
+# Rewrite that entry as if the system was installed without a version.
+def drop_booted_version [] {
+    let verity = $st.status.booted.composefs.verity
+
+    systemd-run -p MountFlags=slave -qdPG -- /bin/sh -c $"
+        set -eu
+        mount -orw,remount /sysroot
+        sed -i 's/^version .*/version ($verity)/' /sysroot/boot/loader/entries/bootc_*.conf
+        grep -q '^version ($verity)$' /sysroot/boot/loader/entries/bootc_*.conf
+    "
+}
+
 # Both deployments have no version, so only the priority may differ in the
 # names of their entries
 def assert_entry_names [] {
@@ -61,6 +75,11 @@ def assert_entry_names [] {
 
 def first_boot [] {
     tap begin "composefs upgrade and rollback without a version in os-release"
+
+    # systemd-boot orders by sort-key, the version doesn't matter there
+    if $bootloader == "grub" {
+        drop_booted_version
+    }
 
     bootc image copy-to-storage
     switch_to "first"
