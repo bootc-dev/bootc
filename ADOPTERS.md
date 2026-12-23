@@ -16,6 +16,7 @@ Vendor | Universal Blue (Aurora/Bazzite/Bluefin) | 2024 | https://universal-blue
 Integration | Kheeper | 2026 | https://kheeper.com | Registry with cloud and bare metal integrations for booting customized images
 Vendor | ALT Atomic | 2025 | https://alt-atomic.org/en/ | Atomic variant of ALT Linux
 Vendor | Luft | 2026 | https://luft.computer | A Fedora-based desktop OS using the composefs backend with sealed UKIs, booting through systemd-boot (SushiBoot) next to Windows
+Vendor | Arch-Atomic | 2026 | https://arch-atomic.org/ | Arch Linux made atomic with bootc
 
 # bootc Adopters (indirect, via ostree)
 
