@@ -1,35 +1,20 @@
 //! Read `/proc/self/mountinfo` and select mounts nested beneath the source `/var`.
-//!
-//! The byte-oriented parser preserves non-UTF-8 Unix paths and decodes kernel
-//! escapes. The `procfs` crate requires UTF-8 and leaves escaped mountpoint
-//! paths undecoded; bootc-mount/findmnt exposes `String` targets and invokes
-//! external `findmnt`, so neither preserves arbitrary path bytes. There is no
-//! standard-library mountinfo API.
 
 use std::{
     collections::BTreeSet,
-    os::unix::ffi::OsStringExt,
     path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context, Result};
-
-/// The mountpoint is the fifth space-separated mountinfo field.
-const MOUNTINFO_MOUNTPOINT_FIELD: usize = 4;
+use bootc_mount::mountinfo;
 
 /// Read one snapshot and return the paths of mounts nested beneath `src_var`.
 ///
 /// `src_var` is the canonical path used to open the source directory;
 /// mountinfo paths are already kernel-canonical.
 pub(super) fn nested_mountpoints_for(src_var: &Path) -> Result<BTreeSet<PathBuf>> {
-    let snapshot = read_mountinfo_snapshot()?;
-    nested_mountpoints(src_var, parse_mountinfo(&snapshot)?)
-}
-
-/// Read one complete installer mount namespace snapshot.
-fn read_mountinfo_snapshot() -> Result<Vec<u8>> {
-    std::fs::read("/proc/self/mountinfo")
-        .context("Reading installer /proc/self/mountinfo for /var migration")
+    let mounts = mountinfo::read_self().context("Reading installer mounts for /var migration")?;
+    nested_mountpoints(src_var, mounts.into_iter().map(|m| m.mountpoint))
 }
 
 fn nested_mountpoints(
@@ -60,65 +45,15 @@ fn nested_mountpoints(
     Ok(nested)
 }
 
-/// Extract mountpoints from the byte-oriented Linux mountinfo format without
-/// requiring UTF-8. Only field 5 is relevant; in particular, empty fields and
-/// malformed trailing fields in records for unrelated mounts are ignored.
-/// Literal spaces are the field delimiter, so CR, form-feed, and other path
-/// bytes remain intact. Kernel pathname escapes are decoded before paths are
-/// constructed.
-fn parse_mountinfo(data: &[u8]) -> Result<Vec<PathBuf>> {
-    let mountpoints = data
-        .split(|byte| *byte == b'\n')
-        .enumerate()
-        .filter(|(_, line)| !line.is_empty())
-        .map(|(index, line)| {
-            let field = line
-                .split(|byte| *byte == b' ')
-                .nth(MOUNTINFO_MOUNTPOINT_FIELD)
-                .with_context(|| {
-                    format!("Malformed mountinfo line {}: no mountpoint", index + 1)
-                })?;
-            Ok(PathBuf::from(std::ffi::OsString::from_vec(
-                decode_mountinfo_escapes(field),
-            )))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    anyhow::ensure!(!mountpoints.is_empty(), "Mountinfo contained no records");
-    Ok(mountpoints)
-}
-
-/// Decode the kernel's `\ooo` escapes for space, tab, newline, and backslash.
-/// Unknown or malformed escape sequences are retained as literal bytes.
-fn decode_mountinfo_escapes(value: &[u8]) -> Vec<u8> {
-    let mut decoded = Vec::with_capacity(value.len());
-    let mut rest = value;
-    while let Some((&byte, tail)) = rest.split_first() {
-        let escaped = (byte == b'\\')
-            .then(|| tail.get(..3))
-            .flatten()
-            .filter(|digits| digits.iter().all(|digit| (b'0'..=b'7').contains(digit)))
-            .and_then(|digits| {
-                let value = digits
-                    .iter()
-                    .fold(0u16, |acc, digit| acc * 8 + u16::from(digit - b'0'));
-                u8::try_from(value).ok()
-            })
-            .filter(|value| matches!(value, b'\t' | b'\n' | b' ' | b'\\'));
-        if let Some(escaped) = escaped {
-            decoded.push(escaped);
-            rest = &tail[3..];
-        } else {
-            decoded.push(byte);
-            rest = tail;
-        }
-    }
-    decoded
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, os::unix::ffi::OsStrExt};
+
+    fn parse_mountinfo(data: &[u8]) -> Result<Vec<PathBuf>> {
+        let mounts = mountinfo::parse(data)?;
+        Ok(mounts.into_iter().map(|m| m.mountpoint).collect())
+    }
 
     #[test]
     fn mountinfo_decodes_escaped_and_non_utf8_paths() -> Result<()> {
@@ -149,19 +84,6 @@ mod tests {
                 PathBuf::from(std::ffi::OsStr::from_bytes(b"\xffstate"))
             ])
         );
-        Ok(())
-    }
-
-    #[test]
-    fn mountinfo_preserves_cr_form_feed_and_decodes_kernel_escapes() -> Result<()> {
-        use std::os::unix::ffi::OsStrExt;
-
-        let parsed = parse_mountinfo(
-            b"1 0 0:1 / /target/var rw - tmpfs tmpfs rw\n\
-              2 1 0:2 / /target/var/a\\040b\\011c\\012d\\134e\r\x0cf rw - x x rw\n",
-        )?;
-        let mountpoint = parsed[1].as_os_str().as_bytes();
-        assert_eq!(mountpoint, b"/target/var/a b\tc\nd\\e\r\x0cf");
         Ok(())
     }
 
@@ -229,13 +151,6 @@ mod tests {
         );
         let nested = nested_mountpoints(Path::new("/target/var"), parsed)?;
         assert_eq!(nested, BTreeSet::from([PathBuf::from("lib/mounted")]));
-
-        for mountinfo in [b"".as_slice(), b"\n", b"36 25 0:32 /\n"] {
-            assert!(
-                parse_mountinfo(mountinfo).is_err(),
-                "accepted {mountinfo:?}"
-            );
-        }
         Ok(())
     }
 

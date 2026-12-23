@@ -9,11 +9,12 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use bootc_mount::mountinfo::{self, Mount};
 use bootc_utils::{EfiError, read_uefi_var_byte};
 use cap_std_ext::{cap_std::ambient_authority, dirext::CapStdExtDirExt};
 use clap::Parser;
 use rustix::{
-    fs::{CWD, Mode, OFlags, major, minor, mkdirat, openat, stat, symlink},
+    fs::{CWD, FileType, Mode, OFlags, major, minor, mkdirat, openat, stat, symlink},
     io::Errno,
     mount::{
         FsMountFlags, MountAttrFlags, OpenTreeFlags, UnmountFlags, fsconfig_create,
@@ -637,16 +638,63 @@ fn originating_device(sysfs: &Path, devnum: &str) -> Result<String> {
     }
 }
 
+/// The source of the last mount on `target`, when it is under /dev.
+fn device_source<'a>(mounts: &'a [Mount], target: &Path) -> Option<&'a Path> {
+    let mount = mounts.iter().rfind(|m| m.mountpoint == target)?;
+    let source = Path::new(mount.source.as_deref()?);
+    source.starts_with("/dev").then_some(source)
+}
+
+/// Whether the btrfs filesystem on `devnum` sits on other devices too: its
+/// mount source names only one of them, so it has no one disk.
+fn on_several_devices(sysfs: &Path, devnum: &str) -> Result<bool> {
+    let device = std::fs::read_link(sysfs.join("dev/block").join(devnum))?;
+    let Some(name) = device.file_name() else {
+        return Ok(false);
+    };
+    let filesystems = match std::fs::read_dir(sysfs.join("fs/btrfs")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => Err(e)?,
+    };
+    for fs in filesystems {
+        let fs = fs?.path();
+        if fs.join("devices").join(name).try_exists()? {
+            // devinfo lists every member, also those missing from a degraded mount
+            return Ok(std::fs::read_dir(fs.join("devinfo"))?.count() > 1);
+        }
+    }
+    Ok(false)
+}
+
 #[context("GPT workaround")]
 /// Workaround for /dev/gpt-auto-root
-pub fn gpt_workaround() -> Result<()> {
+pub fn gpt_workaround(sysroot: &Path) -> Result<()> {
     // https://github.com/systemd/systemd/issues/35017
-    let rootdev = stat("/dev/gpt-auto-root");
-
-    let rootdev = match rootdev {
-        Ok(r) => r,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+    let devnum = match stat("/dev/gpt-auto-root") {
+        Ok(r) => r.st_rdev,
+        // With root=, the device behind the mounted sysroot, as ostree-prepare-root does
+        Err(e) if e.kind() == ErrorKind::NotFound => stat(sysroot)?.st_dev,
         Err(e) => Err(e)?,
+    };
+    // An anonymous device, e.g. a btrfs subvolume or a network filesystem:
+    // take the block device the filesystem was mounted from, if any
+    let devnum = if major(devnum) == 0 {
+        let mounts = mountinfo::read_self()?;
+        let source = device_source(&mounts, sysroot).and_then(|s| stat(s).ok());
+        let Some(source) =
+            source.filter(|s| FileType::from_raw_mode(s.st_mode) == FileType::BlockDevice)
+        else {
+            return Ok(());
+        };
+        // Like systemd, find no disk for a filesystem on several devices
+        let devnum = format!("{}:{}", major(source.st_rdev), minor(source.st_rdev));
+        if on_several_devices(Path::new("/sys"), &devnum)? {
+            return Ok(());
+        }
+        source.st_rdev
+    } else {
+        devnum
     };
 
     // systemd-gpt-auto-generator takes the device named by volatile-root as it
@@ -654,7 +702,7 @@ pub fn gpt_workaround() -> Result<()> {
     // filesystem, and looks for the ESP and XBOOTLDR partitions on its disk.
     let device = originating_device(
         Path::new("/sys"),
-        &format!("{}:{}", major(rootdev.st_rdev), minor(rootdev.st_rdev)),
+        &format!("{}:{}", major(devnum), minor(devnum)),
     )?;
     let target = format!("/dev/block/{device}");
     // Handle the case where the symlink was already created before bootc
@@ -1141,6 +1189,62 @@ mod tests {
             std::os::unix::fs::symlink(slave, dir.join("slaves").join(slave.file_name().unwrap()))?;
         }
         Ok(dir)
+    }
+
+    #[test]
+    fn test_device_source() -> Result<()> {
+        let mounts = mountinfo::parse(
+            b"22 1 0:21 / / rw - overlay overlay rw
+31 1 0:35 /root /sysroot ro,relatime - btrfs /dev/mapper/luks-1 rw,subvol=/root
+32 1 0:40 / /mnt rw - ext4 /dev/vda3 rw
+33 31 0:41 / /sysroot rw - nfs host:/export rw
+",
+        )?;
+        let source = |mounts, t| device_source(mounts, Path::new(t));
+        assert_eq!(source(&mounts, "/mnt"), Some(Path::new("/dev/vda3")));
+        // The last mount on a path wins, and only a device node counts
+        assert_eq!(source(&mounts, "/sysroot"), None);
+        assert_eq!(source(&mounts, "/"), None);
+        assert_eq!(
+            source(&mounts[..2], "/sysroot"),
+            Some(Path::new("/dev/mapper/luks-1"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_on_several_devices() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let sysfs = tmp.path();
+        let vda3 = add_device(sysfs, "vda/vda3", "252:3")?;
+        let vdb1 = add_device(sysfs, "vdb/vdb1", "252:17")?;
+        add_device(sysfs, "vda/vda4", "252:4")?;
+        // `on` are the present members, `missing` the members a degraded mount lacks
+        let btrfs = |fsid: &str, on: &[&Path], missing: usize| -> Result<()> {
+            let fs = sysfs.join("fs/btrfs").join(fsid);
+            fs::create_dir_all(fs.join("devices"))?;
+            for (devid, dev) in on.iter().enumerate() {
+                let link = fs.join("devices").join(dev.file_name().unwrap());
+                std::os::unix::fs::symlink(dev, link)?;
+                fs::create_dir_all(fs.join("devinfo").join((devid + 1).to_string()))?;
+            }
+            for devid in on.len() + 1..=on.len() + missing {
+                fs::create_dir_all(fs.join("devinfo").join(devid.to_string()))?;
+            }
+            Ok(())
+        };
+        assert!(!on_several_devices(sysfs, "252:3")?, "no btrfs at all");
+        btrfs("one", &[&vda3], 0)?;
+        assert!(!on_several_devices(sysfs, "252:3")?, "btrfs on one device");
+        btrfs("two", &[&vdb1, &sysfs.join("devices/vda/vda4")], 0)?;
+        assert!(on_several_devices(sysfs, "252:17")?, "btrfs on two devices");
+        let vdc1 = add_device(sysfs, "vdc/vdc1", "252:33")?;
+        btrfs("degraded", &[&vdc1], 1)?;
+        assert!(
+            on_several_devices(sysfs, "252:33")?,
+            "degraded btrfs on two devices"
+        );
+        Ok(())
     }
 
     #[test]
