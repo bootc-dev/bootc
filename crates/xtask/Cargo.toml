@@ -28,6 +28,7 @@ xshell = { workspace = true }
 
 # Crate-specific dependencies
 cargo_metadata = "0.23"
+object = { version = "0.37", default-features = false, features = ["elf", "read_core", "std"] }
 # Parse source links without round-tripping Markdown through roff/HTML.
 pulldown-cmark = "0.13"
 rand = "0.10"
