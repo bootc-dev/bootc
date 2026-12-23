@@ -1001,6 +1001,28 @@ impl NonOstreeFixture {
         &self.destrepo
     }
 
+    /// Util method to push `layer` on top of the image, writing out the updated config
+    /// and replacing the index with a single reference to the new manifest.
+    fn push_layer(
+        &self,
+        mut manifest: oci_image::ImageManifest,
+        mut config: oci_image::ImageConfiguration,
+        layer: ocidir::Layer,
+        name: &str,
+        created: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        let ann: Option<HashMap<String, String>> = None;
+        self.src_oci
+            .push_layer_full(&mut manifest, &mut config, layer, ann, name, created);
+
+        let config = self.src_oci.write_config(config)?;
+        manifest.set_config(config);
+
+        self.src_oci
+            .replace_with_single_manifest(manifest, oci_image::Platform::default())?;
+        Ok(())
+    }
+
     #[context("Exporting container")]
     pub async fn export_container(&self) -> Result<(ImageReference, oci_image::Digest)> {
         let imgref = ImageReference {
@@ -1008,8 +1030,8 @@ impl NonOstreeFixture {
             name: self.path.join(Self::SRCOCI).to_string(),
         };
 
-        let mut config = ImageConfigurationBuilder::default().build().unwrap();
-        let mut manifest = self.src_oci.new_empty_manifest()?.build().unwrap();
+        let config = ImageConfigurationBuilder::default().build().unwrap();
+        let manifest = self.src_oci.new_empty_manifest()?.build().unwrap();
 
         let bw = self.src_oci.create_gzip_layer(None)?;
         let mut bw = tar::Builder::new(bw);
@@ -1028,8 +1050,16 @@ impl NonOstreeFixture {
                 p = parent;
             }
         }
+        // Also emit an explicit root entry at 0555, like /usr, which makes the checkout
+        // root itself non-writable. Most real images carry no root metadata at all, so
+        // the import synthesizes a 0755 dir.
+        dirs.insert(".".into());
         for d in &dirs {
-            let mode = if d.as_str() == "usr" { 0o555 } else { 0o755 };
+            let mode = if matches!(d.as_str(), "." | "usr") {
+                0o555
+            } else {
+                0o755
+            };
             FileDef {
                 uid: 0,
                 gid: 0,
@@ -1053,23 +1083,34 @@ impl NonOstreeFixture {
             .and_then(bootc_utils::try_deserialize_timestamp)
             .unwrap_or_default();
 
-        self.src_oci.push_layer_full(
-            &mut manifest,
-            &mut config,
-            new_layer,
-            None::<HashMap<String, String>>,
-            "root",
-            created,
-        );
-        let config = self.src_oci.write_config(config)?;
+        self.push_layer(manifest, config, new_layer, "root", created)?;
 
-        manifest.set_config(config);
-        self.src_oci
-            .replace_with_single_manifest(manifest, oci_image::Platform::default())?;
         let idx = self.src_oci.read_index()?;
         let descriptor = idx.manifests().first().unwrap();
 
         Ok((imgref, descriptor.digest().to_owned()))
+    }
+
+    /// Add a derived layer built from `defs` on top of the image exported by
+    /// [`Self::export_container`], like a `RUN` in a Dockerfile. Must be called
+    /// after it, since the manifest it wrote is replaced. Ancestor directories
+    /// not listed in `defs` are synthesized at the default 0755.
+    #[context("Pushing derived layer")]
+    pub fn push_derived_layer(&self, defs: &'static str) -> Result<()> {
+        let idx = self.src_oci.read_index()?;
+        let manifest: oci_image::ImageManifest = self
+            .src_oci
+            .read_json_blob(idx.manifests().first().unwrap())?;
+        let config: oci_image::ImageConfiguration =
+            self.src_oci.read_json_blob(manifest.config())?;
+        let bw = self.src_oci.create_gzip_layer(None)?;
+        let mut bw = tar::Builder::new(bw);
+        for def in FileDef::iter_from(defs) {
+            def?.append_tar(&mut bw)?;
+        }
+        let layer = bw.into_inner()?.complete()?;
+
+        self.push_layer(manifest, config, layer, "derived", Default::default())
     }
 
     /// Given the input image reference, import it into destrepo using the default

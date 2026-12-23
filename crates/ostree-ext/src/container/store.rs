@@ -147,23 +147,25 @@ use canon_json::CanonJsonSerialize;
 use cap_std_ext::cap_std;
 use cap_std_ext::cap_std::fs::{Dir, MetadataExt};
 
-use cap_std_ext::dirext::CapStdExtDirExt;
+use cap_std_ext::dirext::{CapStdExtDirExt, WalkConfiguration};
 use containers_image_proxy::ImageProxy;
 use flate2::Compression;
 use fn_error_context::context;
 use futures_util::TryFutureExt;
 use glib::prelude::*;
+use io_lifetimes::AsFd;
 use oci_spec::image::{
     self as oci_image, Arch, Descriptor, Digest, History, ImageConfiguration, ImageManifest,
 };
 use ocidir::oci_spec::distribution::Reference;
 use ostree::prelude::{Cast, FileEnumeratorExt, FileExt, ToVariant};
 use ostree::{DirMetaParsed, gio, glib};
-use rustix::fs::{Gid, Mode, OFlags, Uid};
+use rustix::fs::{AtFlags, Gid, Mode, OFlags, Uid};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::iter::FromIterator;
 use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
 use tokio::sync::mpsc::{Receiver, Sender};
 
 /// Configuration for the proxy.
@@ -667,6 +669,12 @@ fn apply_dirmeta(
     Ok(())
 }
 
+/// Flags to open a directory of a checkout for metadata access.
+/// A symlink as the final component fails the open rather than being followed.
+fn open_dir_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW
+}
+
 /// Copy the `/usr` directory mode and ownership to the root, like composefs-rs's
 /// `copy_root_metadata_from_usr`. OCI images don't reliably include root dir
 /// metadata, so layer root metadata (including an explicit `.` entry) is
@@ -687,8 +695,8 @@ fn normalize_root_dirmeta(root: &Dir, should_fchown: bool) -> Result<()> {
     let usr = root.symlink_metadata("usr").context("looking up /usr")?;
     anyhow::ensure!(usr.is_dir(), "image has no /usr directory");
     // `root` may be an `O_PATH` fd, on which fchmod/fchown fail with EBADF.
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let rootfd = rustix::fs::openat(root, ".", flags, Mode::empty()).context("opening root")?;
+    let rootfd =
+        rustix::fs::openat(root, ".", open_dir_flags(), Mode::empty()).context("opening root")?;
 
     let metadata = DirMetaParsed {
         uid: usr.uid(),
@@ -722,6 +730,124 @@ pub fn check_sigverify(
         )),
         _ => Ok(()),
     }
+}
+
+/// A directory widened by [`WidenedDirs::widen_checkout_dirs`], pinned by an
+/// open fd so we can restore it later.
+struct WidenedDir {
+    dir: rustix::fd::OwnedFd,
+    /// The original 12-bit mode of the directory.
+    mode: u32,
+}
+
+/// The physical directories of a union checkout which were given owner rwx
+/// bits so later checkouts can create entries in them, to be restored by
+/// [`WidenedDirs::restore`] before the merged tree is committed.
+///
+/// NOTE: Only to be used when we don't have `CAP_DAC_OVERRIDE`. With that
+/// capability, there's no need to widen the permissions of any directory.
+#[derive(Default)]
+struct WidenedDirs {
+    dirs: Vec<WidenedDir>,
+}
+
+impl WidenedDirs {
+    /// Give the owner rwx bits to the physical dirs of the checkout tree under `td`/`rootpath`
+    /// which don't have them, recording them in `self` so that [`Self::restore`]
+    /// can put back their original modes before the merged tree is committed.
+    ///
+    /// libostree applies a directory's committed mode as soon as its subtree is
+    /// checked out, so a layer carrying a non-writable directory (like `/usr` at
+    /// 0555) breaks the `mkdirat` of later checkouts in the union merge without
+    /// `CAP_DAC_OVERRIDE`. The read and execute/search bits are added too where missing.
+    /// Resolving a name via a directory requires its search bit, and the walk
+    /// stats, opens and enumerates the directories it descends into.
+    ///
+    /// The checkout root is widened through `td` (a temp dir) before being opened, since
+    /// resolving its own name via its directory descriptor requires the very bits
+    /// that may be missing.
+    #[context("Widening checkout dirs at {rootpath}")]
+    fn widen_checkout_dirs(
+        &mut self,
+        td: &cap_std_ext::cap_tempfile::TempDir,
+        rootpath: &str,
+    ) -> Result<()> {
+        let has_access = |mode: u32| mode & 0o700 == 0o700;
+        // Widen the root first if necessary, through `td` since stat'ing or opening it
+        // via itself needs the very bits that may be missing
+        let mode = td.symlink_metadata(rootpath)?.mode() & 0o7777;
+        if !has_access(mode) {
+            rustix::fs::chmodat(
+                td.as_fd(),
+                rootpath,
+                Mode::from_raw_mode(mode | 0o700),
+                AtFlags::empty(),
+            )?;
+            let dir = rustix::fs::openat(td.as_fd(), rootpath, open_dir_flags(), Mode::empty())?;
+            self.dirs.push(WidenedDir { dir, mode });
+            tracing::debug!("Widened root from {mode:#o}");
+        }
+
+        let root = td.open_dir(rootpath)?;
+
+        // Walk through root, widening directories where required.
+        root.walk(&WalkConfiguration::default(), |component| {
+            if !component.file_type.is_dir() {
+                return Ok(ControlFlow::Continue(()));
+            }
+
+            let mode = component.entry.metadata()?.mode() & 0o7777;
+
+            if has_access(mode) {
+                return Ok(ControlFlow::Continue(()));
+            }
+
+            rustix::fs::chmodat(
+                component.dir,
+                component.filename,
+                Mode::from_raw_mode(mode | 0o700),
+                AtFlags::empty(),
+            )?;
+            let dir = rustix::fs::openat(
+                component.dir,
+                component.filename,
+                open_dir_flags(),
+                Mode::empty(),
+            )?;
+            tracing::debug!("Widened {} from {mode:#o}", component.path.display());
+            self.dirs.push(WidenedDir { dir, mode });
+            Ok(ControlFlow::Continue(()))
+        })
+    }
+
+    /// Restore the original modes recorded by [`Self::widen_checkout_dirs`]. The merge
+    /// commit derives its directory metadata from the physical tree, so this must happen
+    /// before it is created.
+    ///
+    /// A directory which a later layer removed or replaced keeps the mode that layer
+    /// committed, since the fd follows the old inode.
+    ///
+    /// An original mode without the owner r/x bits (e.g. 0000) still blocks
+    /// an unprivileged importer. The tree scan which derives the merge commit
+    /// cannot walk the restored directory.
+    #[context("Restoring original modes for checkout dirs")]
+    fn restore(&self) -> Result<()> {
+        for d in &self.dirs {
+            rustix::fs::fchmod(&d.dir, Mode::from_raw_mode(d.mode))?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether this process has `CAP_DAC_OVERRIDE`. If so, the union checkouts
+/// succeed regardless of directory modes and the widening can be skipped
+/// entirely, so privileged imports never touch any modes (see
+/// [`WidenedDirs::widen_checkout_dirs`]).
+fn have_dac_override() -> Result<bool> {
+    let caps = rustix::thread::capabilities(None).context("capget")?;
+    Ok(caps
+        .effective
+        .contains(rustix::thread::CapabilitySet::DAC_OVERRIDE))
 }
 
 impl ImageImporter {
@@ -1450,6 +1576,10 @@ impl ImageImporter {
             process_whiteouts: false,
             ..Default::default()
         };
+
+        let mut widened_dirs = WidenedDirs::default();
+        let should_widen_dirs = !have_dac_override()?;
+
         if let Some(base) = base_commit.as_ref() {
             repo.checkout_at(
                 Some(&checkout_opts),
@@ -1459,6 +1589,12 @@ impl ImageImporter {
                 cancellable,
             )
             .context("Checking out base commit")?;
+
+            if should_widen_dirs {
+                widened_dirs
+                    .widen_checkout_dirs(&td, rootpath)
+                    .context("Widening directory modes after base checkout")?;
+            }
         }
 
         // Layer all subsequent commits
@@ -1474,9 +1610,19 @@ impl ImageImporter {
                 cancellable,
             )
             .with_context(|| format!("Checking out layer {commit}"))?;
+
+            if should_widen_dirs {
+                widened_dirs
+                    .widen_checkout_dirs(&td, rootpath)
+                    .with_context(|| format!("Widening directory modes after layer {commit}"))?;
+            }
         }
 
         let root_dir = td.open_dir(rootpath)?;
+
+        if should_widen_dirs {
+            widened_dirs.restore()?;
+        }
 
         let modifier =
             ostree::RepoCommitModifier::new(ostree::RepoCommitModifierFlags::empty(), None);

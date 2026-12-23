@@ -1765,6 +1765,81 @@ async fn test_non_ostree() -> Result<()> {
     Ok(())
 }
 
+/// Layer which adds a 0555 directory under `/usr` (itself 0555 in the base
+/// layer), like `RUN mkdir -m 0555 /usr/newdir`. Both directories must come
+/// out of the merge commit at 0555, not at the widened mode.
+const CONTENTS_DERIVED: &str = "\
+m 0 0 555
+d usr/newdir
+m 0 0 644
+r usr/newdir/newderivedfile derived-layer-file
+";
+
+/// Layer which adds a directory under the 0555 directory created by the
+/// previous derived layer, like `RUN mkdir /usr/newdir/subdir`. The mkdir
+/// only works because the importer widens the tree again after each
+/// checkout.
+const CONTENTS_DERIVED2: &str = "\
+m 0 0 755
+d usr/newdir/subdir
+m 0 0 644
+r usr/newdir/subdir/newderivedfile2 derived-layer-file-2
+";
+
+/// Import a three-layer image with `/` and `/usr` 0555, where the second layer
+/// adds a 0555 directory under `/usr` and the third adds one under that. The
+/// union checkout applies a layer's directory modes as soon as its subtree is
+/// checked out, so the importer must keep the tree writable while layering,
+/// then restore the widened directories to 0555 in the merge commit. Only a
+/// run without `CAP_DAC_OVERRIDE` (i.e. unprivileged user) makes the widening
+/// necessary.
+#[tokio::test]
+async fn test_import_multilayer() -> Result<()> {
+    if !check_skopeo() {
+        return Ok(());
+    }
+    let fixture = NonOstreeFixture::new_base()?;
+    let (imgref, _) = fixture.export_container().await?;
+    fixture.push_derived_layer(CONTENTS_DERIVED)?;
+    fixture.push_derived_layer(CONTENTS_DERIVED2)?;
+    let imp = fixture.must_import(&imgref).await?;
+    let root_mode = assert_root_dirmeta_matches_usr(fixture.destrepo(), &imp.merge_commit);
+    assert_eq!(root_mode, 0o555);
+    let merge_root = fixture
+        .destrepo()
+        .read_commit(&imp.merge_commit, gio::Cancellable::NONE)?
+        .0;
+    assert!(
+        merge_root
+            .resolve_relative_path("usr/newdir/newderivedfile")
+            .query_exists(gio::Cancellable::NONE)
+    );
+    assert!(
+        merge_root
+            .resolve_relative_path("usr/newdir/subdir/newderivedfile2")
+            .query_exists(gio::Cancellable::NONE)
+    );
+    // The derived layer committed usr/newdir at 0555, and the importer widened
+    // it while layering. The merge commit must have the mode restored, not the
+    // widened 0755.
+    let newdir = merge_root.resolve_relative_path("usr/newdir");
+    let newdir = newdir.downcast_ref::<ostree::RepoFile>().unwrap();
+    newdir.ensure_resolved()?;
+    let mode = newdir
+        .query_info(
+            "unix::mode",
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            gio::Cancellable::NONE,
+        )?
+        .attribute_uint32("unix::mode");
+    assert_eq!(
+        mode & 0o7777,
+        0o555,
+        "usr/newdir must keep the derived layer's mode in the merge commit"
+    );
+    Ok(())
+}
+
 /// Copy an OCI directory.
 async fn oci_clone(src: impl AsRef<Utf8Path>, dest: impl AsRef<Utf8Path>) -> Result<()> {
     let src = src.as_ref();
