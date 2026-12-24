@@ -169,7 +169,7 @@ check:
   test: nu booted/test-loader-entries-source.nu
 
 /test-43-switch-same-digest:
-  summary: Error on bootc switch to image with identical fs-verity digest
+  summary: Error on bootc switch to identical fs-verity digest; mutate-in-place updates origin
   duration: 10m
   test: nu booted/test-switch-same-digest.nu
 

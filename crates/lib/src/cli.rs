@@ -2089,11 +2089,19 @@ async fn switch_ostree(
 /// Implementation of the `bootc switch` CLI command.
 #[context("Switching")]
 async fn switch(opts: SwitchOpts) -> Result<()> {
-    // If we're doing an in-place mutation, we shortcut most of the rest of the work here
-    // TODO: what we really want here is Storage::detect_from_root() that also handles
-    // composefs. But for now this just assumes ostree.
+    // In-place mutation rewrites the deployment origin and does not fetch.
+    // A booted composefs system updates that deployment's state directory.
+    // Anything else, including Anaconda %post with no ostree= karg, keeps the
+    // ostree path that selects the newest deployment.
     if opts.mutate_in_place {
         let target = imgref_for_switch(&opts)?;
+        if let Some(cmdline) = crate::bootc_composefs::status::composefs_booted()? {
+            let storage = get_storage().await?;
+            let verity = cmdline.digest.as_ref();
+            crate::bootc_composefs::state::switch_origin(&storage, verity, &target)?;
+            println!("Updated {verity} to pull from {target}");
+            return Ok(());
+        }
         let deployid = {
             // Clone to pass into helper thread
             let target = target.clone();
