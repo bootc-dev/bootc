@@ -18,7 +18,7 @@ toml.workspace = true
 tracing.workspace = true
 fn-error-context.workspace = true
 linux-kernel-cmdline = { workspace = true }
-bootc-utils = { package = "bootc-internal-utils", path = "../utils", version = "1.17.5" }
+bootc-utils = { package = "bootc-internal-utils", path = "../utils", version = "1.17.8" }
 
 [dev-dependencies]
 tempfile.workspace = true
