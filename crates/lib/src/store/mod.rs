@@ -579,7 +579,12 @@ pub(crate) fn find_booted_from_esp(physical_root: &Dir) -> Result<String> {
         return Ok(esp.path());
     }
 
-    anyhow::bail!("ESP with uuid {device_uuid} not found")
+    // The first boot loader may be on another disk, such as another system's
+    // GRUB chainloading ours. Install puts our boot files on the root's disk,
+    // so look there, rather than probe disks that have nothing to do with us.
+    tracing::debug!("ESP {device_uuid} is not on the root's disks, searching the ESPs there...");
+    find_colocated_bootc_esp(&root_dev)
+        .with_context(|| format!("ESP with uuid {device_uuid} is not on the root's disks"))
 }
 
 impl BootedStorage {
