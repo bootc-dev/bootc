@@ -234,6 +234,16 @@ impl Device {
         })
     }
 
+    /// Find a child partition by its PARTUUID (case-insensitive).
+    pub fn find_partition_by_partuuid(&self, partuuid: &str) -> Option<&Device> {
+        self.children.as_ref()?.iter().find(|child| {
+            child
+                .partuuid
+                .as_ref()
+                .is_some_and(|u| u.eq_ignore_ascii_case(partuuid))
+        })
+    }
+
     /// Find a VFAT Extended Boot Loader Partition (XBOOTLDR) among children.
     ///
     /// Other filesystems are skipped: an XBOOTLDR partition holding UKIs and
@@ -898,6 +908,17 @@ mod test {
         let bios = dev.find_partition_of_bios_boot().unwrap();
         assert_eq!(bios.partn, Some(1));
         assert_eq!(bios.parttype.as_deref().unwrap(), BIOS_BOOT);
+        // Verify find_partition_by_partuuid works; EFI variables have uppercase UUIDs
+        for uuid in [
+            "3979e399-262f-4666-aabc-7ab5d3add2f0",
+            "3979E399-262F-4666-AABC-7AB5D3ADD2F0",
+        ] {
+            assert_eq!(dev.find_partition_by_partuuid(uuid).unwrap().partn, Some(1));
+        }
+        assert!(
+            dev.find_partition_by_partuuid("00000000-0000-0000-0000-000000000000")
+                .is_none()
+        );
     }
 
     /// Verify that without the udev database, partition type fields are null

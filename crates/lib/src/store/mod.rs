@@ -501,6 +501,51 @@ fn get_boot_dir_for_grub(physical_root: &Dir) -> Result<(Dir, Utf8PathBuf)> {
 
 const LOADER_DEVICE_PART_UUID: &str = "LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 
+/// Find our ESP on the root's own disk(s) without help from the boot loader:
+/// the only one there is, else the one with bootc owned entries
+#[context("Searching the root's disks for our ESP")]
+fn find_colocated_bootc_esp(root_dev: &bootc_blockdev::Device) -> Result<String> {
+    let all_esps = root_dev
+        .find_colocated_esps()?
+        .ok_or_else(|| anyhow::anyhow!("No ESP found"))?;
+
+    if all_esps.len() == 1 {
+        // If only one ESP, there's no ambiguity
+        return Ok(all_esps.first().unwrap().path());
+    }
+
+    for esp in all_esps {
+        let tmp_mount = mount_esp(&esp.path()).context("Mounting ESP")?;
+
+        // Check if we have bootc owned entries in loader/entries
+        let entries = tmp_mount
+            .fd
+            .open_dir_optional(TYPE1_ENT_PATH)
+            .context("Opening entries dir")?;
+
+        let Some(entries_dir) = entries else {
+            tracing::debug!("No entries found in ESP {}", esp.path());
+            continue;
+        };
+
+        for entry in entries_dir
+            .entries_utf8()
+            .context("Reading directory entries")?
+        {
+            let entry = entry?;
+
+            // We can be fairly sure we put our entries in this ESP
+            if entry.file_name()?.starts_with(BLS_ENTRY_FILE_PREFIX) {
+                return Ok(esp.path());
+            }
+        }
+
+        tracing::debug!("ESP {} not owned by us", esp.path());
+    }
+
+    anyhow::bail!("Failed to find bootc owned ESP")
+}
+
 /// Find the ESP from which the system was booted
 ///
 /// This is a better way to find the correct ESP than just searching
@@ -518,46 +563,7 @@ pub(crate) fn find_booted_from_esp(physical_root: &Dir) -> Result<String> {
         // doesn't fully support BLS spec
         Err(EfiError::MissingVar) => {
             tracing::debug!("Missing {LOADER_DEVICE_PART_UUID}, searching through all ESPs...");
-
-            let all_esps = root_dev
-                .find_colocated_esps()?
-                .ok_or_else(|| anyhow::anyhow!("No ESP found"))?;
-
-            if all_esps.len() == 1 {
-                // If only one ESP, there's no ambiguity
-                return Ok(all_esps.first().unwrap().path());
-            }
-
-            for esp in all_esps {
-                let tmp_mount = mount_esp(&esp.path()).context("Mounting ESP")?;
-
-                // Check if we have bootc owned entries in loader/entries
-                let entries = tmp_mount
-                    .fd
-                    .open_dir_optional(TYPE1_ENT_PATH)
-                    .context("Opening entries dir")?;
-
-                let Some(entries_dir) = entries else {
-                    tracing::debug!("No entries found in ESP {}", esp.path());
-                    continue;
-                };
-
-                for entry in entries_dir
-                    .entries_utf8()
-                    .context("Reading directory entries")?
-                {
-                    let entry = entry?;
-
-                    // We can be fairly sure we put our entries in this ESP
-                    if entry.file_name()?.starts_with(BLS_ENTRY_FILE_PREFIX) {
-                        return Ok(esp.path());
-                    }
-                }
-
-                tracing::debug!("ESP {} not owned by us", esp.path());
-            }
-
-            anyhow::bail!("Failed to find bootc owned ESP");
+            return find_colocated_bootc_esp(&root_dev);
         }
         Err(e) => {
             anyhow::bail!("Reading {LOADER_DEVICE_PART_UUID}: {e:?}")
@@ -566,21 +572,19 @@ pub(crate) fn find_booted_from_esp(physical_root: &Dir) -> Result<String> {
 
     tracing::debug!("Found {device_uuid} in {LOADER_DEVICE_PART_UUID}");
 
-    for root in all_roots {
-        let Some(children) = root.children else {
-            continue;
-        };
-
-        for child in children {
-            if child.partuuid.as_ref().is_some_and(|partuuid| {
-                *partuuid.to_ascii_lowercase() == device_uuid.to_ascii_lowercase()
-            }) {
-                return Ok(child.path());
-            }
-        }
+    if let Some(esp) = all_roots
+        .iter()
+        .find_map(|root| root.find_partition_by_partuuid(&device_uuid))
+    {
+        return Ok(esp.path());
     }
 
-    anyhow::bail!("ESP with uuid {device_uuid} not found")
+    // The first boot loader may be on another disk, such as another system's
+    // GRUB chainloading ours. Install puts our boot files on the root's disk,
+    // so look there, rather than probe disks that have nothing to do with us.
+    tracing::debug!("ESP {device_uuid} is not on the root's disks, searching the ESPs there...");
+    find_colocated_bootc_esp(&root_dev)
+        .with_context(|| format!("ESP with uuid {device_uuid} is not on the root's disks"))
 }
 
 impl BootedStorage {
