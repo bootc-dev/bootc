@@ -1378,6 +1378,7 @@ dependencies = [
  "owo-colors",
  "rustix",
  "serde",
+ "thiserror 2.0.21",
  "tracing",
 ]
 

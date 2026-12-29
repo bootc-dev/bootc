@@ -56,6 +56,96 @@ configuration files:
 1. **Before rebooting**: Injecting new configuration into the newly installed system
 2. **After rebooting**: Migrating configuration from the old system to the new system
 
+By default, the old host `/etc` is not migrated into the new deployment. The
+ostree-only `--merge-etc` option currently requires `--experimental`; it
+reconciles the old host `/etc` before the first reboot. The image
+is authoritative for the paths it provides: image-only paths remain, and where a
+path exists on both sides and differs, the image's entry is used. Existing paths
+the image does not provide are preserved as local modifications. Top-level
+`/etc/passwd`, `group`, `shadow`, and `gshadow` are merged by record: image-only
+records remain, host-only records are added, and same-name host records win;
+an image account file displaced by a merge is represented in the audit report
+by its SHA-256 digest; no account sidecar is created in `/etc`. The image's
+original account file remains available in the deployment's `/usr/etc`. Matching
+`passwd` names must have equal UID/GID and matching `group` names equal GID;
+otherwise the merge fails. Shared directories that receive carried additions
+use host metadata; untouched shared directories keep image metadata.
+
+Before installation proceeds, the reconciliation plan is printed for acceptance:
+the paths the image will overwrite and the existing paths preserved as local
+modifications, with the full plan recorded in the audit report. Press enter to
+continue or press Ctrl-D to cancel; interrupting the process (Ctrl-C) aborts
+without writing the audit report. `--acknowledge-destructive` bypasses the prompt;
+a non-interactive invocation without it fails instead of proceeding silently.
+Include any required changes to image-provided configuration in the image itself.
+Image-provided paths always follow the image, including on later upgrades;
+preserved paths persist like any local `/etc` change, and a later image that
+starts shipping a preserved path does not reclaim it.
+
+The immutable source image includes both its root `/etc` and `/usr/etc` trees:
+`/usr/etc` wins overlapping leaves and supplies metadata for shared directories,
+while root `/etc` supplies fallback paths missing from `/usr/etc`. Preflight does not
+use the installer's runtime `/etc`. A host `/etc/fstab` is kept as machine-local
+state, even when the image ships an fstab, so entries such as data mounts continue
+to work; a fresh bootc system's fstab is not installed over the host copy. When root
+SSH keys are configured, a host-only
+`/etc/tmpfiles.d/bootc-root-ssh.conf` is superseded by the install-generated snippet
+and recorded in the audit report. If the image ships that path, normal
+image-authoritative reconciliation applies. This option requires alongside mode
+and cannot be used with `--source-imgref`, because its exact image tree is
+unavailable for preflight.
+
+`--merge-etc-report` writes a versioned JSON audit report with the outcome, phase,
+reconciliation state, stable status and conflict codes, source image manifest digest
+(`source_digest`), and categorized path/action records. Schema version 5 separates
+intended actions in `plan` from successfully applied actions in `completed`; paths
+the image overwrites appear only in the plan, and completed actions remain empty
+unless reconciliation commits. The account-file merge entries include only the
+image-side `image_sha256`, never account contents. Host-only entries superseded by
+install-generated configuration are informational plan entries and never appear in
+`completed`; host directory metadata updates appear in both when reconciliation
+commits.
+Apply failures also include a terse `failure_summary` describing the boot and
+rollback state. `reconciliation_state` is
+`not_started`, `committed`, `rolled_back`, or `rollback_incomplete`. The report
+excludes file contents, account records, host-file hashes, symlink targets, and raw
+error messages; `image_sha256` is the digest of the displaced image account file
+only. Preflight conflicts include safe paths and codes when known; other failures
+remain generic. Image `/usr/lib/passwd` and `/usr/lib/group` databases are
+validated only when effective `nsswitch.conf` enables the corresponding `altfiles`
+source and are never copied into `/etc`. Malformed or oversized active databases
+use `altfiles_account_conflict` and identify `/usr/lib/passwd` or `/usr/lib/group`;
+`account_conflict` identifies errors in the `/etc` account files. The report is
+diagnostic, not a recovery journal.
+
+Audit paths must be UTF-8 and cannot contain control characters. An `/etc` path
+with either property that must be included in the report currently causes the merge
+to fail before installation; this is a known limitation.
+
+The default path is unique beneath `var/lib/bootc/install-merge-etc/` and includes
+a UTC timestamp and source digest. `--merge-etc-report PATH` overrides it; PATH must
+be relative beneath `var/`, cannot contain `..` or control characters, and different
+existing reports are never overwritten. Reports are not pruned. Preflight failures
+use the existing target's `/var`; successful reports use the physical stateroot's
+`/var`. Later failures prefer that stateroot, then the deployment root, and otherwise
+fall back to the target root. The stdout summary prints the relative report path and
+its `scope`. Failure to publish an explicitly requested report is fatal; failure to
+publish a default report is a warning. A success-report publication error can occur
+after the deployment is already applied.
+
+The apply step syncs regular-file data and metadata before publication and syncs
+the containing directory after namespace changes. This is not a crash-atomic
+multi-path transaction: a power loss can leave hidden `.bootc-etc-*` staging or
+undo entries in the deployment's `/etc` (symlink metadata cannot be synced via a
+file descriptor). After interruption, back up the affected `/etc` and inspect
+the report and each artifact alongside its visible path. A `.stage.*` entry can
+be a staged output awaiting publication or a displaced entry retained for
+rollback; `.directory.*` is a temporary directory. Account-file originals are
+not stored as `/etc` sidecars. Do not broadly delete `.bootc-etc-*`
+entries. Remove one only after confirming it is redundant or empty and preserving
+any displaced data; if its role is ambiguous, leave it in place and seek help
+before retrying or cleaning up.
+
 ### Before reboot: Injecting new configuration
 
 If you need to inject new configuration files (such as custom `/etc/fstab` entries,
@@ -108,9 +198,9 @@ After rebooting into the new bootc system, the previous root filesystem data
 is accessible at `/sysroot` (the "physical root"). This allows you to migrate
 data from the old system to the new one.
 
-**Important:** Any configuration data from `/etc` that you want to use in the
-new system must be **manually copied** from `/sysroot/etc` to `/etc` after
-rebooting. There is currently no automated mechanism for migrating this data.
+With the default installation behavior, configuration data from the old `/etc`
+remains at `/sysroot/etc` and is not applied to the new system. Copy or merge any
+needed configuration manually after reboot, unless `--merge-etc` was used.
 
 For example, to migrate configuration after rebooting:
 
@@ -131,8 +221,8 @@ vipw  # Carefully review and merge users from /sysroot/etc/passwd
 ```
 
 This applies to network configurations, user accounts, application settings,
-and other system configuration stored in `/etc`. Review files in `/sysroot/etc`
-and manually copy or merge what you need into `/etc`.
+and other system configuration stored in `/etc` when `--merge-etc` was not used.
+Review files in `/sysroot/etc` and manually copy or merge what you need into `/etc`.
 
 **Note:** A generated `/etc/resolv.conf` should not normally be copied or
 edited directly. It may be a dangling symlink after reboot or contain only a
@@ -279,6 +369,14 @@ of migrating the fstab entries. See the "Injecting kernel arguments" section abo
 **--preserve-var-skip**=*PATH*
 
     Relative paths below `/var` to leave out while preserving `/var`. Requires `--preserve-var`
+
+**--merge-etc**
+
+    Experimental. Requires `--experimental`; reconcile package-mode host `/etc` with the image before first boot. The image is authoritative for paths it provides; existing paths it does not provide are preserved as local modifications. Account files merge by record. The plan is shown for acceptance before changes; bypass the prompt with `--acknowledge-destructive`. Requires OSTree and `--replace=alongside`; does not support `--source-imgref`
+
+**--merge-etc-report**=*PATH*
+
+    Write a machine-readable audit report for `--merge-etc`
 
 <!-- END GENERATED OPTIONS -->
 

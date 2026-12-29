@@ -354,6 +354,58 @@ test-tmt-package-mode-dry-run:
     grep -Fq -- "--exclude='/podman-build-secret-*'" <<< "$output"
     grep -Fq 'trap cleanup EXIT' <<< "$output"
 
+
+# The VM cannot share controller Podman storage, so transfer the local OCI
+# archive through TMT's workdir sync and run the package-mode merge-etc plan.
+[group('core')]
+test-tmt-package-mode-merge-etc:
+    #!/bin/bash
+    set -euo pipefail
+    source_tree=$(git rev-parse --show-toplevel)
+    test_tree=
+    cleanup() {
+        local status=$?
+        trap - EXIT
+        if [[ -n "$archive_dir" ]]; then
+            rm -rf -- "$archive_dir" || true
+        fi
+        if [[ -n "$test_tree" ]]; then
+            rm -rf -- "$test_tree" || true
+        fi
+        exit "$status"
+    }
+    trap cleanup EXIT
+    just {{_forward_settings}} variant=ostree build
+    if [[ "{{base_img}}" != localhost/bootc ]]; then
+        podman tag {{base_img}} localhost/bootc
+    fi
+
+    # TMT copies the whole git root during fmf discovery. Use a small
+    # snapshot so ignored build outputs and local worktrees are never copied.
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    test_tree=$(mktemp -d -- "${TMPDIR:-/tmp}/bootc-tmt-package-mode-merge-etc.XXXXXX")
+    rsync -a --delete \
+        --exclude='/.git' \
+        --exclude='/target' \
+        --exclude='/.worktrees' \
+        --exclude='/podman-build-secret-*' \
+        --exclude='.package-mode-local.*' \
+        "$source_tree/" "$test_tree/"
+    git -C "$test_tree" init -q
+    archive_dir=$(mktemp -d -- "$test_tree/tmt/plans/.package-mode-local.XXXXXX")
+    archive_path="$archive_dir/bootc.oci"
+    archive_relative="${archive_dir#"$test_tree/"}/bootc.oci"
+    podman save --format oci-archive --output "$archive_path" localhost/bootc
+    tmt \
+        --root "$test_tree" \
+        --context=running_env=packit \
+        --context=package_source=local \
+        --context="test_disk_image=${test_disk_image:-centos-stream-10}" \
+        run --environment "PACKAGE_MODE_IMAGE_ARCHIVE=$archive_relative" \
+        plans --name '^/tmt/plans/package-mode-merge-etc$'
+
 # Split out from `test-container` because, unlike the container integration tests,
 # unit tests don't depend on variant/filesystem/bootloader/boot_type/seal_state, so
 # CI runs this once per OS (in the `package` job) instead of once per test-integration
