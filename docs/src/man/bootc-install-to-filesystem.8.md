@@ -95,6 +95,10 @@ is currently expected to be empty by default.
 
     Perform configuration changes suitable for a "generic" disk image. At the moment:
 
+**--skip-firmware**
+
+    Install the bootloader, but do not change firmware boot variables
+
 **--bound-images**=*BOUND_IMAGES*
 
     How should logically bound images be retrieved
