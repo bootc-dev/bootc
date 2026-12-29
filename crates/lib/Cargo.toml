@@ -58,6 +58,7 @@ tokio-util = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 xshell = { workspace = true, optional = true }
+zlink = { workspace = true }
 
 # Crate-specific dependencies
 anstyle = "1.0.6"

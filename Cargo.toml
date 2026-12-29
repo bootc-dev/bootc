@@ -83,6 +83,8 @@ tracing-journald = "0.3.1"
 uzers = "0.12"
 linux-kernel-cmdline = { version = "0.1.1", features = ["serde"] }
 xshell = "0.2.6"
+# Keep the version in sync with composefs-ctl, which also uses it
+zlink = { version = "0.8", default-features = false, features = ["tokio", "service", "tracing"] }
 
 # To develop against a local composefs-rs checkout, add a [patch] section at the end of this file:
 # [patch.crates-io]
@@ -115,8 +117,9 @@ bins = ["skopeo", "podman", "ostree", "zstd", "setpriv", "systemctl", "chcon"]
 [workspace.lints.rust]
 # Require an extra opt-in for unsafe
 unsafe_code = "deny"
-# Absolutely must handle errors
-unused_must_use = "forbid"
+# Absolutely must handle errors. This is "deny" and not "forbid" because the
+# code that zlink's derive macros generate has `#[allow(unused)]`.
+unused_must_use = "deny"
 missing_docs = "allow"
 missing_debug_implementations = "deny"
 # Feel free to comment this one out locally during development of a patch.

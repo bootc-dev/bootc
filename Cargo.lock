@@ -427,6 +427,7 @@ dependencies = [
  "unicode-width",
  "uuid",
  "xshell",
+ "zlink",
 ]
 
 [[package]]
