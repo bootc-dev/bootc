@@ -1,0 +1,90 @@
+{
+ "blockdevices": [
+  {
+   "children": [
+    {
+     "fstype": "vfat",
+     "name": "loop0p1",
+     "partn": 1,
+     "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+     "partuuid": "11111111-2222-3333-4444-555555555555",
+     "path": "/dev/loop0p1",
+     "size": 2147483648
+    },
+    {
+     "fstype": "ext4",
+     "name": "loop0p2",
+     "partn": 2,
+     "parttype": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+     "partuuid": "22222222-3333-4444-5555-666666666666",
+     "path": "/dev/loop0p2",
+     "size": 30064771072
+    }
+   ],
+   "name": "loop0",
+   "path": "/dev/loop0",
+   "pttype": "gpt",
+   "size": 32212254720
+  },
+  {
+   "children": [
+    {
+     "fstype": "vfat",
+     "name": "sda1",
+     "partn": 1,
+     "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+     "partuuid": "646b5a27-5cf0-49d8-94d1-e594db642a72",
+     "path": "/dev/sda1",
+     "size": 104857600
+    },
+    {
+     "fstype": null,
+     "name": "sda2",
+     "partn": 2,
+     "parttype": "e3c9e316-0b5c-4db8-817d-f92df00215ae",
+     "partuuid": "33333333-4444-5555-6666-777777777777",
+     "path": "/dev/sda2",
+     "size": 16777216
+    },
+    {
+     "fstype": "ntfs",
+     "name": "sda3",
+     "partn": 3,
+     "parttype": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+     "partuuid": "44444444-5555-6666-7777-888888888888",
+     "path": "/dev/sda3",
+     "size": 511705694208
+    }
+   ],
+   "name": "sda",
+   "path": "/dev/sda",
+   "pttype": "gpt",
+   "size": 512110190592
+  },
+  {
+   "children": [
+    {
+     "children": [
+      {
+       "fstype": "vfat",
+       "name": "md126p1",
+       "partn": 1,
+       "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+       "partuuid": "55555555-6666-7777-8888-999999999999",
+       "path": "/dev/md126p1",
+       "size": 104857600
+      }
+     ],
+     "name": "md126",
+     "path": "/dev/md126",
+     "pttype": "gpt",
+     "size": 512000000000
+    }
+   ],
+   "name": "nvme0n1",
+   "path": "/dev/nvme0n1",
+   "pttype": "gpt",
+   "size": 512110190592
+  }
+ ]
+}
