@@ -18,7 +18,7 @@ jobs:
     - run: |
         # Publish crates if their current version is not already on crates.io.
         # Order matters: dependencies must be published first.
-        CRATES="utils mount blockdev"
+        CRATES="fstab utils mount blockdev"
 
         for dir in $CRATES; do
           manifest="crates/$dir/Cargo.toml"

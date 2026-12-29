@@ -110,6 +110,7 @@ The following rustdoc documentation is generated from the source code with
 
 - [bootc-internal-utils](internals/bootc_internal_utils/index.html) - Internal utilities
 - [bootc-internal-blockdev](internals/bootc_internal_blockdev/index.html) - Block device handling
+- [bootc-internal-fstab](internals/bootc_internal_fstab/index.html) - fstab(5) reader
 - [bootc-sysusers](internals/bootc_sysusers/index.html) - systemd-sysusers implementation
 - [bootc-tmpfiles](internals/bootc_tmpfiles/index.html) - systemd-tmpfiles implementation
 

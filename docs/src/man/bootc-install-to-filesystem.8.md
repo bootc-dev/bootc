@@ -16,6 +16,34 @@ necessary platform partitions (such as the EFI system partition) are
 prepared and mounted by an external tool or script. The root filesystem
 is currently expected to be empty by default.
 
+With `--defer-var`, the deployment's state directory for `/var`
+(`ostree/deploy/STATEROOT/var`, or `state/os/default/var` with composefs) is not
+seeded from the image's `/var`, and the installed system starts with an empty
+`/var` for the caller to fill, for example on a separate filesystem. Before the
+first deployment, bootc sets the extended attribute `user.bootc.defer-var` on
+that directory, so the root filesystem must support user extended attributes.
+The attribute keeps bootc's composefs backend from seeding the directory, and
+stays as a record that `/var` was deferred. libostree seeds it only while it is
+empty, on every deployment, so on ostree bootc also writes libostree's
+`.ostree-selabeled` stamp there, which libostree otherwise writes itself on the
+first deployment.
+Having a completely empty `/var` is supported by bootc, but may have some
+operating system level caveats. For example, on composefs `/var` is already
+visible in the initramfs, before the SELinux policy is loaded, and directories
+created there then (such as `/var/lib`, for `/var/lib/nfs/rpc_pipefs`) are
+unlabeled, which can keep a mount below them from working. Filling `/var`, or
+the filesystems mounted there, before the first boot avoids these.
+On composefs, the attribute also tells setup-root that `/var` is the caller's:
+when the deployment's `/etc/fstab` has a mount entry for `/var`, it doesn't
+bind-mount the state directory over it (see **bootc-setup-root-conf**(5)),
+except on a sealed image (a UKI or Android boot image with fs-verity
+enforced), where the image's setup-root configuration decides alone.
+Switching or rolling back to an image whose initramfs predates this
+hides that `/var` behind the empty state directory.
+`--defer-var` is an error over an existing ostree system or with
+`--replace=alongside`. Tools can tell whether a bootc binary supports it by
+looking for `defer-var` in the `Features:` list of `bootc --version`.
+
 # OPTIONS
 
 <!-- BEGIN GENERATED OPTIONS -->
@@ -32,6 +60,10 @@ is currently expected to be empty by default.
 **--boot-mount-spec**=*BOOT_MOUNT_SPEC*
 
     Mount specification for the /boot filesystem
+
+**--defer-var**
+
+    Do not seed the deployment's state directory with the image's /var
 
 **--replace**=*REPLACE*
 

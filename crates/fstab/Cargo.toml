@@ -1,0 +1,12 @@
+[package]
+description = "Internal implementation component of bootc; do not use"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+name = "bootc-internal-fstab"
+repository = "https://github.com/bootc-dev/bootc"
+version = "1.17.7"
+
+[dependencies]
+
+[lints]
+workspace = true

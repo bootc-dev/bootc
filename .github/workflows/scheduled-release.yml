@@ -64,6 +64,7 @@ jobs:
           cargo set-version --manifest-path crates/utils/Cargo.toml --package bootc-internal-utils "$VERSION"
           cargo set-version --manifest-path crates/mount/Cargo.toml --package bootc-internal-mount "$VERSION"
           cargo set-version --manifest-path crates/blockdev/Cargo.toml --package bootc-internal-blockdev "$VERSION"
+          cargo set-version --manifest-path crates/fstab/Cargo.toml --package bootc-internal-fstab "$VERSION"
 
           echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
 

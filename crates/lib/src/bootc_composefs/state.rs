@@ -29,6 +29,7 @@ use crate::bootc_composefs::boot::BootType;
 use crate::bootc_composefs::status::{
     ComposefsCmdline, StagedDeployment, get_sorted_type1_boot_entries,
 };
+use crate::install::defer_var;
 use crate::parsers::bls_config::{BLSConfigType, EFIKey};
 use crate::store::{BootedComposefs, Storage};
 use crate::{
@@ -248,7 +249,8 @@ fn origin_container_ref(imgref: &ImageReference) -> Result<String> {
 /// * `deployment_id`     - Unique SHA512 hash identifier for this deployment
 /// * `source_imgref`     - Container image reference used to obtain this image
 /// * `target_imgref`     - Optional reference for subsequent updates
-/// * `initialize_var`    - Whether to populate the shared `/var` from the image
+/// * `initialize_var`    - Whether to populate the shared `/var` from the image,
+///                         unless `install --defer-var` marked it
 /// * `boot_type`         - Boot artifact type (`Bls`, `Uki`, or `Aboot`)
 /// * `boot_digest`       - Optional boot digest for verification
 /// * `manifest_digest`   - OCI manifest content digest, stored in the origin file so the
@@ -289,6 +291,11 @@ pub(crate) async fn write_composefs_state(
     )
     .context("Failed to create symlink for /var")?;
 
+    let initialize_var = initialize_var
+        && !defer_var::is_marked(
+            &Dir::open_ambient_dir(&actual_var_path, ambient_authority())
+                .with_context(|| format!("Opening {actual_var_path}"))?,
+        )?;
     initialize_state(
         &root_path,
         &deployment_id.to_hex(),

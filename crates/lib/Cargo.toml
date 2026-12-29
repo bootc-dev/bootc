@@ -21,6 +21,7 @@ bootc-mount = { package = "bootc-internal-mount", path = "../mount", version = "
 bootc-sysusers = { path = "../sysusers" }
 bootc-tmpfiles = { path = "../tmpfiles" }
 bootc-utils = { package = "bootc-internal-utils", path = "../utils", version = "1.17.7" }
+bootc-fstab = { package = "bootc-internal-fstab", path = "../fstab", version = "1.17.7" }
 ostree-ext = { path = "../ostree-ext", features = ["bootc"] }
 etc-merge = { path = "../etc-merge" }
 bootc-initramfs-setup = { path = "../initramfs" }

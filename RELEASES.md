@@ -42,7 +42,7 @@ Releases are fully automated using GitHub Actions workflows.
 
 **What happens:**
 1. Automated workflow bumps version in `crates/lib/Cargo.toml`
-2. Internal crate versions updated to match (`bootc-internal-utils`, `bootc-internal-mount`, `bootc-internal-blockdev`)
+2. Internal crate versions updated to match (`bootc-internal-utils`, `bootc-internal-mount`, `bootc-internal-blockdev`, `bootc-internal-fstab`)
 3. Changes committed with GPG signature
 4. Pull request created with `release` label
 5. PR includes checklist for maintainers to review

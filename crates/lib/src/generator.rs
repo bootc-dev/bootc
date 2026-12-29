@@ -1,6 +1,7 @@
-use std::io::BufRead;
+use std::io::Read as _;
 
 use anyhow::{Context, Result};
+use bootc_fstab::Fstab;
 use camino::{Utf8Path, Utf8PathBuf};
 use cap_std::fs::Dir;
 use cap_std_ext::{cap_std, dirext::CapStdExtDirExt};
@@ -35,40 +36,26 @@ pub(crate) fn fstab_generator_impl(root: &Dir, unit_dir: &Dir) -> Result<bool> {
         return Ok(false);
     }
 
-    if let Some(fd) = root
+    let Some(mut fd) = root
         .open_optional("etc/fstab")
         .context("Opening /etc/fstab")?
-        .map(std::io::BufReader::new)
-    {
-        let mut from_anaconda = false;
-        let mut root_is_readonly = false;
-        for line in fd.lines() {
-            let line = line.context("Reading /etc/fstab")?;
-            if line.contains(BOOTC_EDITED_STAMP) {
-                // We're done
-                return Ok(false);
-            }
-            if line.contains(FSTAB_ANACONDA_STAMP) {
-                from_anaconda = true;
-            }
-            let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
-            if !line.trim_start().starts_with('#')
-                && fields.get(1) == Some(&"/")
-                && fields
-                    .get(3)
-                    .is_some_and(|options| options.split(',').any(|option| option == "ro"))
-            {
-                root_is_readonly = true;
-            }
-        }
-        if !from_anaconda || root_is_readonly {
-            return Ok(false);
-        }
-        tracing::debug!("/etc/fstab from anaconda: {from_anaconda}");
-        if from_anaconda {
-            generate_fstab_editor(unit_dir)?;
-            return Ok(true);
-        }
+    else {
+        return Ok(false);
+    };
+    let mut contents = Vec::new();
+    fd.read_to_end(&mut contents)
+        .context("Reading /etc/fstab")?;
+    let fstab = Fstab::parse(&contents);
+    if fstab.comments().any(|c| c.contains(BOOTC_EDITED_STAMP)) {
+        // We're done
+        return Ok(false);
+    }
+    let from_anaconda = fstab.comments().any(|c| c.contains(FSTAB_ANACONDA_STAMP));
+    tracing::debug!("/etc/fstab from anaconda: {from_anaconda}");
+    let root_is_readonly = fstab.find_mount("/").is_some_and(|e| e.has_option("ro"));
+    if from_anaconda && !root_is_readonly {
+        generate_fstab_editor(unit_dir)?;
+        return Ok(true);
     }
     Ok(false)
 }
@@ -650,6 +637,21 @@ UUID=715be2b7-c458-49f2-acec-b2fdb53d9089 / xfs defaults,ro 0 0
             assert!(!updated);
             assert_eq!(unit_dir.entries()?.count(), 0);
 
+            Ok(())
+        }
+
+        #[test]
+        fn test_generator_fstab_not_utf8() -> Result<()> {
+            // A line that isn't UTF-8 is skipped; the rest still counts
+            let tempdir = fixture()?;
+            let unit_dir = &tempdir.open_dir("run/systemd/system")?;
+            tempdir.atomic_write(OSTREE_BOOTED, "ostree booted")?;
+            tempdir.atomic_write(
+                "etc/fstab",
+                b"# Created by anaconda\n# caf\xe9\nUUID=r / xfs defaults 0 0\n",
+            )?;
+            assert!(fstab_generator_impl(&tempdir, unit_dir)?);
+            assert_eq!(unit_dir.entries()?.count(), 2);
             Ok(())
         }
 
