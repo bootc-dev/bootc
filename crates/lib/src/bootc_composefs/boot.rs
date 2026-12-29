@@ -544,6 +544,28 @@ pub fn type1_entry_conf_file_name(
     format!("{BLS_ENTRY_FILE_PREFIX}{os_id_safe}-{version}-{priority}.conf")
 }
 
+/// Version used in the file name of an entry whose os-release has no version.
+const FILENAME_VERSION_UNKNOWN: &str = "0";
+
+/// Generate the file name for `entry`, see [`type1_entry_conf_file_name`].
+///
+/// If `entry` has no real version (see [`BLSConfig::version_is_digest`]),
+/// [`FILENAME_VERSION_UNKNOWN`] is used in the name in place of the digest.
+/// Grub orders entries by file name, and the version comes before the
+/// priority there. A digest differs on every deployment, so it would decide
+/// the order between two deployments at random instead of the priority.
+pub(crate) fn type1_entry_conf_file_name_for(
+    os_id: &str,
+    entry: &BLSConfig,
+    priority: &str,
+) -> String {
+    if entry.version_is_digest() {
+        type1_entry_conf_file_name(os_id, FILENAME_VERSION_UNKNOWN, priority)
+    } else {
+        type1_entry_conf_file_name(os_id, entry.version(), priority)
+    }
+}
+
 /// Generate sort key for the primary (new/upgraded) boot entry.
 /// Format: bootc-{id}-0
 /// Systemd-boot sorts ascending by sort-key, so "0" comes first.
@@ -1817,14 +1839,14 @@ fn write_type1_entries(
 
     entries_dir
         .atomic_write(
-            type1_entry_conf_file_name(os_id, &entry.version(), FILENAME_PRIORITY_PRIMARY),
+            type1_entry_conf_file_name_for(os_id, entry, FILENAME_PRIORITY_PRIMARY),
             entry.to_string().as_bytes(),
         )
         .context("Writing conf file")?;
 
     if let Some(booted_bls) = booted_bls {
         entries_dir.atomic_write(
-            type1_entry_conf_file_name(os_id, &booted_bls.version(), FILENAME_PRIORITY_SECONDARY),
+            type1_entry_conf_file_name_for(os_id, &booted_bls, FILENAME_PRIORITY_SECONDARY),
             booted_bls.to_string().as_bytes(),
         )?;
     }
