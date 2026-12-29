@@ -54,6 +54,7 @@ the ostree and composefs backends. `BOOTC_BACKEND` is `ostree` or
 | composefs repository garbage collection | `36e7cf2a07eb467c83dc7a4235368603` |
 | composefs repository initialization | `cb49778835514222800783b7a1ab9d53` |
 | Pulling an image into composefs | `34c619bab9ff476cbb620b12adf4b8c9` |
+| Initializing a `/var` filesystem from the image | `a3dbd7d2ce1341feb6f6003a98eb6657` |
 
 ## Changes from earlier releases
 

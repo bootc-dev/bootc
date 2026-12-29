@@ -16,6 +16,65 @@ necessary platform partitions (such as the EFI system partition) are
 prepared and mounted by an external tool or script. The root filesystem
 is currently expected to be empty by default.
 
+To use separate filesystems for `/var` or its subdirectories, mount them beneath
+*ROOT_PATH* before invoking this command, and pass `--initialize-var-mounts`.
+On a fresh installation, bootc then initializes each empty mounted filesystem
+with its part of the image's `/var`, as it will be mounted at boot: content
+below a nested mount goes to the nested filesystem only. Without that option,
+such filesystems are left alone. Either way, the image's `/var` is also still
+copied into the deployment's state directory (`ostree/deploy/STATEROOT/var`,
+or `state/os/default/var` on composefs), where these mounts hide it at boot.
+`--initialize-var-mounts` is an error over an existing ostree system or with
+`--replace=alongside`. To carry the `/var` of an existing system over
+instead, see the experimental `--preserve-var` of
+**bootc-install-to-existing-root**(8).
+
+On the composefs backend, a filesystem mounted on `/var` itself is initialized
+but by default not used: the initramfs bind-mounts the state directory over
+`/var`, so the system runs on that copy and the filesystem stays hidden. An
+image can set `mount = "none"` in the `[var]` section of
+`/usr/lib/composefs/setup-root-conf.toml` (see **bootc-setup-root-conf**(5)) so
+that the `/etc/fstab` entry for `/var` is used instead; that applies to every
+system installed from the image, not per installation. Filesystems mounted
+below `/var`, such as `/var/log`, work on both backends.
+
+Empty `lost+found` directories and directories needed to reach nested
+mountpoints do not prevent initialization. Mountpoints in or directly below a
+filesystem being initialized must resolve to directories in the image, not
+symlinks. A mount for which the image has no content is left empty.
+Filesystems that bootc initializes or leaves empty are synced, and SELinux
+labeled when SELinux is enabled. Paths the policy labels `<<none>>`, such as
+those below `/var/tmp`, keep the label they were copied with, or get their
+directory's if they have none: on ostree that is the label of the file in the
+deployment checkout, on composefs usually the directory's. Unlike the root
+filesystem, they are not remounted read-only. Symbolic links, ownership,
+permissions, and extended attributes are preserved. Hardlinks are kept within
+a filesystem where the image records them: a composefs image does, while an
+ostree commit stores identical files once and doesn't record hardlinks, so on
+ostree every file is copied on its own, as libostree does when it seeds
+`/var`. Hardlinks that would span filesystems become separate files.
+
+A mounted filesystem that already contains data is left alone, without merging
+image contents into it, and bootc says so. Empty filesystems above or below it
+are still initialized, without the content that belongs to it. If copying into
+a filesystem fails, the installation fails, and that filesystem may be left
+partly filled; if it is no longer empty, bootc will not initialize it again on
+its own. The filesystems initialized before the failure are still labeled and
+synced. A filesystem that is still empty, because the image has nothing for
+it, counts as not initialized: a later run copies the image's empty directory
+again, which resets the owner, mode and SELinux label of its root. Both are
+also logged to the journal when it is available, with
+`MESSAGE_ID=a3dbd7d2ce1341feb6f6003a98eb6657` and the fields
+`BOOTC_VAR_MOUNT` (the mountpoint) and `BOOTC_VAR_SOURCE` (the filesystem's
+source); see **bootc-journal**(7). This does not change
+upgrade semantics: subsequent image updates do not update `/var`. The caller
+remains responsible for configuring `/etc/fstab` or mount units so the
+filesystems are mounted at the same locations on subsequent boots.
+
+Tools can tell whether a bootc binary supports `--initialize-var-mounts` by
+looking for `initialize-var-mounts` in the `Features:` list of
+`bootc --version`.
+
 # OPTIONS
 
 <!-- BEGIN GENERATED OPTIONS -->
@@ -32,6 +91,10 @@ is currently expected to be empty by default.
 **--boot-mount-spec**=*BOOT_MOUNT_SPEC*
 
     Mount specification for the /boot filesystem
+
+**--initialize-var-mounts**
+
+    Initialize empty filesystems mounted at or below /var in the target from the image's /var, including nested mounts
 
 **--replace**=*REPLACE*
 

@@ -121,6 +121,11 @@ journal_ids! {
 
     /// `bootc upgrade` (composefs).
     COMPOSEFS_UPGRADE_JOURNAL_ID = "d6c0c2cfcc5f4a9081c3219de5d4cb96";
+
+    /// Initializing a /var filesystem from the image: filled, left alone
+    /// because it holds data, or failed. Documented in
+    /// `bootc-install-to-filesystem(8)`.
+    VAR_INIT_JOURNAL_ID = "a3dbd7d2ce1341feb6f6003a98eb6657";
 }
 
 #[cfg(test)]
