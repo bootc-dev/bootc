@@ -14,6 +14,7 @@ use clap::Subcommand;
 use xshell::{Shell, cmd};
 
 mod composefs_verity;
+mod extensions_separate_var;
 mod switch_zstd_chunked;
 
 #[derive(Debug, Subcommand)]
@@ -21,6 +22,8 @@ mod switch_zstd_chunked;
 pub(crate) enum Opt {
     /// Verify the initramfs mount path rejects composefs integrity failures
     ComposefsVerity,
+    /// Merge a systemd-sysext and a systemd-confext on a host whose separate /var starts out empty
+    ExtensionsSeparateVar,
     /// Switch to an image with zstd:chunked compressed layers
     SwitchZstdChunked,
 }
@@ -29,6 +32,7 @@ pub(crate) fn run(opt: Opt) -> Result<()> {
     let sh = &Shell::new()?;
     match opt {
         Opt::ComposefsVerity => composefs_verity::run(),
+        Opt::ExtensionsSeparateVar => extensions_separate_var::run(sh),
         Opt::SwitchZstdChunked => switch_zstd_chunked::run(sh),
     }
 }
@@ -42,6 +46,18 @@ fn tap_begin(description: &str) {
 
 fn tap_ok() {
     println!("ok");
+}
+
+/// Skip the whole test, saying why. Through tmt-report-result, tmt reports it
+/// as skipped rather than passed, and so does `cargo xtask run-tmt`.
+fn tap_skip(sh: &Shell, reason: &str) -> Result<()> {
+    println!("TAP version 14");
+    println!("1..0 # SKIP {reason}");
+    let name = std::env::var("TMT_TEST_NAME").context("Reading TMT_TEST_NAME")?;
+    cmd!(sh, "tmt-report-result {name} SKIP")
+        .run()
+        .context("Reporting the skip to tmt")?;
+    Ok(())
 }
 
 /// How many times tmt has rebooted the host during this test; see

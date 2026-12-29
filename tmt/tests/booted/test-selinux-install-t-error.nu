@@ -7,7 +7,7 @@
 #       enabled: false
 #       because: these tests require features only available in image mode
 # extra:
-#   fixme_skip_if_composefs: true
+#   fixme_skip_if_composefs: never enabled on composefs; header copied from test-custom-selinux-policy.nu (PR 2696)
 #
 # A wrapper script in a systemd unit runs as unconfined_service_t, so bootc
 # re-executes a relabeled copy of itself from $TMPDIR, which fails on a noexec

@@ -2,6 +2,9 @@
 Description=Publish bootc facts to Red Hat Subscription Manager
 Documentation=man:bootc(8)
 ConditionPathExists=/etc/rhsm/facts
+# /etc can be read-only for a whole boot, e.g. while a systemd-confext is
+# merged over it; there is nowhere to publish the facts then.
+ConditionPathIsReadWrite=/etc/rhsm/facts
 
 [Service]
 Type=oneshot
