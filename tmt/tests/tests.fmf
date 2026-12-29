@@ -316,6 +316,13 @@ check:
     because: these tests require features only available in image mode
   test: nu booted/test-selinux-policy-update.nu
 
+/test-69-install-bcachefs-multi-device:
+  summary: Test install to-filesystem on a multi-device bcachefs root
+  duration: 30m
+  require:
+  - dosfstools
+  test: nu booted/test-install-bcachefs-multi-device.nu
+
 /test-71-selinux-install-t-error:
   summary: Verify bootc explains a failure to enter install_t and logs it to the journal
   duration: 10m
