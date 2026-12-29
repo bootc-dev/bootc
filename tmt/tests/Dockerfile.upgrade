@@ -18,7 +18,7 @@ COPY contrib/packaging /
 # Get kernel + initrd from the UKI
 FROM ${base} as kernel
 ARG boot_type
-RUN <<-EOF
+RUN --network=none <<-EOF
     if test "${boot_type}" = "uki"; then
         kver=$(bootc container inspect --rootfs / --json | jq -r '.kernel.version')
         bootc internals uki extract /boot/EFI/Linux/$kver.efi /boot
@@ -30,19 +30,13 @@ EOF
 # regenerate it with the correct composefs digest for this derived image.
 FROM ${base} AS upgrade-base
 ARG boot_type
-RUN touch --reference=/usr/bin/bash /usr/share/testing-bootc-upgrade-apply && \
+RUN --network=none touch --reference=/usr/bin/bash /usr/share/testing-bootc-upgrade-apply && \
     if test "${boot_type}" = "uki"; then rm -rf /boot/EFI/Linux/*.efi; fi
 
-# Tools for sealing (only meaningfully used for UKI builds)
-FROM ${base} AS tools
-RUN --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
-    --mount=type=bind,from=packaging,src=/,target=/run/packaging \
-    /run/packaging/initialize-sealing-tools
-
 # Generate a sealed UKI for the upgrade image.
-# bootc is already installed in the selected base image (our tools base); the
-# container ukify command it provides is needed for seal-uki.
-FROM tools AS sealed-upgrade-uki
+# The base image already has what seal-uki needs: bootc and, for UKI builds,
+# ukify and (when sealed) sbsign, from the main Dockerfile's fetch stage.
+FROM ${base} AS sealed-upgrade-uki
 ARG boot_type seal_state filesystem erofs_version
 # The certificate is also a build secret, but secrets aren't part of the layer
 # cache key. Copying it in makes the signing below rebuild when it changes.
