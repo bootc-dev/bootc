@@ -12,7 +12,8 @@
 #   1. Single ESP: Only one of two backing devices has an ESP partition
 #
 # Reboot 1:
-#   2. Dual ESP: Both backing devices have ESP partitions
+#   2. Dual ESP: Both backing devices have ESP partitions; also checks
+#      that install cleans both
 #   3. Three devices, partial ESP: Three disks, ESP on disk1+disk3 only
 #
 # Reboot 2:
@@ -148,8 +149,9 @@ def validate_esp [esp_partition: string] {
         error make {msg: $"ESP validation failed: EFI directory not found on ($esp_partition)"}
     }
 
-    # Verify there's actual content in EFI (not just empty)
-    let efi_contents = (ls $efi_dir | length)
+    # Verify there's actual content in EFI (not just empty), apart from the
+    # EFI/stale that some tests seed and expect install to leave alone
+    let efi_contents = (ls $efi_dir | where {|e| ($e.name | path basename) != "stale" } | length)
     umount -l $esp_mount
     rmdir $esp_mount
 
@@ -275,17 +277,43 @@ def test_dual_esp [] {
         mkdir $mountpoint
         mount $lv_path $mountpoint
 
-        # Create boot directory
-        mkdir $"($mountpoint)/boot"
+        # Create /boot/efi so that the first ESP gets mounted and cleaned
+        mkdir $"($mountpoint)/boot/efi"
+
+        # Seed both ESPs as test_single_device_no_lvm does. Install empties
+        # EFI/ only on the ESP it mounts at /boot/efi, and removes loader/
+        # and bootupd's state file from both.
+        for esp in [$"($loop1)p1", $"($loop2)p1"] {
+            with_esp $esp {|esp|
+                mkdir $"($esp)/m1n1" $"($esp)/EFI/stale" $"($esp)/loader"
+                "m1n1" | save $"($esp)/m1n1/boot.bin"
+                "stale" | save $"($esp)/EFI/stale/x.efi"
+                "stale" | save $"($esp)/loader/loader.conf"
+                "{}" | save $"($esp)/bootupd-state.json"
+            }
+        }
 
         # Show block device hierarchy
         lsblk --pairs --paths --inverse --output NAME,TYPE $lv_path
 
         run_install $mountpoint
 
-        # Validate both ESPs were installed correctly
-        validate_esp $"($loop1)p1"
-        validate_esp $"($loop2)p1"
+        # Validate both ESPs were installed correctly, and cleaned
+        mut kept_efi = 0
+        for esp in [$"($loop1)p1", $"($loop2)p1"] {
+            validate_esp $esp
+            let r = (with_esp $esp {|mnt| {
+                m1n1: ($"($mnt)/m1n1/boot.bin" | path exists)
+                stale: ($"($mnt)/EFI/stale" | path exists)
+                loader: ($"($mnt)/loader" | path exists)
+                state: ($"($mnt)/bootupd-state.json" | path exists)
+            }})
+            assert $r.m1n1 $"m1n1/boot.bin was removed from ($esp)"
+            assert (not $r.loader) $"loader/ was not removed from ($esp)"
+            assert (not $r.state) $"bootupd-state.json was not removed from ($esp)"
+            if $r.stale { $kept_efi += 1 }
+        }
+        assert equal $kept_efi 1 "EFI/ should be emptied on exactly one ESP"
     } catch {|e|
         cleanup $vg_name [$loop1, $loop2] $mountpoint
         rm -f $disk1 $disk2
@@ -371,11 +399,15 @@ def test_single_device_no_lvm [] {
         # Create /boot/efi so the ESP gets mounted and cleaned
         mkdir $"($mountpoint)/boot/efi"
 
-        # Seed non-bootloader content (as on Asahi) and a stale bootloader dir
+        # Seed non-bootloader content (as on Asahi), a stale bootloader dir,
+        # and the state file a grub-cc or systemd-boot install through bootupd
+        # leaves at the ESP root. bootupd refuses to install while any such
+        # file exists, whatever its content.
         with_esp $"($loop1)p1" {|esp|
             mkdir $"($esp)/m1n1" $"($esp)/EFI/stale"
             "m1n1" | save $"($esp)/m1n1/boot.bin"
             "stale" | save $"($esp)/EFI/stale/x.efi"
+            "{}" | save $"($esp)/bootupd-state.json"
         }
 
         # Show block device hierarchy
@@ -388,9 +420,11 @@ def test_single_device_no_lvm [] {
         let r = (with_esp $"($loop1)p1" {|esp| {
             m1n1: ($"($esp)/m1n1/boot.bin" | path exists)
             stale: ($"($esp)/EFI/stale" | path exists)
+            state: ($"($esp)/bootupd-state.json" | path exists)
         }})
         assert $r.m1n1 "m1n1/boot.bin was removed from the ESP"
         assert (not $r.stale) "EFI/stale was not removed from the ESP"
+        assert (not $r.state) "bootupd-state.json was not removed from the ESP"
     } catch {|e|
         cleanup_simple $loop1 $mountpoint
         rm -f $disk1
