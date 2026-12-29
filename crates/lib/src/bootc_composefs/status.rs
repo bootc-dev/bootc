@@ -826,6 +826,12 @@ fn set_reboot_capable_type1_deployments(
         .chain(host.status.rollback.iter_mut())
         .chain(host.status.other_deployments.iter_mut())
     {
+        // A deployment booting a UKI never shares the booted kernel and initrd
+        if depl.require_composefs()?.boot_type != BootType::Bls {
+            depl.soft_reboot_capable = false;
+            continue;
+        }
+
         let depl_verity = &depl.require_composefs()?.verity;
 
         let entry = find_bls_entry(&depl_verity, &bls_entries)?
@@ -913,6 +919,12 @@ fn set_reboot_capable_uki_deployments(
         .chain(host.status.rollback.iter_mut())
         .chain(host.status.other_deployments.iter_mut())
     {
+        // A deployment with Type1 entries never shares the booted UKI
+        if deployment.require_composefs()?.boot_type != BootType::Uki {
+            deployment.soft_reboot_capable = false;
+            continue;
+        }
+
         let depl_verity = &deployment.require_composefs()?.verity;
 
         // Since older booted systems won't have the boot digest for UKIs
@@ -1107,6 +1119,7 @@ async fn composefs_deployment_status_from(
     let staged_deployment = read_staged_deployment()?;
 
     let mut boot_type: Option<BootType> = None;
+    let mut mixed_boot_types = false;
     let bootloader = get_bootloader()?;
 
     // Boot entries from deployments that are neither booted nor staged deployments
@@ -1141,16 +1154,15 @@ async fn composefs_deployment_status_from(
         // SAFETY: boot_entry.composefs will always be present
         let boot_type_from_origin = boot_entry.composefs.as_ref().unwrap().boot_type;
 
+        // Deployments may differ in boot type, e.g. after switching from Type1 entries to an
+        // image with a UKI. systemd-boot keeps both kinds of entries in the same directory and
+        // handles that; only GRUB needs a single boot type (checked below).
         match boot_type {
-            Some(current_type) => {
-                if current_type != boot_type_from_origin {
-                    anyhow::bail!("Conflicting boot types")
-                }
+            Some(current_type) if current_type != boot_type_from_origin => {
+                mixed_boot_types = true;
             }
-
-            None => {
-                boot_type = Some(boot_type_from_origin);
-            }
+            Some(_) => {}
+            None => boot_type = Some(boot_type_from_origin),
         };
 
         if verity_digest == booted_composefs_digest.as_ref() {
@@ -1188,6 +1200,10 @@ async fn composefs_deployment_status_from(
     let mut grub_menu_string = String::new();
     let (is_rollback_queued, sorted_bls_config, grub_menu_entries) =
         match booted_cfs.bootloader.kind()? {
+            // GRUB reads Type1 entries and UKI menuentries from different places
+            BootloaderKind::GRUBClassic if mixed_boot_types => {
+                anyhow::bail!("Conflicting boot types")
+            }
             BootloaderKind::GRUBClassic => match boot_type {
                 BootType::Bls => {
                     let bls_configs = get_sorted_type1_boot_entries(boot_dir, true)?;
