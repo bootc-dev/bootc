@@ -354,14 +354,23 @@ test-tmt-package-mode-dry-run:
     grep -Fq -- "--exclude='/podman-build-secret-*'" <<< "$output"
     grep -Fq 'trap cleanup EXIT' <<< "$output"
 
+# Run the unit test suite in a container (needs e.g. ostree/composefs shared libs).
+#
 # Split out from `test-container` because, unlike the container integration tests,
 # unit tests don't depend on variant/filesystem/bootloader/boot_type/seal_state, so
 # CI runs this once per OS (in the `package` job) instead of once per test-integration
 # matrix leg.
-# Run the unit test suite in a container (needs e.g. ostree/composefs shared libs)
+#
+# The ostree-ext integration tests are run a second time as an unprivileged user (`nobody`)
+# to cover paths where running as root (`CAP_DAC_OVERRIDE`) would mask issues, such as
+# layering images with non-writable directories. The image's /var/tmp is an
+# anonymous volume owned by root, so it is replaced with a tmpfs nobody can
+# write to.
 [group('core')]
 unit-tests: build-units
     podman run --rm --read-only localhost/bootc-units /usr/bin/bootc-units
+    podman run --rm --read-only --user=65534:65534 --tmpfs /var/tmp \
+        localhost/bootc-units /bin/bash -c 'set -euo pipefail; for t in /usr/lib/bootc/units/it-*; do echo "$t" && $t; done'
 
 # Used by CI's test-integration matrix, where unit tests already ran once per OS.
 # Run the container integration tests only (no unit tests)
