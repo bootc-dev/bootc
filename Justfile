@@ -135,7 +135,7 @@ build: _check-bundled-libostree package _keygen && _pull-lbi-images
 
 # Fetch all external dependencies with a retry loop.
 #
-# This runs `podman build --target=fetch` for both the main image and the
+# This builds the network-fetching stages of both the main image and the
 # upgrade-source image, retrying on transient network failures (Koji 503s,
 # Copr outages, quay.io blips, etc.).  In CI this runs as its own step
 # before `just build` / `just test-upgrade` so that flakes don't require
@@ -176,12 +176,14 @@ build-fetch: _keygen package
 
     pkg_path=$(realpath target/packages)
 
-    # Build the network-heavy fetch stage of the main image.  If this
-    # succeeds, `just build` will get a cache hit on the fetch layer and
-    # run entirely offline.
+    # Build the network-heavy stages of the main image: tools, and fetch
+    # which it derives from.  If this succeeds, the image build in `just build`
+    # will get cache hits on both and run offline.  The version is a label in
+    # the fetch stage, so it must match `just build` for tools to be a cache hit.
+    eval $(just _git-build-vars)
     # Note: buildargs (not base_buildargs) is needed here because the
     # target-base stage requires --cap-add/--security-opt for bwrap.
-    retry podman build {{_nocache_arg}} --build-context "packages=${pkg_path}" --target=fetch {{buildargs}} .
+    retry podman build {{_nocache_arg}} --build-arg=image_version=${VERSION} --build-context "packages=${pkg_path}" --target=tools {{buildargs}} .
     # The bundled libostree build also needs the buildroot stage, which
     # downloads the build dependencies and crates.
     if [[ "{{bundled_libostree}}" == 1 ]]; then
