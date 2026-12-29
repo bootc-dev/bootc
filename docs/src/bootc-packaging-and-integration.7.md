@@ -72,6 +72,15 @@ Such a build only supports the composefs backend, and doesn't need the
 distribution's ostree package. Release source tarballs don't include the
 submodule, so build this from a git checkout.
 
+`just build-release-binaries` does such a build in a container, and writes a
+tarball to `target/release-binaries/` that also runs on other distributions,
+such as the ones that `just test-release-binaries` tests. Extract it to `/`. The
+target needs:
+
+- OpenSSL 3 (`libssl.so.3`), which newer distributions may package separately
+- Linux 6.12 or later, to mount composefs images
+- `skopeo`, to pull images
+
 ### Optional Installation Targets
 
 #### install-ostree-hooks

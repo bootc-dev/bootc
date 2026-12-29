@@ -289,6 +289,27 @@ jobs:
       - name: Unit tests
         run: just unit-tests
 
+  # Build the binaries that bundle libostree. build-and-publish.yml also builds
+  # them on arm64 and runs them on other distributions, after a merge.
+  release-binaries:
+    if: needs.compute-ci-level.outputs.run_heavy == 'true'
+    needs: compute-ci-level
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Bootc Ubuntu Setup
+        uses: bootc-dev/actions/bootc-ubuntu-setup@main
+      - name: Build release binaries
+        run: just build-release-binaries
+      - name: Upload release binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-binaries-x86_64
+          path: target/release-binaries/*.tar.zst
+          retention-days: 7
+
   # Build bootc from source into a container image FROM each specified base `test_os`
   # running unit and integration tests (using TMT, leveraging the support for nested virtualization
   # in the GHA runners)
@@ -739,7 +760,7 @@ jobs:
   # rather than being skipped along with it.
   required-checks-heavy:
     if: ${{ always() && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.compute-ci-level.outputs.merge_queue_enabled != 'true')) }}
-    needs: [compute-ci-level, cargo-deny, validate, install-tests, docs, package, test-integration, test-upgrade, test-baseconfigs, test-container-export, test-ukiboot]
+    needs: [compute-ci-level, cargo-deny, validate, install-tests, docs, package, release-binaries, test-integration, test-upgrade, test-baseconfigs, test-container-export, test-ukiboot]
     # Cheap aggregation (jq only) — no need for a full VM.
     runs-on: ubuntu-slim
     steps:
