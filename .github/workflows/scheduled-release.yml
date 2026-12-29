@@ -20,17 +20,10 @@ jobs:
     runs-on: ubuntu-latest
     container: quay.io/coreos-assembler/fcos-buildroot:testing-devel
     steps:
-      - uses: actions/create-github-app-token@v3
-        id: app-token
-        with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          token: ${{ steps.app-token.outputs.token }}
           persist-credentials: false
 
       - name: Mark git checkout as safe
@@ -38,15 +31,6 @@ jobs:
 
       - name: Install deps
         run: ./ci/installdeps.sh
-
-      - name: Import GPG key
-        uses: crazy-max/ghaction-import-gpg@v7
-        with:
-          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
-          passphrase: ${{ secrets.GPG_PASSPHRASE }}
-          git_user_signingkey: true
-          git_commit_gpgsign: true
-          git_tag_gpgsign: true
 
       - name: Generate release changes
         id: create_commit
@@ -72,7 +56,7 @@ jobs:
         env:
           VERSION: ${{ steps.create_commit.outputs.VERSION }}
         with:
-          token: ${{ steps.app-token.outputs.token }}
+          # The default GITHUB_TOKEN; sign-commits has GitHub sign the commit.
           signoff: true
           sign-commits: true
           title: "Release ${{ env.VERSION }}"
@@ -88,8 +72,6 @@ jobs:
             ### Release Process
 
             1. Review the changes in this PR
-            2. Ensure all tests pass
+            2. Close and reopen this PR to start CI (a PR opened by the workflow token starts none), and ensure all tests pass
             3. Merge the PR
-            4. The release tag will be automatically created and signed when this PR is merged
-
-            The release workflow will automatically trigger when the tag is pushed.
+            4. The release workflow then tags the merge commit, publishes a draft release and publishes the crates
