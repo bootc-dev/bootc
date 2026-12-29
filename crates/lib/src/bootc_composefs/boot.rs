@@ -544,6 +544,26 @@ pub fn type1_entry_conf_file_name(
     format!("{BLS_ENTRY_FILE_PREFIX}{os_id_safe}-{version}-{priority}.conf")
 }
 
+/// Where `kernel-install` looks for the number of tries a new boot entry gets.
+const BOOT_TRIES: [&str; 2] = ["/etc/kernel/tries", "/usr/lib/kernel/tries"];
+
+fn boot_tries() -> Option<u32> {
+    BOOT_TRIES
+        .iter()
+        .find_map(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| text.trim().parse().ok())
+        .filter(|tries| *tries > 0)
+}
+
+/// Adds a boot counter to a BLS entry filename, `name+LEFT.conf`.
+///
+/// The boot loader counts the tries down at each start, and
+/// `systemd-bless-boot` drops the counter once the system has started well.
+/// When none are left, the boot loader prefers the other entries.
+fn with_boot_tries(file_name: &str, tries: u32) -> String {
+    format!("{}+{tries}.conf", file_name.trim_end_matches(".conf"))
+}
+
 /// Generate sort key for the primary (new/upgraded) boot entry.
 /// Format: bootc-{id}-0
 /// Systemd-boot sorts ascending by sort-key, so "0" comes first.
@@ -1815,11 +1835,15 @@ fn write_type1_entries(
         .with_context(|| format!("Creating {entries_path}"))?;
     let entries_dir = boot_dir.open_dir(entries_path)?;
 
+    let file_name = type1_entry_conf_file_name(os_id, entry.version(), FILENAME_PRIORITY_PRIMARY);
+    // Counting only helps when there is a deployment to go back to
+    let file_name = match boot_tries().filter(|_| booted_bls.is_some()) {
+        Some(tries) => with_boot_tries(&file_name, tries),
+        None => file_name,
+    };
+
     entries_dir
-        .atomic_write(
-            type1_entry_conf_file_name(os_id, &entry.version(), FILENAME_PRIORITY_PRIMARY),
-            entry.to_string().as_bytes(),
-        )
+        .atomic_write(file_name, entry.to_string().as_bytes())
         .context("Writing conf file")?;
 
     if let Some(booted_bls) = booted_bls {
@@ -3326,6 +3350,14 @@ mod tests {
         // Test rhel example
         let filename = type1_entry_conf_file_name("rhel", "9.3.0", FILENAME_PRIORITY_SECONDARY);
         assert_eq!(filename, "bootc_rhel-9.3.0-0.conf");
+    }
+
+    #[test]
+    fn test_type1_filename_with_boot_tries() {
+        assert_eq!(
+            with_boot_tries("bootc_fedora-41.20251125.0-1.conf", 3),
+            "bootc_fedora-41.20251125.0-1+3.conf"
+        );
     }
 
     #[test]
