@@ -25,7 +25,7 @@ use crate::{
     bootc_composefs::{
         aboot,
         boot::{
-            BootSetupType, BootType, prepare_composefs_aboot_artifacts,
+            BootSetupType, BootType, image_version, prepare_composefs_aboot_artifacts,
             print_uki_dumpfile_diff_on_mismatch, setup_composefs_bls_boot,
             setup_composefs_uki_boot,
         },
@@ -450,6 +450,7 @@ pub(crate) async fn do_upgrade(
                 &provisional_deploy_id,
                 &boot_ids,
                 entries,
+                image_version(&repo, &manifest_digest)?,
             ),
             &repo,
             &oci_fs,
