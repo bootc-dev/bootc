@@ -1988,6 +1988,9 @@ async fn prepare_install(
         source.imageref.transport,
     )?;
     if config_opts.is_cross_arch() {
+        // Left unset, the bootloader is chosen only after the disk is written, and
+        // an image with bootupd updates would select GRUB, which is refused there.
+        config_opts.bootloader.get_or_insert(Bootloader::Systemd);
         let arch = config_opts.oci_arch();
         if source.imageref.transport == ostree_container::Transport::OciArchive {
             oci_arch::check_uncompressed_archive(&arch, &source.imageref.name)?;
