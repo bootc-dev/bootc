@@ -8,6 +8,6 @@ use clap::Parser;
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    gpt_workaround()?;
+    gpt_workaround(&args.sysroot)?;
     setup_root(args)
 }

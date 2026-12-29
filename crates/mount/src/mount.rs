@@ -23,6 +23,8 @@ use rustix::{
 };
 use serde::Deserialize;
 
+/// Parsing of `/proc/self/mountinfo`.
+pub mod mountinfo;
 /// Temporary mount management with automatic cleanup.
 pub mod tempmount;
 
