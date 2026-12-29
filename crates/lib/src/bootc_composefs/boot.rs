@@ -107,7 +107,7 @@ use serde::{Deserialize, Serialize};
 use crate::bootc_composefs::boot_partition::BootPartition;
 use crate::bootc_composefs::repo::BootImage;
 use crate::bootc_composefs::state::{get_booted_bls, write_composefs_state};
-use crate::bootc_composefs::status::build_composefs_karg;
+use crate::bootc_composefs::status::{build_composefs_karg, image_version_and_created};
 use crate::bootc_composefs::uki_addon::{UkiAddonType, UkiAddonsList, list_installed_uki_addons};
 use crate::bootc_kargs::{compute_new_kargs, get_kargs_in_root};
 use crate::composefs_consts::{
@@ -1861,6 +1861,20 @@ fn write_systemd_uki_config(
     write_type1_entries(esp_dir, setup_type, os_id, &bls_conf)
 }
 
+/// The version `bootc status` shows for the image with this manifest.
+#[context("Reading the version of image {manifest_digest}")]
+pub(crate) fn image_version(
+    repo: &crate::store::ComposefsRepository,
+    manifest_digest: &str,
+) -> Result<Option<String>> {
+    let digest: composefs_oci::OciDigest = manifest_digest.parse()?;
+    let image = composefs_oci::OciImage::<Sha512HashValue>::open(repo, &digest, None)?;
+    let config = image
+        .config()
+        .ok_or_else(|| anyhow::anyhow!("OCI image has no config (artifact?)"))?;
+    Ok(image_version_and_created(image.manifest(), config).0)
+}
+
 #[context("Setting up UKI boot")]
 pub(crate) fn setup_composefs_uki_boot(
     setup_type: BootSetupType,
@@ -1868,6 +1882,7 @@ pub(crate) fn setup_composefs_uki_boot(
     id: &Sha512HashValue,
     boot_ids: &ExpectedBootImageIds,
     entries: Vec<ComposefsBootEntry<Sha512HashValue>>,
+    version: Option<String>,
 ) -> Result<(String, Sha512HashValue)> {
     let (
         boot_partition,
@@ -2104,6 +2119,8 @@ pub(crate) fn setup_composefs_uki_boot(
     if uki_info.boot_label.is_empty() {
         anyhow::bail!("Failed to get boot label from UKI");
     }
+
+    uki_info.version = version.or(uki_info.version);
 
     let UKIInfo {
         boot_label,
@@ -2863,6 +2880,7 @@ pub(crate) async fn setup_composefs_boot(
                 &provisional_deploy_id,
                 &boot_ids,
                 entries,
+                image_version(&repo, &pull_result.manifest_digest.to_string())?,
             ),
             &repo,
             &fs,

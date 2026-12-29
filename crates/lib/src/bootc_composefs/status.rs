@@ -630,7 +630,7 @@ pub(crate) fn get_imginfo(
 /// Preferring the label serves a Containerfile `LABEL`. An image that sets its
 /// version only with `--annotation` reports the inherited label instead, as it
 /// does on ostree. The timestamp comes from [`crate::status::image_created`].
-fn image_version_and_created(
+pub(crate) fn image_version_and_created(
     manifest: &ImageManifest,
     config: &ImageConfiguration,
 ) -> (Option<String>, Option<chrono::DateTime<chrono::Utc>>) {
