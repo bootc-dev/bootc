@@ -280,7 +280,7 @@ execute:
   extra-fixme_skip_if_composefs: true
 
 /plan-43-switch-same-digest:
-  summary: Error on bootc switch to image with identical fs-verity digest
+  summary: Error on bootc switch to identical fs-verity digest; mutate-in-place updates origin
   discover:
     how: fmf
     test:
