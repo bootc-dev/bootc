@@ -636,6 +636,15 @@ mod tests {
     /// application itself while needing no external tooling; the tests below
     /// that use the real `oci-delta` skip themselves when it is absent.
     fn build_whole_layer_delta(source: &Utf8Path, target: &Utf8Path, out: &Utf8Path) -> Result<()> {
+        build_whole_layer_delta_with_override(source, target, out, None)
+    }
+
+    fn build_whole_layer_delta_with_override(
+        source: &Utf8Path,
+        target: &Utf8Path,
+        out: &Utf8Path,
+        override_layer: Option<(&oci_image::Digest, &[u8], oci_image::MediaType)>,
+    ) -> Result<()> {
         use crate::delta::tests::{DELTA_CONTENT, DELTA_SOURCE_CONFIG, DELTA_TO, annotate, blob};
 
         let source = open_oci(source)?;
@@ -673,11 +682,16 @@ mod tests {
             if shared.contains(layer.digest()) {
                 continue;
             }
-            let patch = blob(
-                &out,
-                &read_blob(&target, layer)?,
-                layer.media_type().clone(),
-            );
+            let patch = match override_layer {
+                Some((digest, bytes, ref media_type)) if digest == layer.digest() => {
+                    blob(&out, bytes, media_type.clone())
+                }
+                _ => blob(
+                    &out,
+                    &read_blob(&target, layer)?,
+                    layer.media_type().clone(),
+                ),
+            };
             let to = layer.digest().to_string();
             layers.push(annotate(
                 patch,
@@ -871,6 +885,146 @@ mod tests {
         // Apply A→C using A retained solely by its deployment ref.
         let (_, state) = apply_delta(&fixture, &target, &delta_path).await?;
         assert_applied(&fixture, &state, &digest);
+        Ok(())
+    }
+
+    /// A delta layer whose reconstructed content fails diff_id validation must
+    /// not leave a layer ref behind for a subsequent retry to reuse.
+    #[tokio::test]
+    async fn test_failed_delta_does_not_link_bad_ref() -> Result<()> {
+        // Derived layer case: substitute the source's valid derived layer tar
+        // under the target layer's digest so unpacking succeeds before diff_id
+        // validation fails.
+        {
+            let (fixture, source, target, digest) = derived_source_and_target().await?;
+            let source_oci = open_oci(&source)?;
+            let target_oci = open_oci(&target)?;
+            let (_, source_manifest) = single_manifest(&source_oci)?;
+            let (_, target_manifest) = single_manifest(&target_oci)?;
+            let source_layer = source_manifest.layers().last().unwrap();
+            let target_layer = target_manifest.layers().last().unwrap();
+            let wrong_bytes = read_blob(&source_oci, source_layer)?;
+
+            let bad_delta = fixture.path.join("bad-derived-delta");
+            build_whole_layer_delta_with_override(
+                &source,
+                &target,
+                &bad_delta,
+                Some((
+                    target_layer.digest(),
+                    &wrong_bytes,
+                    source_layer.media_type().clone(),
+                )),
+            )?;
+            let err = apply_delta(&fixture, &target, &bad_delta)
+                .await
+                .err()
+                .expect("expected delta apply to fail");
+            assert!(
+                format!("{err:#}").contains("diff_id") || format!("{err:#}").contains("digest"),
+                "unexpected error: {err:#}"
+            );
+
+            let bad_ref = ostree_ext::refescape::prefix_escape_for_ref(
+                "ostree/container/blob",
+                target_layer.digest().as_ref(),
+            )?;
+            assert!(
+                fixture.destrepo().resolve_rev(&bad_ref, true)?.is_none(),
+                "failed derived delta layer ref {bad_ref} should not be linked"
+            );
+
+            let good_delta = fixture.path.join("good-derived-delta");
+            build_whole_layer_delta(&source, &target, &good_delta)?;
+            let (_, state) = apply_delta(&fixture, &target, &good_delta).await?;
+            assert_eq!(&state.manifest_digest, &digest);
+            let mut source_data =
+                OstreeDataSource::new(fixture.destrepo().clone(), &state.ostree_commit)?;
+            assert_eq!(read_all(&mut source_data, "etc/bigconf")?, big_file(true));
+        }
+
+        // Chunked base commit layer case: substitute the source's valid base
+        // commit layer tar under the target's base commit layer digest.
+        {
+            let (fixture, source, target, digest) = chunked_source_and_target().await?;
+            let source_oci = open_oci(&source)?;
+            let target_oci = open_oci(&target)?;
+            let (_, source_manifest) = single_manifest(&source_oci)?;
+            let (_, target_manifest) = single_manifest(&target_oci)?;
+            let source_ref = ostree_container::ImageReference {
+                transport: ostree_container::Transport::OciDir,
+                name: source.to_string(),
+            };
+            let source_state =
+                ostree_container::store::query_image(fixture.destrepo(), &source_ref)?.unwrap();
+            let source_layer = source_manifest.layers().first().unwrap();
+            let target_layer = target_manifest.layers().first().unwrap();
+            let wrong_bytes = read_blob(&source_oci, source_layer)?;
+            let shared: HashSet<_> = source_manifest
+                .layers()
+                .iter()
+                .map(|l| l.digest())
+                .collect();
+            let changed_chunk_refs: Vec<String> = target_manifest
+                .layers()
+                .iter()
+                .skip(1)
+                .filter(|l| !shared.contains(l.digest()))
+                .map(|l| {
+                    ostree_ext::refescape::prefix_escape_for_ref(
+                        "ostree/container/blob",
+                        l.digest().as_ref(),
+                    )
+                })
+                .collect::<Result<_>>()?;
+            assert!(!changed_chunk_refs.is_empty());
+
+            let bad_delta = fixture.path.join("bad-chunked-delta");
+            build_whole_layer_delta_with_override(
+                &source,
+                &target,
+                &bad_delta,
+                Some((
+                    target_layer.digest(),
+                    &wrong_bytes,
+                    source_layer.media_type().clone(),
+                )),
+            )?;
+            let err = apply_delta(&fixture, &target, &bad_delta)
+                .await
+                .err()
+                .expect("expected delta apply to fail");
+            assert!(
+                format!("{err:#}").contains("diff_id") || format!("{err:#}").contains("digest"),
+                "unexpected error: {err:#}"
+            );
+
+            let bad_ref = ostree_ext::refescape::prefix_escape_for_ref(
+                "ostree/container/blob",
+                target_layer.digest().as_ref(),
+            )?;
+            assert!(
+                fixture.destrepo().resolve_rev(&bad_ref, true)?.is_none(),
+                "failed base delta layer ref {bad_ref} should not be linked"
+            );
+            for chunk_ref in &changed_chunk_refs {
+                assert!(
+                    fixture.destrepo().resolve_rev(chunk_ref, true)?.is_some(),
+                    "previously validated chunk layer ref {chunk_ref} should stay cached"
+                );
+            }
+            let (_, commit_state) = fixture.destrepo().load_commit(&source_state.base_commit)?;
+            assert!(
+                !commit_state.contains(ostree::RepoCommitState::PARTIAL),
+                "existing healthy source base commit must not be left marked partial"
+            );
+
+            let good_delta = fixture.path.join("good-chunked-delta");
+            build_whole_layer_delta(&source, &target, &good_delta)?;
+            let (_, state) = apply_delta(&fixture, &target, &good_delta).await?;
+            assert_applied(&fixture, &state, &digest);
+        }
+
         Ok(())
     }
 }

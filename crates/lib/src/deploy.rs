@@ -662,18 +662,7 @@ pub(crate) async fn pull_delta(
         PreparedPullResult::AlreadyPresent(existing) => Ok(existing),
         PreparedPullResult::Ready(prepared_image_meta) => {
             check_disk_space_ostree(repo, &prepared_image_meta, imgref)?;
-            let r = pull_from_prepared(imgref, progress, *prepared_image_meta).await;
-            if r.is_err() {
-                // The importer publishes a layer's ref before the reconstruction
-                // that feeds it has finished being verified, so a failed apply
-                // can leave a ref to content that never passed its diff_id
-                // check. Drop the unreferenced layers so a retry cannot pick one
-                // up; failing to do so is not worth masking the real error.
-                if let Err(e) = ostree_container::store::gc_image_layers(repo) {
-                    tracing::warn!("Pruning layers after failed delta apply: {e:#}");
-                }
-            }
-            r
+            pull_from_prepared(imgref, progress, *prepared_image_meta).await
         }
     }
 }

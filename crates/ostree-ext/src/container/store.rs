@@ -1007,6 +1007,14 @@ impl ImageImporter {
         Ok(())
     }
 
+    /// Link a layer ref after the stream has been validated and committed.
+    fn write_layer_ref(&self, ostree_ref: &str, commit: &str) -> Result<()> {
+        self.repo
+            .set_ref_immediate(None, ostree_ref, Some(commit), gio::Cancellable::NONE)?;
+        tracing::debug!("Wrote {} => {}", ostree_ref, commit);
+        Ok(())
+    }
+
     /// Given existing metadata (manifest, config, previous image state) generate a PreparedImport structure
     /// which e.g. includes a diff of the layers.
     ///
@@ -1303,7 +1311,6 @@ impl ImageImporter {
                 )
                 .await?;
             let repo = self.repo.clone();
-            let target_ref = layer.ostree_ref.clone();
             let import_task =
                 crate::tokio_util::spawn_blocking_cancellable_flatten(move |cancellable| {
                     let txn = repo.auto_transaction(Some(cancellable))?;
@@ -1312,20 +1319,19 @@ impl ImageImporter {
                     let mut blob = Decompressor::new(&media_type, blob)?;
                     let mut archive = tar::Archive::new(&mut blob);
                     importer.import_objects(&mut archive, Some(cancellable))?;
-                    let commit = if write_refs {
-                        let commit = importer.finish_import_object_set()?;
-                        repo.transaction_set_ref(None, &target_ref, Some(commit.as_str()));
-                        tracing::debug!("Wrote {} => {}", target_ref, commit);
-                        Some(commit)
-                    } else {
-                        None
-                    };
-                    txn.commit(Some(cancellable))?;
                     blob.finish()?;
+                    let commit = write_refs
+                        .then(|| importer.finish_import_object_set())
+                        .transpose()?;
+                    txn.commit(Some(cancellable))?;
                     Ok::<_, anyhow::Error>(commit)
                 })
                 .map_err(|e| e.context(format!("Layer {}", layer.layer.digest())));
             let commit = super::unencapsulate::join_fetch(import_task, driver).await?;
+            // Link the ref only after the driver validates the stream.
+            if let Some(commit) = commit.as_deref() {
+                self.write_layer_ref(&layer.ostree_ref, commit)?;
+            }
             layer.commit = commit;
             if let Some(p) = self.layer_progress.as_ref() {
                 p.send(ImportProgress::OstreeChunkCompleted(layer.layer.clone()))
@@ -1352,7 +1358,6 @@ impl ImageImporter {
                 )
                 .await?;
             let repo = self.repo.clone();
-            let target_ref = commit_layer.ostree_ref.clone();
             let import_task =
                 crate::tokio_util::spawn_blocking_cancellable_flatten(move |cancellable| {
                     let txn = repo.auto_transaction(Some(cancellable))?;
@@ -1361,18 +1366,18 @@ impl ImageImporter {
                     let mut blob = Decompressor::new(&media_type, blob)?;
                     let mut archive = tar::Archive::new(&mut blob);
                     importer.import_commit(&mut archive, Some(cancellable))?;
-                    let (commit, verify_text) = importer.finish_import_commit();
-                    if write_refs {
-                        repo.transaction_set_ref(None, &target_ref, Some(commit.as_str()));
-                        tracing::debug!("Wrote {} => {}", target_ref, commit);
-                    }
-                    repo.mark_commit_partial(&commit, false)?;
-                    txn.commit(Some(cancellable))?;
                     blob.finish()?;
+                    let (commit, verify_text) = importer.finish_import_commit();
+                    txn.commit(Some(cancellable))?;
+                    repo.mark_commit_partial(&commit, false)?;
                     Ok::<_, anyhow::Error>((commit, verify_text))
                 });
             let (commit, verify_text) =
                 super::unencapsulate::join_fetch(import_task, driver).await?;
+            // Link the ref only after the driver validates the stream.
+            if write_refs {
+                self.write_layer_ref(&commit_layer.ostree_ref, &commit)?;
+            }
             commit_layer.commit = Some(commit);
             import.verify_text = verify_text;
             if let Some(p) = self.layer_progress.as_ref() {
@@ -1724,16 +1729,12 @@ impl ImageImporter {
                     allow_nonusr: root_is_transient,
                     retain_var: self.ostree_v2024_3,
                 };
-                let r = crate::tar::write_tar(
-                    &self.repo,
-                    blob,
-                    media_type,
-                    layer.ostree_ref.as_str(),
-                    Some(opts),
-                );
+                let r = crate::tar::write_tar_impl(&self.repo, blob, media_type, None, Some(opts));
                 let r = super::unencapsulate::join_fetch(r, driver)
                     .await
                     .with_context(|| format!("Parsing layer blob {}", layer.layer.digest()))?;
+                // Link the ref only after the driver validates the stream.
+                self.write_layer_ref(&layer.ostree_ref, &r.commit)?;
                 tracing::debug!("Imported layer: {}", r.commit.as_str());
                 layer_commits.push(LayerRef {
                     ostree_ref: layer.ostree_ref.clone(),

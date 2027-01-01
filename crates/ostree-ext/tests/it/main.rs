@@ -960,6 +960,216 @@ async fn test_prepare_from_manifest() -> Result<()> {
     Ok(())
 }
 
+/// A [`LayerSource`] wrapping [`OciDirLayerSource`] that fails the driver for
+/// a single target layer digest while still streaming the complete valid blob.
+#[derive(Debug)]
+struct FailingDriverLayerSource {
+    inner: OciDirLayerSource,
+    fail_digest: oci_image::Digest,
+}
+
+impl LayerSource for FailingDriverLayerSource {
+    fn fetch_layer<'a>(
+        &'a self,
+        manifest: &'a oci_image::ImageManifest,
+        layer: &'a oci_image::Descriptor,
+        progress: Option<&'a tokio::sync::watch::Sender<Option<store::LayerProgress>>>,
+    ) -> BoxFuture<'a, Result<FetchedLayer<'a>>> {
+        Box::pin(async move {
+            let (blob, driver, media_type) =
+                self.inner.fetch_layer(manifest, layer, progress).await?;
+            let driver = if layer.digest() == &self.fail_digest {
+                Box::pin(std::future::ready(Err(anyhow::anyhow!(
+                    "simulated layer validation failure"
+                )))) as BoxFuture<'a, _>
+            } else {
+                driver
+            };
+            Ok((blob, driver, media_type))
+        })
+    }
+
+    fn finish(self: Box<Self>) -> BoxFuture<'static, Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+/// If a layer's driver fails validation after the tar stream is read, its
+/// ostree ref must not be linked into the repo so a retry re-fetches it.
+#[tokio::test]
+async fn test_failed_driver_does_not_link_layer_ref() -> Result<()> {
+    #[derive(Clone, Copy)]
+    enum FailLayer {
+        OstreeChunk,
+        OstreeCommit,
+        Derived,
+    }
+
+    for case in [
+        FailLayer::OstreeChunk,
+        FailLayer::OstreeCommit,
+        FailLayer::Derived,
+    ] {
+        let fixture = Fixture::new_v1()?;
+        let (src_imgref, _) = fixture.export_container().await?;
+        fixture.generate_test_derived_oci(src_imgref.name.as_str(), None)?;
+
+        let open_oci = || -> Result<ocidir::OciDir> {
+            let dir = Dir::open_ambient_dir(
+                Utf8Path::new(src_imgref.name.as_str()),
+                cap_std::ambient_authority(),
+            )?;
+            Ok(ocidir::OciDir::open(dir)?)
+        };
+
+        let ocidir = open_oci()?;
+        let index = ocidir.read_index()?;
+        let manifest_desc = index.manifests().first().unwrap();
+        let manifest_digest = manifest_desc.digest().clone();
+        let manifest: oci_image::ImageManifest = ocidir.read_json_blob(manifest_desc)?;
+        let config: oci_image::ImageConfiguration = ocidir.read_json_blob(manifest.config())?;
+
+        let imgref = OstreeImageReference {
+            sigverify: SignatureSource::ContainerPolicyAllowInsecure,
+            imgref: src_imgref.clone(),
+        };
+
+        // Inspect the prepared layout to pick the layer under test and the
+        // layers imported before it.
+        let mut probe_imp = store::ImageImporter::new_without_proxy(fixture.destrepo(), &imgref)?;
+        let store::PrepareResult::Ready(probe_prep) = probe_imp
+            .prepare_from_manifest(
+                manifest_digest.clone(),
+                manifest.clone(),
+                config.clone(),
+                Box::new(OciDirLayerSource(open_oci()?)),
+            )
+            .await?
+        else {
+            panic!("Image should not be present yet");
+        };
+        assert!(!probe_prep.ostree_layers.is_empty());
+        assert!(!probe_prep.layers.is_empty());
+        let commit_layer = probe_prep.ostree_commit_layer.as_ref().unwrap();
+        let (target_digest, target_ref, preceding_refs): (oci_image::Digest, String, Vec<String>) =
+            match case {
+                FailLayer::OstreeChunk => {
+                    let target = &probe_prep.ostree_layers[0];
+                    (
+                        target.layer.digest().clone(),
+                        target.ostree_ref.clone(),
+                        Vec::new(),
+                    )
+                }
+                FailLayer::OstreeCommit => (
+                    commit_layer.layer.digest().clone(),
+                    commit_layer.ostree_ref.clone(),
+                    probe_prep
+                        .ostree_layers
+                        .iter()
+                        .map(|l| l.ostree_ref.clone())
+                        .collect(),
+                ),
+                FailLayer::Derived => {
+                    let target = &probe_prep.layers[0];
+                    let mut prev: Vec<_> = probe_prep
+                        .ostree_layers
+                        .iter()
+                        .map(|l| l.ostree_ref.clone())
+                        .collect();
+                    prev.push(commit_layer.ostree_ref.clone());
+                    (
+                        target.layer.digest().clone(),
+                        target.ostree_ref.clone(),
+                        prev,
+                    )
+                }
+            };
+        drop(probe_prep);
+
+        let mut imp = store::ImageImporter::new_without_proxy(fixture.destrepo(), &imgref)?;
+        let store::PrepareResult::Ready(prep) = imp
+            .prepare_from_manifest(
+                manifest_digest.clone(),
+                manifest.clone(),
+                config.clone(),
+                Box::new(FailingDriverLayerSource {
+                    inner: OciDirLayerSource(open_oci()?),
+                    fail_digest: target_digest.clone(),
+                }),
+            )
+            .await?
+        else {
+            panic!("Image should not be present yet");
+        };
+
+        let err = imp.import(prep).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("simulated layer validation failure"),
+            "{err:#}"
+        );
+        assert!(
+            fixture.destrepo().resolve_rev(&target_ref, true)?.is_none(),
+            "Failed layer ref {target_ref} should not be linked"
+        );
+        for prev_ref in &preceding_refs {
+            assert!(
+                fixture.destrepo().resolve_rev(prev_ref, true)?.is_some(),
+                "Previously validated layer ref {prev_ref} should remain cached"
+            );
+        }
+        assert!(store::query_image(fixture.destrepo(), &imgref.imgref)?.is_none());
+
+        if matches!(case, FailLayer::OstreeCommit) {
+            let expected_base = fixture.srcrepo().require_rev(fixture.testref())?;
+            let (_, commit_state) = fixture.destrepo().load_commit(&expected_base)?;
+            assert!(
+                !commit_state.contains(ostree::RepoCommitState::PARTIAL),
+                "Committed base object should not be left marked partial"
+            );
+        }
+
+        // Retrying with a working source must still fetch the failed layer
+        // while reusing earlier validated layers.
+        let mut retry_imp = store::ImageImporter::new_without_proxy(fixture.destrepo(), &imgref)?;
+        let store::PrepareResult::Ready(retry_prep) = retry_imp
+            .prepare_from_manifest(
+                manifest_digest.clone(),
+                manifest,
+                config,
+                Box::new(OciDirLayerSource(open_oci()?)),
+            )
+            .await?
+        else {
+            panic!("Retry should still need the failed layer");
+        };
+        assert!(
+            retry_prep
+                .all_layers()
+                .find(|l| l.layer.digest() == &target_digest)
+                .unwrap()
+                .commit
+                .is_none()
+        );
+        for prev_ref in &preceding_refs {
+            assert!(
+                retry_prep
+                    .all_layers()
+                    .find(|l| &l.ostree_ref == prev_ref)
+                    .unwrap()
+                    .commit
+                    .is_some()
+            );
+        }
+
+        let state = retry_imp.import(retry_prep).await?;
+        assert_eq!(state.manifest_digest, manifest_digest);
+        assert!(fixture.destrepo().resolve_rev(&target_ref, true)?.is_some());
+    }
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_export_as_container_derived() -> Result<()> {
     if !check_skopeo() {

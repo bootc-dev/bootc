@@ -48,4 +48,5 @@ pub use import::*;
 mod export;
 pub use export::*;
 mod write;
+pub(crate) use write::write_tar_impl;
 pub use write::*;
