@@ -368,7 +368,8 @@ async fn filter_tar_async(
     r?
 }
 
-/// Commit the tar stream read from `fd`, and point `refname` at the commit.
+/// Commit the tar stream read from `fd`, and optionally point `refname` at the
+/// commit.
 ///
 /// This does what `ostree commit --tree=tar=... --tar-autocreate-parents
 /// --no-bindings` does. The filter writing to `fd` may fail partway, and
@@ -377,7 +378,7 @@ async fn filter_tar_async(
 fn commit_tar_from_fd(
     repo: &ostree::Repo,
     fd: OwnedFd,
-    refname: &str,
+    refname: Option<&str>,
     sepolicy_base: Option<&str>,
     filter_ok: tokio::sync::oneshot::Receiver<bool>,
 ) -> Result<String> {
@@ -418,18 +419,32 @@ fn commit_tar_from_fd(
         // Dropping the guard aborts the transaction
         anyhow::bail!("tar filter failed");
     }
-    repo.transaction_set_ref(None, refname, Some(&commit));
+    if let Some(refname) = refname {
+        repo.transaction_set_ref(None, refname, Some(&commit));
+    }
     txn.commit(cancellable)?;
     Ok(commit.into())
 }
 
 /// Write the contents of a tarball as an ostree commit.
-#[instrument(level = "debug", skip_all)]
 pub async fn write_tar(
     repo: &ostree::Repo,
     src: impl tokio::io::AsyncRead + Send + Unpin + 'static,
     media_type: oci_image::MediaType,
     refname: &str,
+    options: Option<WriteTarOptions>,
+) -> Result<WriteTarResult> {
+    write_tar_impl(repo, src, media_type, Some(refname), options).await
+}
+
+/// Write the contents of a tarball as an ostree commit, optionally pointing
+/// `refname` at the commit.
+#[instrument(level = "debug", skip_all)]
+pub(crate) async fn write_tar_impl(
+    repo: &ostree::Repo,
+    src: impl tokio::io::AsyncRead + Send + Unpin + 'static,
+    media_type: oci_image::MediaType,
+    refname: Option<&str>,
     options: Option<WriteTarOptions>,
 ) -> Result<WriteTarResult> {
     let options = options.unwrap_or_default();
@@ -449,12 +464,12 @@ pub async fn write_tar(
     let (filter_ok_tx, filter_ok_rx) = tokio::sync::oneshot::channel();
     let commit = {
         let repo = repo.clone();
-        let refname = refname.to_owned();
+        let refname = refname.map(str::to_owned);
         crate::tokio_util::spawn_blocking_flatten(move || {
             commit_tar_from_fd(
                 &repo,
                 tar_rx,
-                &refname,
+                refname.as_deref(),
                 sepolicy_base.as_deref(),
                 filter_ok_rx,
             )
@@ -914,6 +929,18 @@ mod tests {
             let src = Cursor::new(test_layer()?);
             write_tar(&repo, src, ImageLayer, "good", None).await?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn write_tar_without_ref() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let repo = new_repo(&td)?;
+        let src = Cursor::new(test_layer()?);
+        let r = write_tar_impl(&repo, src, ImageLayer, None, None).await?;
+        assert!(repo.list_refs(None, gio::Cancellable::NONE)?.is_empty());
+        let (commit, _) = repo.load_commit(&r.commit)?;
+        assert!(ostree::commit_get_parent(&commit).is_none());
         Ok(())
     }
 }
