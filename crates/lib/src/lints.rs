@@ -920,12 +920,14 @@ static LINT_VAR_TMPFILES: Lint = Lint::new_warning(
     "var-tmpfiles",
     indoc! { r#"
 Check for content in /var that does not have corresponding systemd tmpfiles.d entries.
-This can cause a problem across upgrades because content in /var from the container
-image will only be applied on the initial provisioning.
+Content in /var from the container image is only applied on initial provisioning and
+is ignored on updates, so paths added or changed in /var in newer images will not take
+effect on existing systems.
 
-Instead, it's recommended to have /var effectively empty in the container image,
-and use systemd tmpfiles.d to generate empty directories and compatibility symbolic links
-as part of each boot.
+Instead, keep /var effectively empty in the container image and use systemd tmpfiles.d
+(or StateDirectory= in systemd units) to generate directories and compatibility symbolic
+links on each boot across updates. For other files in /var, remove them, move static
+files to /usr, or create them at runtime.
 "#},
     check_var_tmpfiles,
 )
@@ -933,13 +935,25 @@ as part of each boot.
 
 fn check_var_tmpfiles(_root: &Dir, config: &LintExecutionConfig) -> LintResult {
     let r = bootc_tmpfiles::find_missing_tmpfiles_current_root()?;
+    format_var_tmpfiles_result(&r, config)
+}
+
+fn format_var_tmpfiles_result(
+    r: &bootc_tmpfiles::TmpfilesResult,
+    config: &LintExecutionConfig,
+) -> LintResult {
     if r.tmpfiles.is_empty() && r.unsupported.is_empty() {
         return lint_ok();
     }
-    let mut msg = String::new();
-    let header = "Found content in /var missing systemd tmpfiles.d entries";
-    format_items(config, header, r.tmpfiles.iter().map(|v| v as &_), &mut msg)?;
-    let header = "Found non-directory/non-symlink files in /var";
+    let mut msg = String::from(
+        "Content in /var from the container image is only applied on initial provisioning \
+         and is ignored on updates.\n",
+    );
+    let header = "Found content in /var missing systemd tmpfiles.d entries; \
+                  use tmpfiles.d so systemd creates these paths on boot across updates";
+    format_items(config, header, r.tmpfiles.iter(), &mut msg)?;
+    let header = "Found non-directory/non-symlink files in /var; \
+                  remove them, move static files to /usr, or create them at runtime";
     let items = r.unsupported.iter().map(PathQuotedDisplay::new);
     format_items(config, header, items, &mut msg)?;
     lint_err(msg)
@@ -1473,6 +1487,75 @@ mod tests {
                 Found cached data in /var/cache that will persist across upgrades and can go stale:
                   /var/cache/dnf/packages.solv
                   /var/cache/ldconfig/aux-cache
+                "# }
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_var_tmpfiles() -> Result<()> {
+        use std::path::PathBuf;
+
+        let config = &LintExecutionConfig::default();
+
+        // Empty result passes.
+        let empty = bootc_tmpfiles::TmpfilesResult {
+            tmpfiles: BTreeSet::new(),
+            unsupported: Vec::new(),
+        };
+        format_var_tmpfiles_result(&empty, config).unwrap().unwrap();
+
+        // Missing tmpfiles.d entries only.
+        let tmpfiles_only = bootc_tmpfiles::TmpfilesResult {
+            tmpfiles: BTreeSet::from(["d /var/lib/myapp 0755 root root - -".to_string()]),
+            unsupported: Vec::new(),
+        };
+        let Err(e) = format_var_tmpfiles_result(&tmpfiles_only, config).unwrap() else {
+            unreachable!()
+        };
+        similar_asserts::assert_eq!(
+            e.to_string(),
+            indoc! { r#"
+                Content in /var from the container image is only applied on initial provisioning and is ignored on updates.
+                Found content in /var missing systemd tmpfiles.d entries; use tmpfiles.d so systemd creates these paths on boot across updates:
+                  d /var/lib/myapp 0755 root root - -
+                "# }
+        );
+
+        // Unsupported non-directory/non-symlink files only.
+        let unsupported_only = bootc_tmpfiles::TmpfilesResult {
+            tmpfiles: BTreeSet::new(),
+            unsupported: vec![PathBuf::from("var/lib/myapp/config")],
+        };
+        let Err(e) = format_var_tmpfiles_result(&unsupported_only, config).unwrap() else {
+            unreachable!()
+        };
+        similar_asserts::assert_eq!(
+            e.to_string(),
+            indoc! { r#"
+                Content in /var from the container image is only applied on initial provisioning and is ignored on updates.
+                Found non-directory/non-symlink files in /var; remove them, move static files to /usr, or create them at runtime:
+                  var/lib/myapp/config
+                "# }
+        );
+
+        // Both sections together share a single preamble.
+        let both = bootc_tmpfiles::TmpfilesResult {
+            tmpfiles: BTreeSet::from(["d /var/lib/myapp 0755 root root - -".to_string()]),
+            unsupported: vec![PathBuf::from("var/lib/myapp/config")],
+        };
+        let Err(e) = format_var_tmpfiles_result(&both, config).unwrap() else {
+            unreachable!()
+        };
+        similar_asserts::assert_eq!(
+            e.to_string(),
+            indoc! { r#"
+                Content in /var from the container image is only applied on initial provisioning and is ignored on updates.
+                Found content in /var missing systemd tmpfiles.d entries; use tmpfiles.d so systemd creates these paths on boot across updates:
+                  d /var/lib/myapp 0755 root root - -
+                Found non-directory/non-symlink files in /var; remove them, move static files to /usr, or create them at runtime:
+                  var/lib/myapp/config
                 "# }
         );
 
