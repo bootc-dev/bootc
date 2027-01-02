@@ -1134,9 +1134,11 @@ const BINARY_DEPS: &str = env!("BOOTC_BINARY_DEPS");
 /// Entries that match the default podman/skopeo names are replaced with the
 /// values from `bootc_utils::{podman,skopeo}_bin()` so that
 /// `BOOTC_EXP_EXTERNAL_CONTAINER_TOOL` overrides are honoured.
-fn resolve_runtime_bins<'a>(podman: &'a str, skopeo: &'a str) -> Vec<&'a str> {
+/// `chcon` is included only when `selinux` is enabled.
+fn resolve_runtime_bins<'a>(podman: &'a str, skopeo: &'a str, selinux: bool) -> Vec<&'a str> {
     let mut bins: Vec<&str> = BINARY_DEPS
         .split(',')
+        .filter(|&b| selinux || b != "chcon")
         .map(|b| match b {
             "podman" => podman,
             "skopeo" => skopeo,
@@ -1156,7 +1158,8 @@ Check that required runtime dependencies are present in the image. The ostree
 command is not required for images that ship
 /usr/lib/composefs/setup-root-conf.toml and no ostree prepare-root.conf, unless
 they embed an ostree repository. The podman command is required only for images
-with logically bound images.
+with logically bound images. The chcon command is required only when bootc is
+built with the selinux feature.
 "#},
     check_runtime_deps,
 );
@@ -1176,15 +1179,21 @@ fn requires_ostree_command(root: &Dir) -> Result<bool> {
 }
 
 fn check_runtime_deps(root: &Dir, _config: &LintExecutionConfig) -> LintResult {
-    check_runtime_bins(root, bootc_utils::podman_bin(), bootc_utils::skopeo_bin())
+    check_runtime_bins(
+        root,
+        bootc_utils::podman_bin(),
+        bootc_utils::skopeo_bin(),
+        cfg!(feature = "selinux"),
+    )
 }
 
 /// `podman` and `skopeo` name the executables that bootc runs as those tools.
 /// When both name one executable, that executable fetches every image, so the
-/// lint requires it for every image.
-fn check_runtime_bins(root: &Dir, podman: &str, skopeo: &str) -> LintResult {
+/// lint requires it for every image. `chcon` is checked only when `selinux` is
+/// enabled.
+fn check_runtime_bins(root: &Dir, podman: &str, skopeo: &str, selinux: bool) -> LintResult {
     let mut missing = Vec::new();
-    for bin in resolve_runtime_bins(podman, skopeo) {
+    for bin in resolve_runtime_bins(podman, skopeo, selinux) {
         if crate::utils::have_executable_in_root(root, bin)? {
             continue;
         }
@@ -1266,7 +1275,11 @@ mod tests {
     }
 
     fn resolved_runtime_bins() -> Vec<&'static str> {
-        resolve_runtime_bins(bootc_utils::podman_bin(), bootc_utils::skopeo_bin())
+        resolve_runtime_bins(
+            bootc_utils::podman_bin(),
+            bootc_utils::skopeo_bin(),
+            cfg!(feature = "selinux"),
+        )
     }
 
     fn add_runtime_bin(root: &Dir, bin: &str) -> Result<()> {
@@ -2162,6 +2175,7 @@ mod tests {
         root.symlink_contents("/usr/share/containers/systemd/foo.image", &bound_image)?;
 
         let bins = resolved_runtime_bins();
+        assert_eq!(bins.contains(&"chcon"), cfg!(feature = "selinux"));
         let err = check_runtime_deps(root, config)?.unwrap_err();
         assert_eq!(
             err.to_string(),
@@ -2174,6 +2188,7 @@ mod tests {
         check_runtime_deps(root, config)??;
 
         let podman = bootc_utils::podman_bin();
+        let skopeo = bootc_utils::skopeo_bin();
         root.remove_file(format!("usr/bin/{podman}"))?;
         let err = check_runtime_deps(root, config)?.unwrap_err();
         assert_eq!(
@@ -2186,15 +2201,31 @@ mod tests {
         check_runtime_deps(root, config)??;
 
         // One executable that serves as both podman and skopeo stays required
-        let err = check_runtime_bins(root, "dtool", "dtool")?.unwrap_err();
+        let err =
+            check_runtime_bins(root, "dtool", "dtool", cfg!(feature = "selinux"))?.unwrap_err();
         assert_eq!(
             err.to_string(),
             "Missing required runtime dependencies: dtool"
         );
 
+        // chcon is required only when built with the selinux feature
+        if cfg!(feature = "selinux") {
+            root.remove_file("usr/bin/chcon")?;
+        }
+        let err = check_runtime_bins(root, podman, skopeo, true)?.unwrap_err();
         assert_eq!(
-            resolve_runtime_bins("dtool", "dtool"),
+            err.to_string(),
+            "Missing required runtime dependencies: chcon"
+        );
+        check_runtime_bins(root, podman, skopeo, false)??;
+
+        assert_eq!(
+            resolve_runtime_bins("dtool", "dtool", true),
             ["chcon", "dtool", "ostree", "setpriv", "systemctl", "zstd"]
+        );
+        assert_eq!(
+            resolve_runtime_bins("dtool", "dtool", false),
+            ["dtool", "ostree", "setpriv", "systemctl", "zstd"]
         );
         Ok(())
     }
